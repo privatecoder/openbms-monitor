@@ -527,7 +527,7 @@ const resources = {
         hint: "Nur die CAN-Buchse des Masters spricht mit dem Wechselrichter; dort muss dasselbe Protokoll eingestellt sein. Die Auswahl gilt sofort und bleibt nach einem Neustart erhalten.",
       },
       cal: {
-        title: "Kalibrieren (Experten)", closed: "Strom-Nullpunkt, Strom und Spannung des gewählten Packs abgleichen",
+        title: "Kalibrieren (Experten)", closed: "Strom-Nullpunkt, Strom und Spannung abgleichen",
         intro: "Jeder Abgleich ändert die Messfaktoren dieses Packs: Alle späteren Werte (Strom, Spannung, SOC, Schutzschwellen) verschieben sich, bis neu kalibriert wird. Mit genauen Messgeräten messen; die Werte des Packs werden alle 2 s gelesen, solange dieser Bereich offen ist.",
         reading: "Lese Werte …", liveError: "Werte nicht lesbar: {{err}}", running: "Kalibriere …",
         bmsCurrent: "BMS: {{a}} A",
@@ -565,7 +565,7 @@ const resources = {
       },
       sec: { reload: "Neu lesen", asOf: "Stand {{time}}" },
       mk: {
-        title: "Wartungs-Marker", closed: "Lesen, setzen und löschen (gewähltes Pack)",
+        title: "Wartungs-Marker", closed: "Lesen, setzen und löschen",
         set: "Marker setzen", setting: "Setze …", clear: "Marker löschen", clearing: "Lösche …",
         state: { off: "{{version}} · Marker gelöscht{{slaves}}", on: "{{version}} · Marker gesetzt: fragt keine Slaves ab", foreign: "{{version}} · Marker-Sektor mit fremdem Inhalt: wird nie überschrieben" },
         polls: " · fragt {{n}} Slaves ab", unread: "{{version}} · Marker nicht lesbar: neu lesen.",
@@ -584,8 +584,8 @@ const resources = {
           "halt-not-offered": "Setzen nicht angeboten: Der Marker ist nicht als gelöscht gelesen. Neu lesen.", "release-not-offered": "Löschen nicht angeboten: Der Marker ist nicht als gesetzt gelesen. Neu lesen." },
       },
       ctl: {
-        title: "Steuern", closed: "Neu starten, ein-/ausschalten, Heizung, Rest- und Vollkapazität, Historie löschen (gewähltes Pack)",
-        closedCan: "Neu starten, ein-/ausschalten über die CAN-Buchse (gewähltes Pack)",
+        title: "Steuern", closed: "Neu starten, ein-/ausschalten, Heizung, Rest- und Vollkapazität, Historie löschen",
+        closedCan: "Neu starten, ein-/ausschalten über die CAN-Buchse",
         canUnsupported: "Steuern über die CAN-Buchse bietet dieses Pack nicht an. {{access}}",
         canHint: "Vor jedem Befehl prüft die App die Platine und liest die Freigabe frisch. {{access}}",
         powerLocked: "Ein/Aus und Neustart über die CAN-Buchse sind an diesem Pack gesperrt (Funktionsschalter 0, Bit 3). Freigabe über den RS485-1/2-Bus oder am Display.",
@@ -741,6 +741,7 @@ const resources = {
         cell: "Z{{n}}", empty: "Noch nichts gelesen.",
       },
       par: {
+        scope: { label: "Pack:", badge: "Pack {{pack}}", hint: "Uhr, Hard-Stop, Diagnose, Steuern, Marker und die Abschnitte dazwischen gelten für dieses Pack.", master: "Master", masterHint: "gilt für die ganze Bank, egal welches Pack oben gewählt ist." },
         title: "Parameter", intro: "Einstellungen der Packs lesen und vergleichen: aus den Packs über den RS485-1/2-Bus (Packs mit EMU1101-EXT auch über die CAN-Buchse) oder aus Parameterdateien der App. Schreiben lassen sich die Parameter eines gelesenen Packs (Stift im Spaltenkopf), Seriennummern, Uhr, CAN-Protokoll und Kalibrierung, jeweils auf Knopfdruck; unter „Steuern“ lässt sich ein Pack neu starten, ein- und ausschalten und mehr.",
         read: "Aus den Packs lesen", open: "Export öffnen", clear: "Alle entfernen", onlyDiff: "Nur Abweichungen",
         clearHint: "Leert die Tabelle (gelesene Packs, Exporte, letzter Stand). In den Packs und in der Datenbank ändert sich nichts; „Letzter Stand“ holt die gespeicherten Spalten zurück.",
@@ -1886,7 +1887,7 @@ const resources = {
         hint: "Only the master's CAN socket talks to the inverter; the inverter must be set to the same protocol. The choice takes effect at once and survives a restart.",
       },
       cal: {
-        title: "Calibrate (experts)", closed: "Adjust current zero point, current and voltage of the chosen pack",
+        title: "Calibrate (experts)", closed: "Adjust current zero point, current and voltage",
         intro: "Every calibration changes this pack's measuring factors: all later readings (current, voltage, SOC, protection thresholds) shift until it is calibrated again. Measure with accurate instruments; the pack's values are read every 2 s while this section is open.",
         reading: "Reading values …", liveError: "Values not readable: {{err}}", running: "Calibrating …",
         bmsCurrent: "BMS: {{a}} A",
@@ -1924,7 +1925,7 @@ const resources = {
       },
       sec: { reload: "Read again", asOf: "as of {{time}}" },
       mk: {
-        title: "Maintenance marker", closed: "Read, set and clear (chosen pack)",
+        title: "Maintenance marker", closed: "Read, set and clear",
         set: "Set marker", setting: "Setting …", clear: "Clear marker", clearing: "Clearing …",
         state: { off: "{{version}} · marker clear{{slaves}}", on: "{{version}} · marker set: polls no slaves", foreign: "{{version}} · marker sector with foreign content: never overwritten" },
         polls: " · polls {{n}} slaves", unread: "{{version}} · marker not readable: read again.",
@@ -1943,8 +1944,8 @@ const resources = {
           "halt-not-offered": "Set not offered: the marker was not read as clear. Read again.", "release-not-offered": "Clear not offered: the marker was not read as set. Read again." },
       },
       ctl: {
-        title: "Control", closed: "Restart, switch on/off, heater, remaining and full capacity, clear history (chosen pack)",
-        closedCan: "Restart, switch on/off via the CAN socket (chosen pack)",
+        title: "Control", closed: "Restart, switch on/off, heater, remaining and full capacity, clear history",
+        closedCan: "Restart, switch on/off via the CAN socket",
         canUnsupported: "This pack does not offer control via the CAN socket. {{access}}",
         canHint: "Before every command the app checks the board and reads the release fresh. {{access}}",
         powerLocked: "On/off and restart via the CAN socket are locked on this pack (function switch 0, bit 3). Release via the RS485-1/2 bus or on the display.",
@@ -2100,6 +2101,7 @@ const resources = {
         cell: "C{{n}}", empty: "Nothing read yet.",
       },
       par: {
+        scope: { label: "Pack:", badge: "Pack {{pack}}", hint: "Clock, hard stop, diagnosis, control, marker and the sections in between act on this pack.", master: "Master", masterHint: "applies to the whole bank, whichever pack is chosen above." },
         title: "Parameters", intro: "Read and compare the packs' settings: from the packs via the RS485-1/2 bus (packs with EMU1101-EXT also via the CAN socket) or from the app's parameter files. The parameters of a read pack (pencil in the column head), serial numbers, the clock, the CAN protocol and the calibration can be written, each on a click; under “Control” a pack can be restarted, switched on and off and more.",
         read: "Read from packs", open: "Open export", clear: "Remove all", onlyDiff: "Only differences",
         clearHint: "Empties the table (packs read, exports, last state). Nothing changes in the packs or the database; “Last state” brings the stored columns back.",

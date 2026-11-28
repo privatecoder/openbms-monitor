@@ -1,6 +1,6 @@
 ---
 title: Control
-short: Restart a pack, switch it on and off, force the heater, set the remaining and the learned full capacity and clear its history and counters, as with BatteryMonitor. Under Parameters (maintenance functions), always for the one pack chosen at the BMS clock.
+short: Restart a pack, switch it on and off, force the heater, set the remaining and the learned full capacity and clear its history and counters, as with BatteryMonitor. Under Parameters (maintenance functions), always for the one pack chosen in the pack picker above the BMS clock.
 related: topic.params, topic.bmsHistory, topic.access, alarm.ev6.b3, status.mosfets
 ---
 - **State:** the section reads the pack's status and values when it opens and after every action. If the pack supports a stored cutoff and no parameter column is open, the app reads function switch 0 before offering On or Off. If the read fails, refresh the pack state. The **on/off command** (system status bit 5) is not the same as the real outputs: **Discharging** and **Charging** show the MOSFETs, **Heater output** the heater. If discharging is blocked without the pack being switched off, the app names the protections that cause it (undervoltage, temperature, SOC protection and others).

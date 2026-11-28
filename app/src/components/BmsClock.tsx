@@ -44,7 +44,7 @@ export function DiffText({ diff, className }: { diff: number; className?: string
   );
 }
 
-/** The pack chosen in the clock line; the CAN protocol and the calibration below it act on the same pack. */
+/** The pack chosen in the Parameters view's pack picker; every pack section below it acts on that pack. */
 export function usePackChoice(packs: number[]) {
   const [address, setAddress] = useState<number | null>(packs[0] ?? null);
   useEffect(() => { if (address === null || !packs.includes(address)) setAddress(packs[0] ?? null); }, [packs.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -53,14 +53,14 @@ export function usePackChoice(packs: number[]) {
 
 /** The clock line of the parameters view: BMS time, PC time, difference, and setting it to the PC's local time. Over the
  *  CAN socket only for a pack with the power and clock service (`power.ts`). */
-export function ClockLine({ connected, bus, packs, address, setAddress, locked, onBusy, installation = true, firmware, powerLock }: {
-  connected: boolean; bus: Bus | null; packs: number[]; address: number | null; setAddress: (a: number) => void;
+export function ClockLine({ connected, bus, packs, address, locked, onBusy, installation = true, firmware, powerLock }: {
+  connected: boolean; bus: Bus | null; packs: number[]; address: number | null;
   /** false with „Nur ansehen“: the clock is read, not set */
   installation?: boolean;
   /** CAN socket: the pack's image flag for the clock as this connection proved it, and its lock bit as last seen */
   /** each pack's firmware as this connection proved it (`power.ts` `packFirmware`) */
   firmware?: (a: number) => Firmware; powerLock?: (a: number) => boolean | null;
-  /** another write (CAN protocol, calibration) runs: pack picker and clock buttons wait */
+  /** another write (CAN protocol, calibration) runs: the clock buttons wait */
   locked?: boolean; onBusy?: (busy: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -124,12 +124,6 @@ export function ClockLine({ connected, bus, packs, address, setAddress, locked, 
       <SectionHead icon={Clock} title={t("clock.title")} help="topic.bmsHistory" onReload={decideUi("pack.section", { source: null, chosen: null, address, connected: usable, offered: true }).visible ? reload : undefined}
         reloading={usable && address !== null && read === null} reloadDisabled={actLocked(!!busy, !!locked)} readAt={read && "bms" in read ? new Date(read.at) : null} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        {packs.length > 0 && (
-          <select value={address ?? ""} onChange={(e) => setAddress(Number(e.target.value))} disabled={actLocked(!!busy, !!locked)} aria-label={t("bmsh.pack")}
-            className="h-8 rounded-md border border-line bg-surface px-2 text-sm text-ink outline-none focus:border-charge">
-            {packs.map((a) => <option key={a} value={a}>{t("bmsh.pack")} {no(a)}</option>)}
-          </select>
-        )}
         {usable && read && "bms" in read && (
           <>
             <span className="tabular-nums">{t("clock.bms", { time: fmtBmsTime(bmsNow!, lang) })}</span>

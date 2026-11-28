@@ -2,6 +2,10 @@
 
 All notable changes of OpenBMS Monitor. Newest first; the app shows this file in its About view.
 
+## Unreleased
+
+- Parameters (maintenance functions): the pack picker has its own line above the sections it applies to (clock, hard stop, diagnosis, serial numbers, name, calibration, control, marker, access routes), and each of their headers names the chosen pack; the master's CCL decrease step follows under its own heading “Master”, which applies to the whole bank whichever pack is chosen.
+
 ## 0.4.5-beta — 2026-11-28
 
 - Function switch 0: clearer names and help. Bit 3 reads “Allow on/off, restart and clock setting via the CAN socket” (like bit 2; on the first MAINT 1.6, whose polarity is reversed, “Block … (MAINT 1.6)”), bit 4 “Switching off blocks charging and discharging until this pack is switched on directly”, bit 5 “No pack lock active (status only)”; every bit's help says in plain words what on and off do, and the control messages name the lock on switch-off instead of “extended off”. Parameter files name the Group0 bits by the firmware they were read under: by the flags the pack reported or the exact listed build of a stored proof (bit 3 allow or block by its polarity, the pack lock from patch 1.6 on, bits a build lacks “reserved”); an unlisted build without flags reads “firmware-dependent”.

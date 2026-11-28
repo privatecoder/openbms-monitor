@@ -36,7 +36,7 @@ import { cutoffBits, cutoffRowLabel, gateBits, gateRowLabel, getProfile, inverse
 import { usePackProbes } from "../packProbes";
 import { channelOf, controlHint, controlMode, controlOffers, packCutoff, packFirmware, powerLocked } from "../power";
 import { accessHint, factsOf, EXT_MIN, offerable, positiveBuild } from "../access";
-import { StatusLine } from "../components/Section";
+import { MasterHead, PackPicker, PackScope, StatusLine } from "../components/Section";
 import { cellName, config } from "./CellAssign";
 
 const packNo = (a: number) => String(a).padStart(2, "0");
@@ -687,15 +687,13 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         </p>
         {storedNote && <p className="text-sm text-muted">{storedNote}</p>}
         {chosen !== null && unchecked.has(chosen) && <p className="flex items-center gap-1.5 text-sm text-discharge">{t("bank.unchecked", { pack: packNo(chosen) })}<InfoIcon id="topic.installations" /></p>}
-        <ClockLine connected={connected} bus={bus} packs={packs} address={chosen} setAddress={setChosen} locked={section("clock")} onBusy={busyFor("clock")}
+        <PackPicker packs={packs} address={chosen} setAddress={setChosen} locked={section()} />
+        <PackScope.Provider value={chosen}>
+        <ClockLine connected={connected} bus={bus} packs={packs} address={chosen} locked={section("clock")} onBusy={busyFor("clock")}
           installation={!!installation} firmware={fwOf} powerLock={lockOf} />
         <CanProtocolLine address={chosen} usable={offers("set-can-protocol")} locked={section("can")} onBusy={busyFor("can")} />
         {!negative && <HardStopLine address={chosen} read={chosen !== null ? targetRead(chosen) : undefined} known={chosen !== null ? flagsOf(chosen) : undefined}
           connected={connected && !!installation && !isDemo} linkKey={link} locked={section("hs")} onBusy={busyFor("hs")} write={writeHardStop} />}
-        {/* the master's own EXT setting, whichever pack is chosen; apart from the parameter table and its bulk paths */}
-        <CclStepSection connected={connected && !isDemo} bus={bus} installation={installation?.id ?? null} packs={packs.length} linkKey={link}
-          locked={section("ccl")} onBusy={busyFor("ccl")} />
-        <CclFeedSection packs={packs.length} />
         {!negative && <DiagnosisLine address={chosen} known={chosen !== null ? flagsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
         {!negative && <RemoteDiagnosis address={chosen} known={chosen !== null ? capsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
         <SerialLine address={chosen} usable={offers("write-serials")} locked={section("serial")} onBusy={busyFor("serial")} linkKey={link} />
@@ -714,6 +712,15 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         {connected && <AccessMatrix address={chosen} group0={chosen !== null ? targetRead(chosen)?.function_switches[0] : undefined}
           group7={chosen !== null ? targetRead(chosen)?.function_switches[7] : undefined}
           storedProof={chosen !== null && ["flash", "user"].includes(targetRead(chosen)?.patch?.source ?? "")} linkKey={link} />}
+        </PackScope.Provider>
+        {/* the master's own EXT setting, whichever pack is chosen; apart from the parameter table and its bulk paths */}
+        {/* shown only when one of the master's sections renders (the head alone would announce nothing) */}
+        <div className="hidden space-y-3 has-[>*:nth-child(2)]:block">
+          <MasterHead />
+          <CclStepSection connected={connected && !isDemo} bus={bus} installation={installation?.id ?? null} packs={packs.length} linkKey={link}
+            locked={section("ccl")} onBusy={busyFor("ccl")} />
+          <CclFeedSection packs={packs.length} />
+        </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line pt-3 text-sm">
           <span className="flex items-center gap-1.5 font-medium">{t("par.check")}<InfoIcon id="topic.paramCheck" /></span>
           <select value={refChoice === "none" ? "" : ref?.cell ?? ""} disabled={decideUi("cells.act", { source: null, chosen: null, loaded: !db.loading }).locked}
