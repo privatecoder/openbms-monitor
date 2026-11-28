@@ -2,7 +2,7 @@
 
 All notable changes of OpenBMS Monitor. Newest first; the app shows this file in its About view.
 
-## Unreleased
+## 0.4.6-beta — 2026-11-28
 
 - Parameters (maintenance functions): the pack picker has its own line above the sections it applies to (clock, hard stop, diagnosis, serial numbers, name, calibration, control, marker, access routes), and each of their headers names the chosen pack; the master's CCL decrease step follows under its own heading “Master”, which applies to the whole bank whichever pack is chosen.
 
