@@ -741,7 +741,7 @@ const resources = {
         cell: "Z{{n}}", empty: "Noch nichts gelesen.",
       },
       par: {
-        scope: { label: "Pack:", badge: "Pack {{pack}}", hint: "Uhr, Hard-Stop, Diagnose, Steuern, Marker und die Abschnitte dazwischen gelten für dieses Pack.", master: "Master", masterHint: "gilt für die ganze Bank, egal welches Pack oben gewählt ist." },
+        scope: { label: "Pack:", badge: "Pack {{pack}}", hint: "Uhr, Hard-Stop, Diagnose, Steuern, Marker und die Abschnitte dazwischen gelten für dieses Pack. Ausnahmen: „Alle Packs stellen“ stellt die Uhr aller Packs; Ein/Aus am Master gibt er an seine Slaves weiter.", master: "Master", masterHint: "gilt für die ganze Bank, egal welches Pack oben gewählt ist." },
         title: "Parameter", intro: "Einstellungen der Packs lesen und vergleichen: aus den Packs über den RS485-1/2-Bus (Packs mit EMU1101-EXT auch über die CAN-Buchse) oder aus Parameterdateien der App. Schreiben lassen sich die Parameter eines gelesenen Packs (Stift im Spaltenkopf), Seriennummern, Uhr, CAN-Protokoll und Kalibrierung, jeweils auf Knopfdruck; unter „Steuern“ lässt sich ein Pack neu starten, ein- und ausschalten und mehr.",
         read: "Aus den Packs lesen", open: "Export öffnen", clear: "Alle entfernen", onlyDiff: "Nur Abweichungen",
         clearHint: "Leert die Tabelle (gelesene Packs, Exporte, letzter Stand). In den Packs und in der Datenbank ändert sich nichts; „Letzter Stand“ holt die gespeicherten Spalten zurück.",
@@ -2101,7 +2101,7 @@ const resources = {
         cell: "C{{n}}", empty: "Nothing read yet.",
       },
       par: {
-        scope: { label: "Pack:", badge: "Pack {{pack}}", hint: "Clock, hard stop, diagnosis, control, marker and the sections in between act on this pack.", master: "Master", masterHint: "applies to the whole bank, whichever pack is chosen above." },
+        scope: { label: "Pack:", badge: "Pack {{pack}}", hint: "Clock, hard stop, diagnosis, control, marker and the sections in between act on this pack. Exceptions: “Set all packs” sets every pack's clock; on/off at the master is passed on to its slaves.", master: "Master", masterHint: "applies to the whole bank, whichever pack is chosen above." },
         title: "Parameters", intro: "Read and compare the packs' settings: from the packs via the RS485-1/2 bus (packs with EMU1101-EXT also via the CAN socket) or from the app's parameter files. The parameters of a read pack (pencil in the column head), serial numbers, the clock, the CAN protocol and the calibration can be written, each on a click; under “Control” a pack can be restarted, switched on and off and more.",
         read: "Read from packs", open: "Open export", clear: "Remove all", onlyDiff: "Only differences",
         clearHint: "Empties the table (packs read, exports, last state). Nothing changes in the packs or the database; “Last state” brings the stored columns back.",

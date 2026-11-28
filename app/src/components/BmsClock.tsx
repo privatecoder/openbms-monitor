@@ -72,8 +72,9 @@ export function ClockLine({ connected, bus, packs, address, locked, onBusy, inst
   const access = accessOf(address, address !== null ? powerLock?.(address) ?? null : null);
   const usable = access.read;
   const { read, setRead, reload } = useBmsClock(address, usable);
-  const [busy, setBusy] = useState<string | null>(null);
-  useEffect(() => onBusy?.(busy !== null), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [busy, setBusyState] = useState<string | null>(null);
+  // the parent's lock (pack picker, other writes) is set in the same event as the clock buttons', before the first request
+  const setBusy = (b: string | null) => { setBusyState(b); onBusy?.(b !== null); };
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
   useEffect(() => setNote(null), [address]);
 

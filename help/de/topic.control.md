@@ -1,6 +1,6 @@
 ---
 title: Steuern
-short: Ein Pack neu starten, ein- und ausschalten, die Heizung erzwingen, Rest- und gelernte Vollkapazität setzen und Historie und Zähler löschen, wie mit BatteryMonitor. Unter Parameter (Wartungsfunktionen), immer für das eine Pack aus der Pack-Auswahl über der BMS-Uhr.
+short: Ein Pack neu starten, ein- und ausschalten, die Heizung erzwingen, Rest- und gelernte Vollkapazität setzen und Historie und Zähler löschen, wie mit BatteryMonitor. Unter Parameter (Wartungsfunktionen), für das Pack aus der Pack-Auswahl über der BMS-Uhr. Ausnahme: Ein- oder Ausschalten am Master gibt er an seine Slaves weiter; bestätigt wird nur der Master.
 related: topic.params, topic.bmsHistory, topic.access, alarm.ev6.b3, status.mosfets
 ---
 - **Zustand:** Der Bereich liest beim Öffnen und nach jeder Aktion Status und Messwerte des Packs. Ist die Packsperre für dieses Pack belegt und keine Parameterspalte offen, liest die App Funktionsschalter 0, bevor sie Ein oder Aus anbietet. Bei einem Lesefehler den Zustand neu lesen. Der **Ein/Aus-Befehl** (Systemstatus Bit 5) ist etwas anderes als die tatsächlichen Ausgänge: **Entladen** und **Laden** zeigen die MOSFETs, **Heizausgang** den Ausgang der Heizung. Ist Entladen gesperrt, ohne dass das Pack ausgeschaltet ist, nennt die App die Schutzmeldungen, die das bewirken (Unterspannung, Temperatur, SOC-Schutz und andere).
