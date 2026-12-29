@@ -277,6 +277,17 @@ describe("the rest: BMS history, notifications, capture, recording export", () =
     expect(s("recording.systemOnly", { connected: false, available: false })).toBe("open");
     expect(s("recording.systemOnly", { connected: true, available: true })).toBe("open");
   });
+  it("the diagnosis steps name what is missing", () => {
+    const d = { fresh: 2, atRest: true, loaded: 1, zeroed: true, outer: true, refs: true };
+    expect(s("diag.zero", { diag: d })).toBe("open");
+    expect(s("diag.zero", { diag: { ...d, fresh: 0 } })).toBe("locked:lock.diagNoFresh");
+    expect(s("diag.zero", { diag: { ...d, atRest: false } })).toBe("locked:lock.diagNotAtRest");
+    expect(s("diag.measure", { diag: d })).toBe("open");
+    expect(s("diag.measure", { diag: { ...d, zeroed: false } })).toBe("locked:lock.diagNoZero");
+    expect(s("diag.measure", { diag: { ...d, outer: false } })).toBe("locked:lock.diagNoOuter");
+    expect(s("diag.measure", { diag: { ...d, refs: false } })).toBe("locked:lock.diagNoRef");
+    expect(s("diag.measure", { diag: { ...d, loaded: 0 } })).toBe("locked:lock.diagNoLoad");
+  });
   it("capture and the recording's export/import", () => {
     expect(s("capture.toggle", { loaded: true })).toBe("open");
     expect(s("capture.toggle", { loaded: true, full: true })).toBe("locked:lock.captureFull");

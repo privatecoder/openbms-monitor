@@ -27,7 +27,10 @@ export const isFresh = (p: PackEntry, now: number) => !!p.telemetry && p.telemet
 /** Zeroing at rest from the fresh packs only: their inner and outer offsets (as far as reference voltages were
  *  entered) are new; a pack that is not fresh keeps its previous offsets and is named in `old`. Null: no pack is
  *  fresh, nothing to save. */
-export function zeroOffsets(packs: PackEntry[], prev: Record<number, Offset>, refs: Refs, pairs: Pair[], now: number): { offsets: Record<number, Offset>; old: number[] } | null {
+// `prevAt`: the zeroing the kept offsets came from (offsets saved before the time was kept per pack take it, 0 when
+// unknown), so a retained one never looks newly measured
+export function zeroOffsets(packs: PackEntry[], prev: Record<number, Offset>, refs: Refs, pairs: Pair[], now: number, prevAt?: number): { offsets: Record<number, Offset>; old: number[] } | null {
+  const keep = (o: Offset): Offset => ({ ...o, at: o.at ?? prevAt ?? 0 });
   const offsets: Record<number, Offset> = {}, old: number[] = [];
   let fresh = 0;
   for (const p of packs) {
@@ -35,12 +38,13 @@ export function zeroOffsets(packs: PackEntry[], prev: Record<number, Offset>, re
     if (!r) continue;
     if (!isFresh(p, now)) {
       old.push(p.address);
-      if (prev[p.address]) offsets[p.address] = prev[p.address];
+      if (prev[p.address]) offsets[p.address] = keep(prev[p.address]);
       continue;
     }
     fresh++;
     const bus = refFor(p.address, "bus", refs, pairs), sw = refFor(p.address, "switch", refs, pairs);
     offsets[p.address] = {
+      at: now,
       inner: zeroOffset(r).inner,
       outer: {
         ...(bus !== undefined ? zeroOffset(r, bus, "bus").outer : {}),
@@ -49,7 +53,7 @@ export function zeroOffsets(packs: PackEntry[], prev: Record<number, Offset>, re
     };
   }
   // offsets of packs not answering at all stay too
-  for (const [a, o] of Object.entries(prev)) if (!(Number(a) in offsets)) offsets[Number(a)] = o;
+  for (const [a, o] of Object.entries(prev)) if (!(Number(a) in offsets)) offsets[Number(a)] = keep(o);
   return fresh ? { offsets, old: old.sort((a, b) => a - b) } : null;
 }
 
@@ -68,6 +72,17 @@ export function measureRows(packs: PackEntry[], offsets: Record<number, Offset>,
 
 const reading = (p: PackEntry): Reading | undefined =>
   p.telemetry ? { current: p.telemetry.current, pack_voltage: p.telemetry.pack_voltage, port_voltage: p.telemetry.port_voltage } : undefined;
+
+/** Packs whose kept offsets are older than the last zeroing (`zeroAt`): left out of it, with their own time. Offsets
+ *  saved before the time was kept per pack count as of `zeroAt`. */
+export function olderBaselines(offsets: Record<number, Offset>, zeroAt: number | undefined): { address: number; at: number }[] {
+  if (zeroAt === undefined) return [];
+  return Object.entries(offsets).flatMap(([a, o]) => (o.at !== undefined && o.at !== zeroAt ? [{ address: Number(a), at: o.at }] : [])).sort((x, y) => x.address - y.address);
+}
+
+/** Values of the fresh packs only (`fresh`): a silent pack's retained estimate is not compared or flagged. */
+export const freshOnly = <T>(values: Record<number, T>, fresh: number[]): Record<number, T> =>
+  Object.fromEntries(Object.entries(values).filter(([a]) => fresh.includes(Number(a)))) as Record<number, T>;
 
 /** Reference voltage that applies to a pack. */
 export function refFor(addr: number, point: RefPoint, refs: Refs, pairs: Pair[]): number | undefined {
@@ -112,7 +127,7 @@ export function useDiag(scope: string | null, packs: Record<number, PackEntry>, 
   /** Zero at rest (`zeroOffsets`): returns the packs left out for old values and whether anything was saved. */
   const zero = (refs: Refs): { old: number[]; saved: boolean } => {
     const now = Date.now();
-    const z = zeroOffsets(Object.values(packs), saved.offsets, refs, pairs, now);
+    const z = zeroOffsets(Object.values(packs), saved.offsets, refs, pairs, now, saved.zeroAt);
     if (!z) return { old: Object.values(packs).filter((p) => p.telemetry).map((p) => p.address).sort((a, b) => a - b), saved: false };
     setInner({}); setInnerBound({}); seen.current = {};
     persist({ ...saved, offsets: z.offsets, zeroAt: now, zeroRefs: refs });

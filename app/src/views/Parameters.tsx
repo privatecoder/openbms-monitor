@@ -721,6 +721,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   const chosenTargets = targets.filter((a) => candidates.some((c) => c.address === a && c.readable));
   // at a pause the paused pack's restore is free; everything else waits for the run
   const restoreLocked = (a: number) => lockedFor("params.restore", { address: a });
+  const storedLock = lockProps(decideUi("params.loadStored", { source: null, chosen: installation?.id ?? null, demo: isDemo }), t);
   return (
     <div className="view-in mx-auto max-w-7xl space-y-6">
       <header>
@@ -733,7 +734,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
       <Panel className="space-y-3 p-5">
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="primary" {...lockProps(decideUi("params.read", pf), t)} onClick={read}><Download className="h-4 w-4" />{t("par.read")}</Button>
-          <Button {...lockProps(decideUi("params.loadStored", { source: null, chosen: installation?.id ?? null, demo: isDemo }), t)} onClick={() => void loadStored()} title={t("par.storedHint")}><Archive className="h-4 w-4" />{t("par.stored")}</Button>
+          {/* a lock names its reason; otherwise the hint says what the button loads */}
+          <Button {...storedLock} title={storedLock.title ?? t("par.storedHint")} onClick={() => void loadStored()}><Archive className="h-4 w-4" />{t("par.stored")}</Button>
           <Button onClick={() => file.current?.click()}><FileUp className="h-4 w-4" />{t("par.open")}</Button>
           <input ref={file} type="file" accept=".toml,application/toml,text/plain" multiple className="hidden" onChange={(e) => open(e.target.files)} />
           {cols.some((c) => !c.notRead) && <Button variant="ghost" title={t("par.clearHint")} {...lockProps(decideUi("params.clear", pf), t)} onClick={() => { setSources(() => withPlaceholders([], packs, readsBus)); setSaved(null); }}>{t("par.clear")}</Button>}
