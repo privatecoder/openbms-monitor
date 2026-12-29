@@ -128,11 +128,145 @@ pub struct Generation {
     pub roster: Vec<u8>,
     pub packs: BTreeMap<u8, PackState>,
     pub system: Part<SystemValues>,
+    /// what was observed about each address apart from its answers (`PackMeta`): never adds an entry to `packs`, so
+    /// `connected`, the roster's coverage and freshness stay the answers' alone
+    pub meta: BTreeMap<u8, PackMeta>,
+    /// the counter of this generation's tickets (`Ticket::seq`)
+    pub seq: u64,
 }
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0 }
+    }
+}
+
+/// Taken *before* the exchange an observation comes from: the link, the polling set (where the producer has one), the
+/// address, its board revision then and an order number. An observation is accepted only while link, poll and board
+/// revision are still the cache's, and only when it is newer than the one it replaces (D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub link: u64,
+    pub poll: Option<u64>,
+    pub address: u8,
+    pub board_rev: u64,
+    pub seq: u64,
+}
+
+/// Why an observation has no value: a fixed word, never a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailKind {
+    Silent,
+    Refused,
+    Malformed,
+    Unsupported,
+    WriteUnverified,
+}
+
+impl FailKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailKind::Silent => "silent",
+            FailKind::Refused => "refused",
+            FailKind::Malformed => "malformed",
+            FailKind::Unsupported => "unsupported",
+            FailKind::WriteUnverified => "write_unverified",
+        }
+    }
+}
+
+/// Where an observation came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObsSource {
+    /// the pack search (0x51)
+    Scan,
+    /// the read-back after a flash
+    Flash,
+    /// the Home Assistant feed
+    Feed,
+    /// a pack's own 64/03
+    PackProbe,
+    /// the CAN socket master's profile read
+    MasterProfile,
+    /// the CAN protocol's read-back after setting it (0xA6)
+    Setting,
+}
+
+impl ObsSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObsSource::Scan => "scan",
+            ObsSource::Flash => "flash",
+            ObsSource::Feed => "feed",
+            ObsSource::PackProbe => "pack_probe",
+            ObsSource::MasterProfile => "master_profile",
+            ObsSource::Setting => "setting",
+        }
+    }
+}
+
+/// One observation: its value (or why there is none), the ticket it was taken under, when it came (local and wall
+/// clock), its source, and the seq the store acknowledged for it (`stored_seq`; None: not stored).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Obs<T> {
+    pub value: Result<T, FailKind>,
+    pub ticket: Ticket,
+    pub at: Instant,
+    pub at_ms: i64,
+    pub source: ObsSource,
+    pub stored_seq: Option<u64>,
+}
+
+impl<T> Obs<T> {
+    pub fn new(value: T, ticket: Ticket, source: ObsSource, at: Instant, at_ms: i64) -> Self {
+        Obs { value: Ok(value), ticket, at, at_ms, source, stored_seq: None }
+    }
+    pub fn age_s(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.at).as_secs()
+    }
+}
+
+/// An address's firmware as observed on this link: the 0x51 OEM version (major, minor), its CAN protocol code (None:
+/// a text the catalog does not offer), and the 64/03 identity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Firmware {
+    pub oem: Option<Obs<(u8, u8)>>,
+    pub can: Option<Obs<Option<u8>>>,
+    pub ext: Option<Obs<crate::catalog::ExtSeen>>,
+}
+
+/// The board revision of an address on this link and the revision this link's own serial read bound (D6): an
+/// observation with an older ticket is live only (`board_checked: false`) and never stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoardRev {
+    pub rev: u64,
+    pub bound: Option<u64>,
+}
+
+impl BoardRev {
+    /// Made on the board this link's serial read bound.
+    pub fn checked(&self, t: &Ticket) -> bool {
+        self.bound.is_some_and(|b| t.board_rev >= b && t.board_rev == self.rev)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackMeta {
+    pub board: BoardRev,
+    pub firmware: Firmware,
+}
+
+/// The half of a firmware observation the store keeps apart (`firmware_seen`): OEM with the CAN code, or the EXT identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    Oem,
+    Ext,
+}
+
+impl Generation {
+    /// Whether an observation under `t` may still be applied: same link, same polling set (if it had one), same board.
+    pub fn accepts(&self, t: &Ticket) -> bool {
+        t.link == self.link && t.poll.is_none_or(|p| p == self.poll) && self.meta.get(&t.address).map_or(0, |m| m.board.rev) == t.board_rev
     }
 }
 
