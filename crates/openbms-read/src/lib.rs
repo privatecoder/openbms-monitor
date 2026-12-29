@@ -5,12 +5,16 @@
 //! commands, so the UI and the MCP server give the same numbers.
 
 pub mod catalog;
+pub mod cells;
 pub mod db;
 pub mod error;
+pub mod live;
+pub mod mcp;
 pub mod policy;
 pub mod query;
 pub mod sanitize;
 pub mod schema;
+pub mod sql;
 pub mod store;
 
 #[cfg(any(test, feature = "test-harness"))]

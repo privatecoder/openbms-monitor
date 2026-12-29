@@ -1,0 +1,133 @@
+//! The tool table: name, description, input schema, deadline class, whether it is an expert tool, and its function.
+
+pub mod analysis;
+pub mod inst;
+pub mod live;
+pub mod meta;
+pub mod rec;
+
+use crate::error::{Fail, Res};
+use crate::mcp::ctx::{opt_str, Ctx};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+/// A tool's success: the JSON, and the installations it is about (checked against the policy again before publishing).
+pub struct Out {
+    pub value: Value,
+    pub insts: Vec<String>,
+}
+
+impl Out {
+    pub fn new(value: Value) -> Self {
+        Out { value, insts: vec![] }
+    }
+}
+
+pub fn cursor_arg(args: &Value) -> Res<Option<&str>> {
+    opt_str(args, "cursor")
+}
+
+/// The absolute deadline of a call, from admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Small,
+    Scan,
+    Heavy,
+    Live,
+}
+
+impl Class {
+    pub fn budget(self) -> Duration {
+        Duration::from_secs(match self {
+            Class::Small => 3,
+            Class::Scan => 10,
+            Class::Heavy => 60,
+            Class::Live => 2,
+        })
+    }
+}
+
+pub type Run = fn(&Ctx, &Value) -> Res<Out>;
+
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input: Value,
+    pub required: &'static [&'static str],
+    pub class: Class,
+    pub expert: bool,
+    pub run: Run,
+}
+
+fn inst() -> Value {
+    json!({ "type": "string", "description": "Installation id from list_installations" })
+}
+fn time(d: &str) -> Value {
+    json!({ "type": "string", "description": d })
+}
+fn packs() -> Value {
+    json!({ "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 15 }, "maxItems": 16, "description": "Pack addresses (default: every recorded pack)" })
+}
+fn pack() -> Value {
+    json!({ "type": "integer", "minimum": 0, "maximum": 15 })
+}
+fn limit(def: u64, max: u64) -> Value {
+    json!({ "type": "integer", "minimum": 1, "maximum": max, "default": def })
+}
+fn cursor() -> Value {
+    json!({ "type": "string", "description": "Continuation from the previous page" })
+}
+fn lang() -> Value {
+    json!({ "type": "string", "enum": ["en", "de"], "default": "en" })
+}
+
+pub fn all() -> Vec<Tool> {
+    let from = time("Start, RFC 3339");
+    let to = time("End, RFC 3339");
+    vec![
+        Tool { name: "guide", description: "How the data is organised (ownership, packs, raw and minute rows, units, local days, precision) and which tool answers which question. Read first.", input: json!({}), required: &[], class: Class::Small, expert: false, run: meta::guide },
+        Tool { name: "list_installations", description: "Installations shared with the AI: id, neutral label, recorded packs and period, cell types, groups and pairs.", input: json!({ "include_archived": { "type": "boolean", "default": false } }), required: &[], class: Class::Small, expert: false, run: inst::list_installations },
+        Tool { name: "installation_overview", description: "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; recording retention.", input: json!({ "installation": inst() }), required: &["installation"], class: Class::Small, expert: false, run: inst::installation_overview },
+        Tool { name: "latest_values", description: "The last recorded row per pack and of the master's system values, with its age.", input: json!({ "installation": inst(), "packs": packs() }), required: &["installation"], class: Class::Small, expert: false, run: rec::latest_values },
+        Tool { name: "live_state", description: "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms.", input: json!({}), required: &[], class: Class::Live, expert: false, run: live::live_state },
+        Tool { name: "history_series", description: "Chart data on a common time grid (bucket reductions, gaps stay null). No events: use the events tool.", input: json!({ "installation": inst(), "from": from, "to": to, "packs": packs(),
+            "metrics": { "type": "array", "items": { "type": "string", "enum": ["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct", "voltage_v", "temp_max_c", "temp_min_c"] } },
+            "system": { "type": "boolean", "default": false }, "cells_pack": pack(), "max_points": limit(120, 2000) }), required: &["installation", "from", "to"], class: Class::Scan, expert: false, run: rec::history_series },
+        Tool { name: "daily_summary", description: "Per pack and local day: Ah charged and discharged (raw rows), net estimate from minute rows, coverage, SOC and remaining capacity extremes, cycle count.", input: json!({ "installation": inst(), "from": from, "to": to, "packs": packs(), "cursor": cursor() }), required: &["installation", "from", "to"], class: Class::Scan, expert: false, run: rec::daily_summary },
+        Tool { name: "history_rows", description: "Stored rows of one pack (raw or minute, with cells and temperatures); at most 2 days per call.", input: json!({ "installation": inst(), "pack": pack(), "from": from, "to": to, "limit": limit(100, 300), "cursor": cursor() }), required: &["installation", "pack", "from", "to"], class: Class::Scan, expert: false, run: rec::history_rows },
+        Tool { name: "events", description: "Alarms and states with start and end (catalog keys, severity, help id and title).", input: json!({ "installation": inst(), "from": from, "to": to, "packs": packs(), "severity": { "type": "string", "enum": ["info", "warning", "protection", "fault"] }, "limit": limit(200, 1000), "cursor": cursor(), "lang": lang() }), required: &["installation", "from", "to"], class: Class::Scan, expert: false, run: rec::events },
+        Tool { name: "health_report", description: "Per pack and local day: cell spread and rest spread percentiles, cycles, warmest cell, balancing; per pair the current share; cycle rate of the whole period. Default: the last 30 days.", input: json!({ "installation": inst(), "from": time("Start, RFC 3339 (default: 30 days before to)"), "to": time("End, RFC 3339 (default: now)"), "packs": packs(),
+            "pairs": { "type": "array", "items": { "type": "object", "properties": { "plus": pack(), "minus": pack() }, "required": ["plus", "minus"] }, "description": "Default: the stored pairs" }, "cursor": cursor() }), required: &["installation"], class: Class::Heavy, expert: false, run: analysis::health_report },
+        Tool { name: "cell_analysis", description: "One pack's cells over at most 31 days: deviation at rest, top and bottom of charge and under load, resistance, order at the top, balancing periods of the BMS and of assigned devices.", input: json!({ "installation": inst(), "pack": pack(), "from": from, "to": to }), required: &["installation", "pack", "from", "to"], class: Class::Heavy, expert: false, run: analysis::cell_analysis },
+        Tool { name: "parameter_snapshots", description: "Stored parameter blocks (newest first): id, place, time, kind, which board, unconfirmed switches.", input: json!({ "installation": inst(), "address": pack(), "limit": limit(20, 100), "cursor": cursor() }), required: &["installation"], class: Class::Small, expert: false, run: inst::parameter_snapshots },
+        Tool { name: "parameter_snapshot", description: "One parameter block decoded (values with units and raw, function switches by group and bit); with compare_to, before and after.", input: json!({ "installation": inst(), "id": { "type": "integer" }, "compare_to": { "type": "integer", "description": "Another snapshot id" }, "compare_installation": { "type": "string", "description": "Its installation (default: the same)" } }), required: &["installation", "id"], class: Class::Small, expert: false, run: inst::parameter_snapshot },
+        Tool { name: "bms_history", description: "The pack's own history archive as read by the app: records with the board's clock fields, events and values.", input: json!({ "installation": inst(), "pack": pack(), "limit": limit(100, 500), "cursor": cursor() }), required: &["installation", "pack"], class: Class::Small, expert: false, run: inst::bms_history },
+        Tool { name: "firmware_logs", description: "Firmware updates of the installation: place, time, kind, release, result.", input: json!({ "installation": inst(), "limit": limit(20, 100), "cursor": cursor() }), required: &["installation"], class: Class::Small, expert: false, run: inst::firmware_logs },
+        Tool { name: "cell_datasheet", description: "Cell models: the bundled database and the user's own (numbers only), capacity, voltage limits, rates, charge derating.", input: json!({ "id": { "type": "string" }, "query": { "type": "string" } }), required: &[], class: Class::Small, expert: false, run: meta::cell_datasheet },
+        Tool { name: "help_topic", description: "One help page of the app (ids from help_id fields, e.g. topic.healthReport, alarm.ev1.b0).", input: json!({ "id": { "type": "string" }, "lang": lang() }), required: &["id"], class: Class::Small, expert: false, run: meta::help_topic },
+        Tool { name: "sql_schema", description: "Expert: the read-only SQL views of the recording (numeric columns, scaling, helper functions, enum tables).", input: json!({}), required: &[], class: Class::Small, expert: true, run: crate::sql::schema_tool },
+        Tool { name: "sql_query", description: "Expert: one numeric SELECT on the recording's views (v_pack, v_system, v_events, v_sessions) of one installation (`:site`).", input: json!({ "installation": inst(), "sql": { "type": "string", "maxLength": 4096 }, "params": { "type": "array", "items": { "type": "number" }, "maxItems": 16 }, "max_rows": limit(100, 1000) }), required: &["installation", "sql"], class: Class::Scan, expert: true, run: crate::sql::query_tool },
+    ]
+}
+
+/// The tool by name, if it exists and is allowed under the policy now.
+pub fn find(name: &str) -> Option<Tool> {
+    all().into_iter().find(|t| t.name == name)
+}
+
+pub fn input_schema(t: &Tool) -> Value {
+    json!({ "type": "object", "properties": t.input, "required": t.required, "additionalProperties": false })
+}
+
+/// Successes are objects; errors are described by the error schema of the result (`code`, `message`).
+pub fn output_schema() -> Value {
+    json!({ "type": "object" })
+}
+
+pub fn error_value(f: &Fail) -> Value {
+    let mut v = json!({ "code": f.code.as_str(), "message": f.code.message() });
+    if let Some(field) = f.field {
+        v["field"] = json!(field);
+    }
+    v
+}

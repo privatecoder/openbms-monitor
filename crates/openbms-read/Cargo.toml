@@ -19,6 +19,9 @@ dirs = "7"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-std", "macros", "net", "time", "sync"] }
+
 [features]
 # --data-dir and the fixture builder, for tests only; never in a release build
 test-harness = []
