@@ -738,6 +738,43 @@ impl Connection {
         }
     }
 
+    /// The live SOC snapshot of the pack at `address` (0x64/09, capability bit 5; changes nothing): only format 1 with 32
+    /// bytes counts. `policy`: the pack's capability bit 6 (only then are offsets 24–31 its own state).
+    pub fn soc_snapshot(&mut self, address: u8, policy: bool) -> Result<openbms_proto::SocSnapshot> {
+        use openbms_proto::soc_snapshot;
+        let f = self.ascii_as(&soc_snapshot::request(address)?, address, |i| soc_snapshot::parse(i, policy).is_ok())?;
+        Ok(soc_snapshot::parse(&f.info, policy)?)
+    }
+
+    /// The full detection setting of the pack at `address` (0x64/0A, capability bit 6; changes nothing): only the exact
+    /// five-byte policy answer counts (a late CCL step answer has the same length and is refused by its fields).
+    pub fn full_detect(&mut self, address: u8) -> Result<openbms_proto::full_detect::Policy> {
+        use openbms_proto::full_detect;
+        let f = self.ascii_as(&full_detect::read_request(address)?, address, |i| full_detect::parse(i).is_ok())?;
+        Ok(full_detect::parse(&f.info)?)
+    }
+
+    /// Set and persist the full detection (0x64/0B), sent once and never repeated here, like `set_ccl_step`: success is
+    /// RTN 00 echoing the setting; a refusal counts only as RTN 04/05/08 without INFO; anything else after sending leaves
+    /// the outcome open (`SwitchFailure::unclear`). An invalid setting or address sends nothing.
+    pub fn set_full_detect(&mut self, address: u8, s: &openbms_proto::full_detect::Setting) -> std::result::Result<openbms_proto::full_detect::Policy, SwitchFailure> {
+        use openbms_proto::full_detect;
+        let request = full_detect::set_request(address, s).map_err(|e| SwitchFailure { sent: false, error: e.into() })?;
+        let before = self.drop_input().map_err(Error::from).and_then(|_| self.send(&request));
+        self.note_failure(&before, address);
+        before.map_err(|error| SwitchFailure { sent: false, error })?;
+        let limit = self.reply_budget(Class::Ascii, self.timeout);
+        let r = self.ascii_answer_frame(&request, address, &|i| full_detect::parse_set(i, s).is_ok(), limit);
+        self.note_failure(&r, address);
+        let sent = |error: Error| SwitchFailure { sent: true, error };
+        let f = r.map_err(sent)?;
+        match (f.rtn, f.info.is_empty()) {
+            (0x00, _) => full_detect::parse_set(&f.info, s).map_err(|e| sent(e.into())),
+            (rtn, true) if full_detect::Refusal::of_rtn(rtn).is_some() => Err(sent(openbms_proto::Error::Rtn(rtn).into())),
+            _ => Err(sent(openbms_proto::Error::Layout("0x64/0B answer is neither the setting nor a refusal without INFO").into())),
+        }
+    }
+
     /// Modbus FC03/04 read (master only, CAN socket bus).
     pub fn modbus_read(&mut self, function: u8, start: u16, count: u16) -> Result<Vec<u16>> {
         let request = modbus::read_request(function, start, count);
@@ -1962,5 +1999,77 @@ mod tests {
         assert_eq!(scripted(vec![(read.clone(), master_answer(0x00, &[1, 7, 1, 1, 20]))]).ccl_step(0).unwrap().down, 7);
         assert!(scripted(vec![(read.clone(), master_answer(0x00, &[1, 0, 1, 1, 20]))]).ccl_step(0).is_err());
         assert!(matches!(scripted(vec![(read.clone(), vec![])]).ccl_step(0), Err(Error::Timeout(_))));
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+    }
+
+    /// The firmware project's reference snapshot (Light shape).
+    const SNAPSHOT: &str = "01100000000003DDFF9C16300DDE0DDE15E0631F001E07080000000000000000";
+
+    #[test]
+    fn the_full_detection_counts_only_its_exact_answer_and_a_refusal_without_info() {
+        use openbms_proto::full_detect::{self, Effective, Mode, Setting};
+        let s = Setting::new(Mode::Active, 3550, 30).unwrap();
+        let set = full_detect::set_request(3, &s).unwrap();
+        let ok = answer(3, 0x00, &hex("0102371E02"));
+        assert_eq!(scripted(vec![(set.clone(), ok)]).set_full_detect(3, &s).unwrap().effective, Effective::Active);
+        // suspended: still the firmware's acknowledgement of the setting sent
+        let susp = answer(3, 0x00, &hex("0102371E03"));
+        assert_eq!(scripted(vec![(set.clone(), susp)]).set_full_detect(3, &s).unwrap().effective, Effective::Suspended);
+        // RTN 04/05/08 without INFO: definite refusals
+        for rtn in [0x04, 0x05, 0x08] {
+            let f = scripted(vec![(set.clone(), answer(3, rtn, &[]))]).set_full_detect(3, &s).unwrap_err();
+            assert!(f.sent && matches!(f.error, Error::Proto(openbms_proto::Error::Rtn(r)) if r == rtn) && !f.unclear(), "{rtn:02X}");
+        }
+        // a refusal with INFO, another setting echoed, a CCL step shape, an empty RTN 00, silence: open, never success
+        for reply in [answer(3, 0x05, &[0]), answer(3, 0x00, &hex("0101371E01")), answer(3, 0x00, &[1, 1, 1, 1, 20]), answer(3, 0x00, &[]), vec![]] {
+            let f = scripted(vec![(set.clone(), reply.clone())]).set_full_detect(3, &s).unwrap_err();
+            assert!(f.sent && f.unclear(), "{:?}", String::from_utf8_lossy(&reply));
+        }
+        // a broken checksum, a truncated frame, another address: not ours
+        let mut bad = answer(3, 0x00, &hex("0102371E02"));
+        let n = bad.len();
+        bad[n - 2] = if bad[n - 2] == b'0' { b'1' } else { b'0' };
+        assert!(scripted(vec![(set.clone(), bad)]).set_full_detect(3, &s).unwrap_err().unclear());
+        let full = answer(3, 0x00, &hex("0102371E02"));
+        assert!(scripted(vec![(set.clone(), full[..full.len() - 6].to_vec())]).set_full_detect(3, &s).unwrap_err().unclear());
+        assert!(scripted(vec![(set.clone(), answer(2, 0x00, &hex("0102371E02")))]).set_full_detect(3, &s).unwrap_err().unclear());
+        // an invalid setting builds no frame: nothing sent
+        let f = scripted(vec![]).set_full_detect(3, &Setting { mode: Mode::Monitor, threshold_mv: 3600, spread_mv: 0 }).unwrap_err();
+        assert!(!f.sent && !f.unclear());
+        assert!(!scripted(vec![]).set_full_detect(22, &s).unwrap_err().sent);
+        // the read: the exact policy; a late CCL step answer of the same length is not taken for it
+        let read = full_detect::read_request(3).unwrap();
+        assert_eq!(scripted(vec![(read.clone(), answer(3, 0x00, &hex("0101371E00")))]).full_detect(3).unwrap().effective, Effective::Oem);
+        let late = [answer(3, 0x00, &[1, 7, 1, 1, 20]), answer(3, 0x00, &hex("0100000000"))].concat();
+        assert_eq!(scripted(vec![(read.clone(), late)]).full_detect(3).unwrap().setting, Setting::OEM);
+        assert!(scripted(vec![(read.clone(), answer(3, 0x00, &[1, 7, 1, 1, 20]))]).full_detect(3).is_err());
+        assert!(matches!(scripted(vec![(read.clone(), vec![])]).full_detect(3), Err(Error::Timeout(_))));
+        assert!(scripted(vec![(read.clone(), answer(3, 0x04, &[]))]).full_detect(3).is_err());
+    }
+
+    #[test]
+    fn the_snapshot_counts_only_format_1_with_32_bytes() {
+        let read = openbms_proto::soc_snapshot::request(2).unwrap();
+        let s = scripted(vec![(read.clone(), answer(2, 0x00, &hex(SNAPSHOT)))]).soc_snapshot(2, false).unwrap();
+        assert_eq!((s.soc_tenths, s.current_ca, s.ext), (989, -100, None));
+        // 31 or 33 bytes, another format: a layout error, never a snapshot
+        let short = hex(SNAPSHOT)[..31].to_vec();
+        assert!(scripted(vec![(read.clone(), answer(2, 0x00, &short))]).soc_snapshot(2, false).is_err());
+        let long = [hex(SNAPSHOT), vec![0]].concat();
+        assert!(scripted(vec![(read.clone(), answer(2, 0x00, &long))]).soc_snapshot(2, false).is_err());
+        let mut f2 = hex(SNAPSHOT);
+        f2[0] = 2;
+        assert!(scripted(vec![(read.clone(), answer(2, 0x00, &f2))]).soc_snapshot(2, true).is_err());
+        // a late 0x51 answer (32 bytes, a name character first) is skipped while waiting for the snapshot
+        let mut name = b"PACK-SYN".to_vec();
+        name.resize(32, b' ');
+        let late = [answer(2, 0x00, &name), answer(2, 0x00, &hex(SNAPSHOT))].concat();
+        assert_eq!(scripted(vec![(read.clone(), late)]).soc_snapshot(2, false).unwrap().soc_rounded, 99);
+        // silence, another address
+        assert!(matches!(scripted(vec![(read.clone(), vec![])]).soc_snapshot(2, false), Err(Error::Timeout(_))));
+        assert!(scripted(vec![(read.clone(), answer(1, 0x00, &hex(SNAPSHOT)))]).soc_snapshot(2, false).is_err());
     }
 }
