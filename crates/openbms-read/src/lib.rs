@@ -8,6 +8,7 @@ pub mod db;
 pub mod error;
 pub mod query;
 pub mod schema;
+pub mod store;
 
 #[cfg(any(test, feature = "test-harness"))]
 pub mod fixture;

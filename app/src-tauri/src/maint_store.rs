@@ -1047,30 +1047,13 @@ pub struct StoredSnapshot {
     pub patch: Option<String>,
 }
 
-/// The function switches of a parameter block (bytes 151..159), None for a block too short.
-fn switches_of(block: &[u8]) -> Option<&[u8]> {
-    block.get(151..159)
-}
-
 /// `read` (newest first, `older` after it, same board only): it follows a refused write with no write in between, it
 /// shows the refused block's switches, and they differ from the read right before the refusal (the stored state then;
 /// unknown counts as differing). Once a restart brought back the stored switches, or they changed otherwise, no flag.
+/// The rule itself lives in the reader crate, so the MCP server marks the same blocks.
 fn switches_unconfirmed(read: &StoredSnapshot, older: &[StoredSnapshot]) -> bool {
-    let mut same = older.iter().filter(|x| x.bms_serial == read.bms_serial);
-    while let Some(x) = same.next() {
-        match x.kind.as_str() {
-            "written" => return false,
-            "refused" => {
-                if switches_of(&x.block) != switches_of(&read.block) {
-                    return false;
-                }
-                let stored = same.find(|y| y.kind == "read");
-                return stored.is_none_or(|y| switches_of(&y.block) != switches_of(&read.block));
-            }
-            _ => {}
-        }
-    }
-    false
+    let snap = |x: &StoredSnapshot| openbms_read::store::Snap { id: x.id, address: x.address, bms_serial: x.bms_serial.clone(), at: x.at, kind: x.kind.clone(), block: x.block.clone() };
+    openbms_read::store::switches_unconfirmed(&snap(read), &older.iter().map(snap).collect::<Vec<_>>())
 }
 
 /// A firmware log in the index.

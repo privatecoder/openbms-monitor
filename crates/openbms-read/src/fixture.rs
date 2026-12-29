@@ -40,6 +40,7 @@ CREATE TABLE installation_links(installation TEXT NOT NULL, endpoint TEXT NOT NU
 CREATE TABLE master_serial(installation TEXT PRIMARY KEY, serial TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE boards(id INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, bms_serial TEXT NOT NULL,
   battery_serial TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, current_at INTEGER, serial_canonical INTEGER, gone INTEGER);
+CREATE TABLE serial_alias(id INTEGER PRIMARY KEY, board INTEGER NOT NULL, serial TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE place(installation TEXT NOT NULL, address INTEGER NOT NULL, cell_type TEXT NOT NULL, PRIMARY KEY(installation, address)) WITHOUT ROWID;
 CREATE TABLE layout(installation TEXT PRIMARY KEY, groups TEXT, pairs TEXT);
 CREATE TABLE diagnosis(installation TEXT PRIMARY KEY, data TEXT NOT NULL);
