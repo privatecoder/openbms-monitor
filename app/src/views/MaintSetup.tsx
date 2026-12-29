@@ -40,7 +40,7 @@ export function KindSelect({ value, onChange, label, disabled }: { value: PortKi
 export function PortInput({ kind, value, ports, onChange, onRefresh, label, disabled }: { kind: PortKind; value: string; ports: string[]; onChange: (v: string) => void; onRefresh: () => void; label: string; disabled: boolean }) {
   const { t } = useTranslation();
   return kind === "tcp"
-    ? <input className={input} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} placeholder="192.168.1.10:4196" aria-label={`${label}: ${t("conn.host")}`} />
+    ? <input className={input} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)} placeholder="192.0.2.10:4196" aria-label={`${label}: ${t("conn.host")}`} />
     : <PortSelect value={value} ports={ports} onRefresh={onRefresh} onChange={onChange} label={label} disabled={disabled} />;
 }
 

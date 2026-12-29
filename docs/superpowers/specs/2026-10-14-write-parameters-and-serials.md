@@ -1,6 +1,6 @@
 # Writing parameters and serial numbers
 
-Status: draft r2, 2026-10-14 (r1 reviewed: `.orch/reviewer-codex-6-sol-write-params-r1.md` in the knowledge base).
+Status: implemented, draft r2, 2026-10-14 (r1 reviewed, notes kept outside the repo).
 
 ## Why
 

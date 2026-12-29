@@ -1,6 +1,6 @@
 # Installations own the data
 
-Status: approved r3, 2026-10-14 (r1/r2 reviewed: `.orch/reviewer-codex-6-sol-installations-r1.md`, `-r2.md` in the knowledge base; their decisions are taken over below).
+Status: implemented, approved r3, 2026-10-14 (r1/r2 reviewed, notes kept outside the repo; their decisions are taken over below).
 
 ## Why
 

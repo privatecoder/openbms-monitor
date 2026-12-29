@@ -1,6 +1,6 @@
 # Firmware update in the app: design
 
-Status: draft for review, 2026-10-11.
+Status: implemented (draft for review, 2026-10-11).
 
 ## Goal
 

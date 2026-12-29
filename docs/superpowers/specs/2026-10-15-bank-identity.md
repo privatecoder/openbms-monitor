@@ -1,6 +1,6 @@
 # Right bank before writing
 
-Status: r2 implemented (branch feat/bank-identity), 2026-10-15 (r1 reviewed: `.orch/reviewer-codex-6-sol-bank-identity-r1.md` in the knowledge base).
+Status: r2 implemented, 2026-10-15 (r1 reviewed, notes kept outside the repo).
 
 ## Why
 
@@ -8,7 +8,7 @@ Status: r2 implemented (branch feat/bank-identity), 2026-10-15 (r1 reviewed: `.o
 
 The flash path already compares the master's BMS serial (0xA4 at address 0) with the installation (`maint::check_bank`). That does not help here: on RS485-1/2 a master with slaves never answers, and the CAN socket shows no BMS serial at all.
 
-## Identity (r2, after review `.orch/reviewer-codex-6-sol-bank-identity-r1.md`)
+## Identity (r2, after the r1 review)
 
 A board is known by its BMS serial (String 2, 0xA4, `boards.bms_serial` plus `aliases`; at address 0 also `master_serial`). Placeholder and empty values identify nothing. A pack at address X read with BMS serial S, against installation I, is one of:
 

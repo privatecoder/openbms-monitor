@@ -833,7 +833,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
           ))}
         </div>
         {kind === "tcp" ? (
-          <input className={input} value={target} disabled={fixed} onChange={(e) => setTarget(e.target.value)} placeholder="192.168.1.10:4196" aria-label={t("conn.host")} />
+          <input className={input} value={target} disabled={fixed} onChange={(e) => setTarget(e.target.value)} placeholder="192.0.2.10:4196" aria-label={t("conn.host")} />
         ) : (
           <div className="flex items-center gap-1">
             <select className={input} value={target} disabled={fixed} onChange={(e) => setTarget(e.target.value)} aria-label={t("conn.port")}>

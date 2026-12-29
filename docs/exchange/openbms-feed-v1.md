@@ -11,7 +11,7 @@ When the Home Assistant add-on "Seplos BMS" polls the bank, OpenBMS Monitor can'
 - No writes over MQTT. Writing parameters, calibration, restart, BMS history, firmware and diagnostics that ask the BMS itself still need a direct Monitor session. For that session the add-on is stopped.
 - No archive in the add-on. The Monitor records only while it receives.
 - No change to the HA entities or the discovery output.
-- No cell catalogue or external balancer settings over MQTT. Those stay Monitor configuration and travel via `seplos-bank-settings` v1.
+- No cell catalogue or external balancer settings over MQTT. Those stay Monitor configuration: installation ZIPs carry the cell choices and device assignments; own cell models are global to the Monitor.
 
 ## Add-on: the switch
 
@@ -106,17 +106,17 @@ No Modbus header or CRC; the Monitor uses `SystemValues::from_registers`.
 - `meta.packs[]` fields `r51`, `a2`, `a4`, `maint` (the raw 64/03 identity; the field keeps its name), `r47` are each `null` or `{"t", "hex"}`. `a2`/`a4` are exactly 30 string bytes (60 hex characters) without frame, CRC or address byte; ASCII A2/A4 INFO and binary EMU1101-EXT A2/A4 DATA share this layout. Nothing is invented: on OEM firmware over UART1 the add-on reads no A2, so it is `null`.
 - `ccl` is the master's CCL decrease step, the raw 64/07 INFO of EMU1101-EXT (5 bytes, 10 hex characters: format 01, decrease step 1–20, increase step 01, minimum 01, maximum 14) with the time right after the answer. It is present only while the add-on's own HA value `ccl_decrease_step` is: only on address 0 with read capability 0x0010, never older than 30 minutes (1800 s), and `null` at once after a definitive refusal or a malformed answer; silence keeps the last confirmed answer until it is that old. Every other pack has `null`. A new read, the expiry or the clearing republishes `meta`. It is read-only information: the Monitor shows it and never writes the step over MQTT.
 - `meta` caches the per-pack identity and the parameters with their original read times. Changes update the cache and are not new measurements. A Monitor that joins late thus has the parameters and serial numbers at once.
-- The sets are proposals for the chosen installation in the Monitor, never silent changes to its local settings.
+- The Monitor v1 ignores `sets`: they change nothing in its local settings and are not offered as proposals.
 
 ## Monitor: the third connection type
 
 - **Connection type** "Home Assistant (MQTT)": broker host, port, user, password, optional TLS, base topic.
-- **Connected** means fresh measurements arrive. A retained `meta.on=true` alone is not enough. If `on` is false: "Feed is off — turn it on in the Seplos BMS app".
+- **Connected** means the broker accepted the connection; the Monitor then subscribes, and the feed counts as live only once fresh measurements arrive. A retained `meta.on=true` alone is not enough. If `on` is false: "Feed is off — turn it on in the Seplos BMS app".
 - **Adapter:**
   - each `pack/<DIP>` becomes a `PackUpdate` with `read_at = r42.t`; status events use `r44.t` in the history call too, not the arrival time;
   - `system` becomes a `SystemUpdate`;
   - everything goes through the existing store/recording path;
-  - duplicates (`boot`, `seq`) are dropped; when `boot` changes, the gap stays a gap.
+  - within a `boot` only a strictly increasing `seq` passes (duplicates and older ones are dropped); when `boot` changes, the gap stays a gap.
 - **Clocks:**
   - pair distances come from the source read times;
   - the live window runs in source time (`sent_at` plus monotonic time since receipt), because `livePairs.ts` / `pairs.ts` filter against the local `Date.now()` today;

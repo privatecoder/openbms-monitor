@@ -1,7 +1,7 @@
 # Simulated test environment: a stateful bank in the browser, walkthroughs with screenshots
 
-Status: r1, 2026-12-29 (design only; implemented after the current work on `views/Firmware.tsx`, `flashRun.ts`,
-`views/Sidebar.tsx`, `api.ts`, `components/FullDetect*.tsx` and `demo/fullDetect.ts` has merged).
+Status: implemented in 0.4.7-beta (`app/src/sim/`, `app/e2e/`). This is the r1 design; where it differs, the code is
+the reference (the corrections below name the main differences).
 
 ## Why
 
@@ -287,8 +287,10 @@ Each flow is a script in the harness (`app/e2e/flows/*.e2e.ts`) and a section of
 ### Connection (sidebar)
 
 - **C1 RS485-1/2 connect**: choose installation → bus RS485-1/2, port from the installation → „Verbinden“ → `connect`
-  (answered 00) → `scan` → `serial_numbers` per pack (boards same/new) → `bank_reads_done` → `start_polling` →
-  `pack` events every second. Variants: view only (nothing stored, writes hidden), fixed count, address.
+  (answered 00) → `scan` → `start_polling` (every 2 s) → `serial_numbers` per pack (boards same/new) →
+  `bank_reads_done` → `pack` events. Polling starts before the serial reads. A bank of four finds 00–03 with a quiet
+  master (DIP 5–8 OFF) and 01–03 with a master that polls. Variants: view only (nothing stored, writes hidden), fixed
+  count, address.
 - **C2 CAN socket connect**: `connect` returns the profile from the master's identity fixture (patched listed /
   patched unlisted / unknown-patch / no-0x64); `system_once`; with a patched master and marker off, the slave count
   from the profile decides the polled set („answeredSlaves“); with marker on the note „Wartung aktiv“; `pack_probes`
@@ -469,38 +471,36 @@ part of the app bundle and not run by vitest (files end in `.e2e.ts`, outside `s
 
 ```
 app/e2e/
-  playwright.config.ts   // webServer: npm run dev (port 1420, reuse), projects de/en (+ optional webkit-de), outputDir ../e2e-out/results
-  fixtures.ts            // test.extend: sim (open/state/fault/meter/idle), shot, key-based expects
-  report.ts              // writes e2e-out/index.html: per scenario and flow the DE and EN shots side by side, with the step text
+  playwright.config.ts   // webServer: vite on port 1430 (E2E_PORT), Chrome (CHROMIUM_PATH, else the installed Chrome), projects de/en, outputDir ../e2e-out/results
+  fixtures.ts            // test.extend: sim (open/state/fault/pick/call/t/key/calls), shot; helpers seeKey, button, nav
+  report.mjs             // writes e2e-out/index.html: per scenario and flow the DE and EN shots side by side, with the step text
   flows/
-    connection.e2e.ts  parameters.e2e.ts  multiwrite.e2e.ts  fulldetect.e2e.ts
-    firmware-image.e2e.ts  firmware-bench.e2e.ts  firmware-bus.e2e.ts  firmware-series.e2e.ts
-    firmware-refusals.e2e.ts  firmware-recovery.e2e.ts  postcheck.e2e.ts  marker.e2e.ts  diagnosis.e2e.ts
+    connection.e2e.ts  parameters.e2e.ts  writes.e2e.ts  firmware.e2e.ts  banner.e2e.ts  diagnosis.e2e.ts
+    fixes.e2e.ts  steps.ts
 app/e2e-out/             // git-ignored: shots/<scenario>/<flow>/<lang>/<nn>-<step>.png, results/, index.html
 ```
 
-`package.json` scripts: `"e2e": "playwright test -c e2e/playwright.config.ts"`, `"e2e:shots": "… && node e2e/report.ts"`
-(or `tsx`), `"e2e:one": "… --grep"`. `.gitignore`: `app/e2e-out/`.
+`package.json` scripts: `"e2e": "playwright test -c e2e/playwright.config.ts"`, `"e2e:shots": "…; node e2e/report.mjs"`,
+`"e2e:report"`, `"e2e:types": "tsc --noEmit -p e2e"`. `.gitignore`: `app/e2e-out/`.
 
 ### Fixture API
 
 ```ts
-test("F3 upgrade recognised", async ({ sim, shot, expectKey }) => {
+test("F3 upgrade recognised", async ({ page, sim, shot }) => {
   await sim.open("one-light154", { view: "firmware", speed: 10 });          // lang from the project
-  await expectKey("maint.live.master", { text: /EMU1101-EXT Light 1\.5\.4/ });
+  await seeKey(page, sim, "maint.live.master", { text: /EMU1101-EXT Light 1\.5\.4/ });
   await sim.pick("/sim/images/EMU1101-EXT Light 1.5.7.ehex");
-  await page.getByRole("button", { name: sim.t("fw.chooseImage") }).click();
+  await (await button(page, sim, "fw.chooseImage")).click();
   await shot("image-chosen");
   …
-  await sim.idle();                                                          // the run's timers are done
-  await expectKey("fw.okTitle"); await shot("result");
+  await seeKey(page, sim, "fw.okTitle"); await shot("result");
   expect((await sim.state()).packs[0].firmware).toBe("ext-light-1.5.7");
 });
 ```
 
-- `sim.open(id, { view, pack, fault, speed, theme })` sets `localStorage.lang` in an init script, opens
+- `sim.open(id, { view, speed, fault, ui })` sets `localStorage.lang` in an init script, opens
   `/?sim=<id>&view=…`, waits for `window.__sim`, hides the overlay.
-- `expectKey(key, vars?)` resolves the text with the app's own `t` in the page (`__sim.t`), so assertions hold in DE
+- `seeKey(page, sim, key, vars?)` resolves the text with the app's own `t` in the page (`__sim.t`), so assertions hold in DE
   and EN without hard-coded strings; regex vars for values.
 - `shot(step)` writes the PNG for the current project's language; numbered per flow.
 - A `page.on("console")` guard fails the test on `sim: … not simulated`, React errors and unhandled rejections.
@@ -511,9 +511,9 @@ test("F3 upgrade recognised", async ({ sim, shot, expectKey }) => {
 
 ```sh
 cd app
-PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install          # once, after the devDependency is added
+npm ci                                                  # no browser download: CHROMIUM_PATH or the installed Chrome
 npm run e2e                                             # all flows, DE and EN, assertions + screenshots
-npm run e2e -- --grep "F7"                              # one flow
+npm run e2e -- --grep F7                                # one flow
 npm run e2e:shots && open e2e-out/index.html            # contact sheet for review
 ```
 
@@ -524,7 +524,7 @@ silence. The Playwright MCP can drive the same URLs for exploratory checks.
 
 AGENTS.md requires a CI step for every listed command: `ci.yml` gets `npx playwright test -c e2e/playwright.config.ts
 --reporter=line` with `channel: "chrome"` (Chrome is on the macOS runners), uploading `app/e2e-out/` as an artifact on
-failure only, and the bundle guard `! grep -rq OPENBMS_SIM_BUNDLE app/dist` after „Frontend build“.
+failure only, and the bundle guard `tools/check_sim_bundle.sh` after „Frontend build“.
 
 ## Checklist: „logisch und korrekt“ per flow
 

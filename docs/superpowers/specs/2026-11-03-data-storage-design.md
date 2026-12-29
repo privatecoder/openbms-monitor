@@ -1,12 +1,14 @@
 # Data & storage: overview, freeing space, backup
 
+Status: implemented.
+
 ## Intent
 
 The recording grows (a real 12-pack bank reached ~90 MB after a few weeks with every poll kept). The user wants to
 see how much the app's data takes and, at some point, free that space again, with the option of a ZIP backup before
 anything is deleted. Normal operation stays covered by the existing retention (Recording sheet: every poll for N
-days, then minute values); this feature is the deliberate manual exception. Advice from a second reviewer (Codex,
-`.orch/advice-storage.md`) is folded in.
+days, then minute values); this feature is the deliberate manual exception. Advice from a second reviewer (notes kept outside the
+repo) is folded in.
 
 ## Goals
 

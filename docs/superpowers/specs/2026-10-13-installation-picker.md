@@ -1,6 +1,8 @@
 # Several installations: pick, name, create, delete
 
-Status: implemented, 2026-10-13 (draft r2; r1 reviewed: `.orch/reviewer-codex-6-sol-installation-picker-r1.md` in the knowledge base). Builds on `2026-10-12-maintenance-mode-design.md` (binding) and the implemented stage 1 + guided panel (`docs/superpowers/specs/2026-10-13-maintenance-panel-flow.md`). Superseded in parts by `2026-10-13-simple-flash-flow.md` (2026-10-13).
+Status: implemented, 2026-10-13 (draft r2; r1 reviewed, notes kept outside the repo). Builds on `2026-10-12-maintenance-mode-design.md` (binding) and the implemented stage 1 + guided panel (`docs/superpowers/specs/2026-10-13-maintenance-panel-flow.md`). Superseded in parts by `2026-10-13-simple-flash-flow.md` (2026-10-13).
+
+> **Historical.** The picker in the panel header described below no longer exists: the installation is chosen in the sidebar (`app/src/views/Sidebar.tsx`, kept across starts; none = „Nur ansehen“), and the pack bus panel follows that choice.
 
 ## Why
 

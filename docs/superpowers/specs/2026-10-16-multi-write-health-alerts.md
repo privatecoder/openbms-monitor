@@ -1,6 +1,6 @@
 # Parameters to several packs, health report, notifications
 
-Status: r2, 2026-10-16 (r1 reviewed: `.orch/reviewer-codex-6-sol-multi-write-health-alerts-r1.md` in the knowledge base; findings marked „review n“).
+Status: implemented, r2, 2026-10-16 (r1 reviewed, notes kept outside the repo; findings marked „review n“).
 
 Three independent features; one document because they share the review. Each is shipped on its own.
 

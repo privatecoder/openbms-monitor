@@ -4,6 +4,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+Status: implemented; checkboxes are not maintained.
+
 **Goal:** Flash any pack of a multi-pack bank from the app with USB adapters on both buses (UART1 control, UART0 work). The master's polling is stopped either by maintenance mode of the patched master (CID2 0x64) or by DIP 5–8 OFF. Every risky action is unlocked only after a fresh measurement, and an open maintenance session stays visible until it has been ended and verified.
 
 **Architecture:**
@@ -3481,7 +3483,7 @@ export function MaintSetup({ overview, onSaved }: { overview: MaintOverview; onS
           <option value="tcp">{t("conn.tcp")}</option>
         </select>
         {kind === "tcp"
-          ? <input className={input} value={value} onChange={(e) => setValue(e.target.value)} placeholder="192.168.1.10:4196" />
+          ? <input className={input} value={value} onChange={(e) => setValue(e.target.value)} placeholder="192.0.2.10:4196" />
           : <select className={input} value={value} onChange={(e) => setValue(e.target.value)}><option value="">{t("conn.port")}</option>{ports.map((p) => <option key={p}>{p}</option>)}</select>}
       </div>
       <p className="text-muted">{t("maint.setup.controlHint")}</p>

@@ -25,7 +25,7 @@ export function shares(currents: Map<number, (number | null)[]>): Map<number, (n
 export const packColor = (address: number, dark: boolean) =>
   `hsl(${Math.round((address * 137.508 + 190) % 360)} ${dark ? 62 : 58}% ${dark ? 64 : 42}%)`;
 
-/** File name for an export: openbms_192.168.1.10-4196_2026-10-10_18-05.jsonl (local time). */
+/** File name for an export: openbms_192.0.2.10-4196_2026-10-10_18-05.jsonl (local time). */
 export function exportName(site: string, ext: string, now = new Date()) {
   const z = (n: number) => String(n).padStart(2, "0");
   const s = site.replace(/^.*[\\/]/, "").replace(/[^A-Za-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "") || "history";
