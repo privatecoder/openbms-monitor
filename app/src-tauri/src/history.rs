@@ -59,7 +59,7 @@ CREATE INDEX events_start ON events(start);
 
 /// Migrations of an existing file, in order; a new file gets SCHEMA and counts them as done. The SQL is frozen
 /// as it was written: later changes are new steps.
-const MIGRATIONS: &[crate::migrate::Step] = &[site_keys, pack_spread, pack_balancing];
+const MIGRATIONS: &[crate::migrate::Step] = &[site_keys, pack_spread, pack_balancing, pack_filter_per_site];
 
 /// 1: `pack` and `system` keyed per site (from their session), so compaction no longer merges two installations'
 /// rows of the same minute. Rows whose session is gone were in no site's view; they keep the empty site.
@@ -113,6 +113,36 @@ fn pack_balancing(db: &Connection) -> rusqlite::Result<()> {
          ALTER TABLE pack ADD COLUMN bal_rows INTEGER;
          ALTER TABLE pack ADD COLUMN bal_n INTEGER;",
     )
+}
+
+/// 4: an earlier build's one pack list for every installation (`settings.packs`) goes to each installation that has
+/// recorded (`sites`) and has no choice of its own, so the upgrade never widens what one of them records; installations
+/// without a recording so far record every pack. The move is kept as `moved` (shown until dismissed) and the old key
+/// goes, so a repeat changes nothing. Plain JSON, not `Settings`, so the step stays as it is when the type changes.
+fn pack_filter_per_site(db: &Connection) -> rusqlite::Result<()> {
+    let Some(raw) = db.query_row("SELECT value FROM meta WHERE key = 'settings'", [], |r| r.get::<_, String>(0)).optional()? else { return Ok(()) };
+    // a value this step cannot read is left exactly as it is (the app then starts from defaults, as before)
+    let Ok(Value::Object(mut s)) = serde_json::from_str::<Value>(&raw) else { return Ok(()) };
+    let Some(old) = s.remove("packs") else { return Ok(()) };
+    let packs: Vec<u64> = old.as_array().map(|a| a.iter().filter_map(Value::as_u64).filter(|p| *p <= u8::MAX as u64).collect()).unwrap_or_default();
+    if !packs.is_empty() {
+        let sites: Vec<String> = db.prepare("SELECT site FROM sites WHERE site <> '' ORDER BY site")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let targets = s.entry("targets").or_insert_with(|| json!({}));
+        if !targets.is_object() {
+            *targets = json!({});
+        }
+        let t = targets.as_object_mut().expect("an object");
+        let mut moved = vec![];
+        for site in sites {
+            if !t.contains_key(&site) {
+                t.insert(site.clone(), json!({ "packs": packs }));
+                moved.push(site);
+            }
+        }
+        s.insert("moved".into(), json!({ "packs": packs, "sites": moved }));
+    }
+    db.execute("UPDATE meta SET value = ?1 WHERE key = 'settings'", [Value::Object(s).to_string()])?;
+    Ok(())
 }
 
 fn mark_migration(db: &Connection, n: usize) -> rusqlite::Result<()> {
@@ -188,11 +218,8 @@ pub struct Settings {
     pub keep_full_days: u32,
     /// Days minute values are kept after that; 0 = forever.
     pub keep_minutes_days: u32,
-    /// An earlier build's one pack list for every installation (empty: all). Only read: `attach` gives it to every
-    /// installation that has recorded (`upgrade_legacy`), so the upgrade never widens what one of them records.
-    #[serde(rename = "packs", skip_serializing)]
-    pub legacy_packs: Vec<u8>,
-    /// That move, shown in the recording until dismissed: the list and the installations that got it.
+    /// Migration 4's move of an earlier build's one pack list to the installations that recorded under it, shown in
+    /// the recording until dismissed: the list and the installations that got it.
     pub moved: Option<MovedTargets>,
 }
 
@@ -205,7 +232,7 @@ pub struct MovedTargets {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: false, targets: BTreeMap::new(), system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0, legacy_packs: vec![], moved: None }
+        Settings { enabled: false, targets: BTreeMap::new(), system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0, moved: None }
     }
 }
 
@@ -231,23 +258,6 @@ impl Settings {
         self.targets.get(site).and_then(|t| t.system).unwrap_or(self.system)
     }
 
-    /// An earlier build's global pack list goes to every installation in `sites` (those that recorded under it) that
-    /// has no choice of its own; installations added later record every pack. True when something moved.
-    pub fn upgrade_legacy(&mut self, sites: &[String]) -> bool {
-        let packs = std::mem::take(&mut self.legacy_packs);
-        if packs.is_empty() {
-            return false;
-        }
-        let mut moved = vec![];
-        for s in sites.iter().filter(|s| !s.is_empty()) {
-            if !self.targets.contains_key(s) {
-                self.targets.insert(s.clone(), Target { packs: Some(packs.clone()), system: None });
-                moved.push(s.clone());
-            }
-        }
-        self.moved = Some(MovedTargets { packs, sites: moved });
-        true
-    }
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -396,15 +406,6 @@ impl History {
             .map_err(|e| e.to_string())?
             .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .unwrap_or_default();
-        // an earlier build's global pack list: to every installation that recorded under it, written at once
-        let sites: Vec<String> = db
-            .prepare("SELECT site FROM sites ORDER BY site")
-            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
-            .map_err(|e| e.to_string())?;
-        if self.settings.upgrade_legacy(&sites) {
-            db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('settings', ?1)", [serde_json::to_string(&self.settings).map_err(|e| e.to_string())?])
-                .map_err(|e| e.to_string())?;
-        }
         // events left open by a crash end where their session's data ends, never before they began
         db.execute("UPDATE events SET end = MAX(start, COALESCE((SELECT last FROM sessions WHERE id = events.session), start)) WHERE end IS NULL", [])
             .map_err(|e| e.to_string())?;
@@ -2262,12 +2263,20 @@ mod tests {
             h.pack(1000, 2, &pack_update(2, 1.0, &[3.3], &[]));
             h.disconnected();
         }
-        // the settings as an earlier build kept them: one list (pack 2) for every installation
-        Connection::open(&path).unwrap()
-            .execute("UPDATE meta SET value = ?1 WHERE key = 'settings'", [r#"{"enabled":true,"packs":[2],"system":true,"interval_s":0,"keep_full_days":30,"keep_minutes_days":0}"#])
-            .unwrap();
+        // the settings as an earlier build kept them: one list (pack 2) for every installation, before migration 4
+        let old = r#"{"enabled":true,"packs":[2],"system":true,"interval_s":0,"keep_full_days":30,"keep_minutes_days":0}"#;
+        drop(h);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute("UPDATE meta SET value = ?1 WHERE key = 'settings'", [old]).unwrap();
+            c.execute("UPDATE meta SET value = '3' WHERE key = 'migration'", []).unwrap();
+        }
         let mut h = History::default();
         h.open(&path).unwrap();
+        // a numbered step with its copy of the file as it was
+        let backup = crate::migrate::backup_path(&path, 4);
+        let kept: String = Connection::open(&backup).unwrap().query_row("SELECT value FROM meta WHERE key = 'settings'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, old);
         let s = h.status().settings;
         assert!(!s.records("inst-a", 1) && s.records("inst-a", 2) && !s.records("inst-b", 1));
         // an installation added later is its own: every pack
@@ -2281,6 +2290,13 @@ mod tests {
         let s = h.status().settings;
         assert!(!s.records("inst-a", 1) && s.records("inst-a", 2) && s.interval_s == 10);
         assert_eq!(s.moved.map(|m| m.packs), Some(vec![2]));
+        // the step again (after an interruption) changes nothing
+        drop(h);
+        let c = Connection::open(&path).unwrap();
+        let get = |c: &Connection| c.query_row("SELECT value FROM meta WHERE key = 'settings'", [], |r| r.get::<_, String>(0)).unwrap();
+        let before = get(&c);
+        pack_filter_per_site(&c).unwrap();
+        assert_eq!(get(&c), before);
     }
 
     #[test]
@@ -2823,7 +2839,7 @@ mod tests {
         // and its writes (without a site) fail instead of landing under a wrong key
         assert!(Connection::open(&path).unwrap().execute("INSERT INTO pack(pack, t, session, n) VALUES(1, 1, 1, 1)", []).is_err());
         // the copy holds the file as it was
-        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-1".to_string(), "history.sqlite.bak-2".to_string(), "history.sqlite.bak-3".to_string()]);
+        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-1".to_string(), "history.sqlite.bak-2".to_string(), "history.sqlite.bak-3".to_string(), "history.sqlite.bak-4".to_string()]);
         let bak = Connection::open(path.with_file_name("history.sqlite.bak-1")).unwrap();
         let n: i64 = bak.query_row("SELECT COUNT(*) FROM pack", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 4);
@@ -2840,7 +2856,7 @@ mod tests {
         // opening again: nothing to migrate, no new copy, nothing lost
         let mut h = History::default();
         h.open(&path).unwrap();
-        assert_eq!(crate::migrate::backups(&path).len(), 3);
+        assert_eq!(crate::migrate::backups(&path).len(), MIGRATIONS.len());
         assert_eq!(pack_rows(&path).len(), 5);
         let n: i64 = reader(&path).unwrap().query_row("SELECT COUNT(*) FROM system WHERE t >= ?1", [20 * DAY_MS], |r| r.get(0)).unwrap();
         assert_eq!(n, 2);
