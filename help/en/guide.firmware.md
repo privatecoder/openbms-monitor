@@ -16,16 +16,17 @@ The guide gives the order, the decision and the expected result; conditions and 
    - **C – bank with patched firmware on the master (EMU1101-EXT from Light 1.5.4 / Full 1.6.4)**
      1. Press “Halt master”. Expected: the master reports 0 slaves, the status line shows “Bus quiet”.
      2. If the master refuses, or the app does not offer “Halt master”, it names the reason; then make the bus quiet with DIP 5–8 as in case B and go on as in case B afterwards too. → [Patched firmware: release bits](#topic.patchGates)
-5. Above the pack list choose the image once (“Choose .ehex file”). Released original firmware and listed EMU1101-EXT builds (known checksum) go directly; only an image the app does not know needs “Allow custom firmware”; with patched firmware the app first shows what the release bits mean afterwards. → [Firmware update](#topic.firmware)
+5. Above the pack list choose the image (“Choose .ehex file”). With an unknown checksum check the source and “Allow custom firmware”; the app then names file and checksum at every confirmation. → [Firmware update](#topic.firmware)
 6. Only in case C, decide right after choosing the image: if the new image for the master has no patch functions (original or custom firmware without maintenance functions), C′ applies at the end: neither pick nor flash the master now, only the slaves; it follows after “Release master”. The app shows this at the master's row and keeps “Check & flash” locked there. → [Maintenance on the RS485-1/2 bus](#topic.maintenance)
 7. Wait for the pack list: every pack that answers is listed with its version and “Check & flash”; if one is missing, “Search again”. If the app reports another bank on the port, settle that first. → [Maintenance on the RS485-1/2 bus](#topic.maintenance)
 8. Flash. Only one of the two ways: → [Maintenance on the RS485-1/2 bus](#topic.maintenance)
    - **One pack**
      1. In its row “Check & flash”: the app checks bus, installation and target and then writes the firmware right away, without a further dialog. Do not disconnect power or cable during the update.
    - **Several packs as a series**
-     1. Tick the packs (or “All”; with C′ untick the master again), then “Flash selected”, type the confirmation shown and “Start series”: `FLASH <n> PACKS` with released original firmware and listed EMU1101-EXT builds, `FLASH CUSTOM <n> PACKS` with an image the app does not know. Expected: the slaves by address first, the master last; every pack is checked before and compared after.
-9. Read the result: a single update shows “Update complete” and the before/after comparison; a series at its end “Flashed · stopped · not flashed” and one line per pack. Expected: no difference. If something stops, go on with the last step. → [Firmware update](#topic.firmware)
-10. Give the bus back to the master, only in the case from above (with C either C or C′): → [Maintenance on the RS485-1/2 bus](#topic.maintenance)
+     1. Tick the packs (or “All”; with C′ untick the master again), then “Flash selected”. Check the targets, type the text shown and “Start series”. Expected: the slaves by address first, the master last.
+9. Read the result: green “Update complete” only once everything was checked; otherwise the app names the open check. A series shows “Flashed · stopped · not flashed” at its end and one line per pack. If something stops, go on with the last step. → [Firmware update](#topic.firmware)
+10. Post-flash check while the bus is still quiet: below the result every address stands with its result. “Read all” compares version, name, serial number, identity and parameters with the state before the flash. Expected: no address “changed” or “open”; an open bootloader record is settled first. → [Firmware update](#topic.firmware)
+11. Give the bus back to the master, only in the case from above (with C either C or C′): → [Maintenance on the RS485-1/2 bus](#topic.maintenance)
     - **A**
       1. Nothing to do.
     - **B**
@@ -37,7 +38,8 @@ The guide gives the order, the decision and the expected result; conditions and 
       2. Under “Done” tick “DIP 5–8 of the master are OFF” and press “Release master” while the patched firmware still runs. Expected: “Marker ended. The master works without slaves”, bus quiet; only then “Check & flash” at the master becomes free.
       3. Flash the master as above.
       4. Set DIP 5–8 of the master back. Expected: “Master polls N slaves”.
-11. Only if something stops, the case that fits:
+12. In the post-flash check “Connect again”. Expected: “All packs answer”; otherwise it names the missing ones, which are read again per address. Then check clock, ways and hard stop under Parameters. → [Firmware update](#topic.firmware)
+13. Only if something stops, the case that fits:
     - **Series stopped**
       1. Read the stopped pack's line: it names the reason; packs not reached read “not flashed”. Repeat nothing blindly. → [Maintenance on the RS485-1/2 bus](#topic.maintenance)
       2. Find the cause, then flash the remaining packs on their own or in a new series, and give the bus back as above afterwards.

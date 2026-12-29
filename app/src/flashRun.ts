@@ -19,7 +19,11 @@ export interface RunMark { id: number; installation: string | null; port: string
 
 /** The post-flash check of one installation and port: every address the panel found, the result of its flash with the
  *  pinned state before it (`comparison.before`), and the latest re-read. */
-export interface PostRow { address: number; outcome: FlashOutcome | null; comparison: FlashComparison | null; at: number }
+export interface PostRow {
+  address: number; outcome: FlashOutcome | null; comparison: FlashComparison | null; at: number;
+  /** the latest re-read: what the pack reports now, or why it could not be read */
+  reread?: { quiet: boolean; version: string | null; name: string | null; error?: string; at: number };
+}
 export interface PostCheck { installation: string; port: string; rows: PostRow[] }
 /** The panel's latest search: the addresses that answered there. */
 export interface LastScan { installation: string; port: string; addresses: number[] }
@@ -85,11 +89,17 @@ export const seriesEnded = (end: FlashSeriesEnd) => { const s = state.series; if
 
 /** The panel's latest search: the addresses that answered (the untouched ones of the post-flash check). */
 export const postScanned = (installation: string, port: string, addresses: number[]) => set({ scan: { installation, port, addresses } });
-/** A re-read in the post-flash check: its comparison against the pinned state before the flash. */
-export function postReread(installation: string, port: string, address: number, comparison: FlashComparison | null) {
+/** A re-read in the post-flash check: what the pack reports now and its comparison against the pinned state before the
+ *  flash (a flashed address only; an untouched one gets its read, nothing to compare). */
+export function postReread(installation: string, port: string, address: number, r: { quiet: boolean; version: string | null; name: string | null; comparison: FlashComparison | null } | { error: string }) {
   const p = state.post;
   if (!p || p.installation !== installation || p.port !== port) return;
-  set({ post: { ...p, rows: p.rows.map((r) => (r.address === address ? { ...r, comparison, at: Date.now() } : r)) } });
+  const at = Date.now();
+  const reread = "error" in r ? { quiet: true, version: null, name: null, error: r.error, at } : { quiet: r.quiet, version: r.version, name: r.name, at };
+  const old = p.rows.find((x) => x.address === address);
+  const comparison = "error" in r || !r.comparison ? old?.comparison ?? null : r.comparison;
+  const row: PostRow = old ? { ...old, comparison, reread } : { address, outcome: null, comparison: null, at, reread };
+  set({ post: { ...p, rows: [...p.rows.filter((x) => x.address !== address), row].sort((a, b) => a.address - b.address) } });
 }
 export const postEnd = () => set({ post: null });
 
@@ -108,9 +118,10 @@ export type PostState = "verified" | "changed" | "failed" | "unconfirmed" | "unt
 export function postRows(p: PostCheck, scan: LastScan | null): { address: number; state: PostState; row: PostRow | null }[] {
   const out = p.rows.map((row) => {
     const o = row.outcome;
-    // a re-read that compared everything and found nothing changed settles an unconfirmed flash
-    const reread = row.comparison?.verdict;
-    const s: PostState = !o ? "unconfirmed" : o.kind === "verified" ? (reread === "differs" ? "changed" : "verified")
+    if (!o) return { address: row.address, state: "untouched" as const, row };
+    // only a re-read in this check settles it: the flash's own comparison is already in its outcome
+    const reread = row.reread && row.reread.quiet && !row.reread.error ? row.comparison?.verdict : undefined;
+    const s: PostState = o.kind === "verified" ? (reread === "differs" ? "changed" : "verified")
       : o.kind === "differs" ? "changed" : o.kind === "unverified" ? (reread === "same" ? "verified" : reread === "differs" ? "changed" : "unconfirmed") : "failed";
     return { address: row.address, state: s, row };
   });

@@ -147,7 +147,7 @@ export default function App() {
           {view === "firmware" && maintenance && !decideUi("view.busTools", { source, chosen: scope }).visible ? (
             noBms
           ) : view === "firmware" && maintenance ? (
-            <Firmware connected={connected} maint={maint} onBack={() => navigate("dashboard")} onEditPorts={() => navigate("installations")} onUserAction={userAction} onReconnect={() => setConnectRequest((n) => n + 1)} />
+            <Firmware connected={connected} answering={answering} onParams={() => navigate("params")} maint={maint} onBack={() => navigate("dashboard")} onEditPorts={() => navigate("installations")} onUserAction={userAction} onReconnect={() => setConnectRequest((n) => n + 1)} />
           ) : view === "installations" ? (
             <Installations maint={maint} connected={connected}
               onParameters={(id) => { if (!mayNavigate()) return; showStoredParameters(); void maint.switchTo(id).then(() => { enableMaintenance(); navigate("params"); }); }} />

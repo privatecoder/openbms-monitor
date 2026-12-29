@@ -315,6 +315,9 @@ export interface FlashComparison {
   charge: boolean | null;
   verdict: "same" | "differs" | "incomplete";
 }
+/** A post-flash check read (backend `firmware_recheck`): `quiet` false: nothing asked; `comparison` null: no flash pinned
+ *  at that address in this app run. */
+export interface Recheck { quiet: boolean; info: DeviceInfo | null; name: string | null; comparison: FlashComparison | null }
 /** The right-bank check of a flash: "none" without an installation. */
 /** `marker` (master only): "checked" when a fresh read of the installation's control channel decided C', "unchecked"
  *  without one (the marker last seen was not on). */
@@ -782,6 +785,8 @@ const tauriApi = {
   /** before flashing an image with the patch functions: the target's Group0 from a fresh read on the pack bus (null:
    *  not readable now) */
   firmwareGroup0: (port: string, address: number) => invoke<number | null>("firmware_group0", { port, address }),
+  /** The post-flash check's read of one pack on a quiet RS485-1/2 bus, compared with the state its flash started from */
+  firmwareRecheck: (installation: string, port: string, address: number) => invoke<Recheck>("firmware_recheck", { installation, port, address }),
   onFirmwareProgress: (f: (p: FirmwareProgress) => void) => listen<FirmwareProgress>("firmware-progress", (e) => f(e.payload)),
   onFirmwareDone: (f: (d: FirmwareDone) => void) => listen<FirmwareDone>("firmware-done", (e) => f(e.payload)),
   /** The window was not closed because a flash is running. */
@@ -1117,6 +1122,7 @@ function demoApi(): typeof tauriApi {
     maintRelease: async () => { throw new Error("desktop app only"); },
     maintExpectedSlaves: async () => null,
     firmwareGroup0: async () => null,
+    firmwareRecheck: async () => { throw new Error("desktop app only"); },
     firmwareSocStore: async () => null,
     onFirmwareProgress: async () => () => {},
     onFirmwareDone: async () => () => {},

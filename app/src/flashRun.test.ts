@@ -47,10 +47,22 @@ describe("the post-flash check", () => {
     const p = getRun().post!;
     expect(postRows(p, getRun().scan).map((r) => [r.address, r.state])).toEqual([[0, "untouched"], [1, "verified"], [2, "unconfirmed"], [3, "failed"]]);
     // a full re-read settles the unconfirmed one, a difference marks it changed
-    postReread("A", "serial:/dev/x", 2, cmp("same"));
+    postReread("A", "serial:/dev/x", 2, { quiet: true, version: "16.06", name: "SYN", comparison: cmp("same") });
     expect(postRows(getRun().post!, getRun().scan).find((r) => r.address === 2)?.state).toBe("verified");
-    postReread("A", "serial:/dev/x", 1, cmp("differs"));
+    postReread("A", "serial:/dev/x", 1, { quiet: true, version: "16.06", name: "SYN", comparison: cmp("differs") });
     expect(postRows(getRun().post!, getRun().scan).find((r) => r.address === 1)?.state).toBe("changed");
+  });
+  it("a read on a busy bus or a failed read settles nothing; an untouched pack keeps its state with its read", () => {
+    postScanned("A", "serial:/dev/x", [0, 2]);
+    beginRun(); runStarted(target(2)); runDone(done({ comparison: cmp("incomplete") }));
+    postReread("A", "serial:/dev/x", 2, { quiet: false, version: null, name: null, comparison: null });
+    expect(postRows(getRun().post!, getRun().scan).find((r) => r.address === 2)?.state).toBe("unconfirmed");
+    postReread("A", "serial:/dev/x", 2, { error: "timeout" });
+    expect(postRows(getRun().post!, getRun().scan).find((r) => r.address === 2)?.row?.reread?.error).toBe("timeout");
+    postReread("A", "serial:/dev/x", 0, { quiet: true, version: "16.06", name: "SYN", comparison: null });
+    const untouched = postRows(getRun().post!, getRun().scan).find((r) => r.address === 0);
+    expect(untouched?.state).toBe("untouched");
+    expect(untouched?.row?.reread?.version).toBe("16.06");
   });
   it("belongs to one installation and port: a bench flash or another installation starts nothing there", () => {
     beginRun(); runStarted(target(1)); runDone(done());
