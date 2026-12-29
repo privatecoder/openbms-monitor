@@ -152,7 +152,9 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
               const out = last?.rows[p.address]?.outer;
               const live = freshAddr.includes(p.address);
               // live status first; the outer finding is the last measurement's, shown with its time
-              const r = rating({ live, innerHigh: innerFlags.has(p.address), outerHigh: outerFlags.has(p.address), zeroed: !!d.zeroAt });
+              const measured = innerNow[p.address] !== undefined;
+              const peers = freshAddr.filter((a) => a !== p.address && innerNow[a] !== undefined).length;
+              const r = rating({ live, innerHigh: innerFlags.has(p.address), outerHigh: outerFlags.has(p.address), zeroed: !!d.zeroAt, measured, peers });
               return (
                 <tr key={p.address} className="border-b border-line last:border-b-0">
                   <td className="py-2 pr-4 font-display text-lg font-semibold">{packNo(p.address)}</td>
@@ -161,7 +163,7 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
                   <td className={cn("py-2 pr-4 text-right", innerFlags.has(p.address) && "font-medium text-alarm")}>{d.zeroAt && live ? mOhm(innerNow[p.address]) : "–"}</td>
                   <td className={cn("py-2 pr-4 text-right", outerFlags.has(p.address) && "font-medium text-alarm")}>{mOhm(out)}</td>
                   <td className="py-2">
-                    {r.live && <span className={r.live === "inner" ? "text-alarm" : r.live === "noFresh" ? "text-discharge" : "text-muted"}>{t(r.live === "inner" ? "diag.flagInner" : r.live === "noFresh" ? "diag.noFresh" : "diag.ok")}</span>}
+                    {r.live && <span className={r.live === "inner" ? "text-alarm" : r.live === "noFresh" ? "text-discharge" : "text-muted"}>{t(r.live === "inner" ? "diag.flagInner" : r.live === "noFresh" ? "diag.noFresh" : `diag.${r.live}`)}</span>}
                     {r.outer && last && <span className="block text-alarm">{t("diag.flagOuterAt", { at: time(last.at) })}</span>}
                   </td>
                 </tr>

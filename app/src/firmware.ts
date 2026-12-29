@@ -121,7 +121,9 @@ export function transferSummary(done: DoneFacts & Pick<FirmwareDone, "before">, 
     case "unverified":
       if (o.why === "noAddress") return { tone: "warn", text: t("fw.rec.okUnchecked") };
       if (o.why === "recovery") return { tone: "warn", text: t("fw.rec.okFound", { address: packNo(done.recovered_at!), version: done.after?.firmware_version ?? "?" }), detail: next };
-      return { tone: "warn", text: t("fw.outcome.unverified", { why: t(`fw.outcome.why.${o.why}`) }), detail: next };
+      // a read never stores a missing proof: not „read again“, but the way that does
+      return { tone: "warn", text: t("fw.outcome.unverified", { why: t(`fw.outcome.why.${o.why}`) }),
+        detail: o.why !== "evidence" ? next : done.evidence?.error ? t("fw.outcome.nextEvidence") : t("fw.post.proofOpen") };
     case "pending":
       return { tone: "alarm", text: t("fw.outcome.pending") };
     case "failed":

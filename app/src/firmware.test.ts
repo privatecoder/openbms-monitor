@@ -114,6 +114,9 @@ describe("flash result", () => {
     expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "absent" } }, image)).toEqual({ kind: "unverified", why: "evidence" });
     expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "stored" } }, image)).toEqual({ kind: "verified", unknownImage: false });
     expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "none" } }, image)).toEqual({ kind: "verified", unknownImage: false });
+    // a proof not stored is never „read again“: a read cannot store it
+    expect(transferSummary({ ...base, evidence: { ambiguous: false, error: "full" } }, image, null, tr("de")).detail).toBe(tr("de")("fw.outcome.nextEvidence"));
+    expect(transferSummary({ ...base, evidence: { ambiguous: false, error: null, proof: "absent" } }, image, null, tr("de")).detail).toBe(tr("de")("fw.post.proofOpen"));
     for (const c of [cmp("incomplete"), null]) {
       const s = transferSummary({ ...base, comparison: c }, image, null, tr("de"));
       expect(s.tone).toBe("warn");

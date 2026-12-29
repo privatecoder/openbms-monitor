@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { LoaderCircle, TriangleAlert } from "lucide-react";
 import { api, linkGeneration, type DeviceInfo, type FirmwareDone, type FirmwareImage, type LiveStatus, type MasterView, type PackScan } from "../api";
 import { customIdentity, flashOutcome, imageLabel, seriesAskKey, seriesPhrase } from "../firmware";
-import { judge, seriesOrder, seriesRowText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
+import { judge, seriesOrder, seriesRowText, seriesStopText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
 import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
 import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, hasSlaves, storedPort, type Tone } from "../maint";
@@ -423,7 +423,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       {rows && (
         <div className="space-y-2 rounded-md border border-line p-3">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-medium">{seriesEnd === null ? t("maint.series.running", { n: rows.filter((r) => r.end).length, of: rows.length }) : t(`maint.series.end.${seriesEnd}`)}</span>
+            <span className="font-medium">{seriesEnd === null ? t("maint.series.running", { n: rows.filter((r) => r.end).length, of: rows.length }) : (seriesEnd === "stopped" ? seriesStopText(rows, t, packName) : t(`maint.series.end.${seriesEnd}`))}</span>
             <span className="ml-auto flex gap-2">
               {seriesEnd === null && <Button variant="ghost" size="sm" onClick={() => { cancelled.current = true; setCancelling(true); }}>{t(cancelling ? "maint.series.cancelling" : "maint.series.cancel")}</Button>}
               {seriesEnd !== null && <Button variant="ghost" size="sm" onClick={() => setSeries(null)}>{t("maint.series.close")}</Button>}
@@ -472,7 +472,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
               </div>
             )
           ) : <p>{t("maint.done.dip")}</p>}
-          <p className="text-muted">{t("maint.done.hint")}</p>
+          <p className="text-muted">{t(cPrime && dipOffTicked ? "maint.done.hintDipOff" : "maint.done.hint")}</p>
         </div>
       )}
     </section>

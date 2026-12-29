@@ -510,8 +510,10 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       if (f.editing != null) return lock("lock.editOpen");
       if (f.reading) return lock("lock.reading");
       return otherWrite(f) ? lock("lock.writeRunning") : show();
+    // an unconfirmed write freezes its draft: it belongs to that write until a read compared it (verify or discard stay)
     case "params.editField":
-      return paramsWrite(f) ? lock("lock.writeRunning") : show();
+      if (paramsWrite(f)) return lock("lock.writeRunning");
+      return f.unconfirmed ? lock("lock.unconfirmed") : show();
     case "params.restore":
       // at a pause the paused pack's restore is free; everything else waits for the run
       return otherWrite(f, ...(f.address != null && f.pausedAt === f.address ? ["params", "multi"] as WriteKind[] : ["params"] as WriteKind[])) ? lock("lock.writeRunning") : show();

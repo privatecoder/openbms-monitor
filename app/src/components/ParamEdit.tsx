@@ -138,6 +138,8 @@ export function EditBar({ e, pack, changes, blockers, sheet, full, note, refused
   // the write: its own run, another write, a refusal still open (`locks.ts`); what is changed and what blocks it stays here
   const writeDecision = decideUi("params.write", { source: null, chosen: null, busy: !!busy, held: !!locked || !!held, refused: !!refused, unconfirmed: !!unconfirmed, reading: !!reading });
   const canWrite = !writeDecision.locked && changes.length > 0 && blockers.length === 0;
+  // the draft of an unconfirmed write stays as it was sent (`locks.ts`): no copy into it, no unlocking
+  const fieldLocked = actLocked(!!busy, !!held) || decideUi("params.editField", { source: null, chosen: null, unconfirmed: !!unconfirmed }).locked;
   const capacityLine = (rated: number) => fullAh !== null && capacityResets(fullAh, rated) &&
     t("pw.full.resets", { full: nf2.format(fullAh), rated: nf2.format(fromRaw(RATED_INDEX, rated)) });
 
@@ -147,13 +149,13 @@ export function EditBar({ e, pack, changes, blockers, sheet, full, note, refused
         <span className="flex items-center gap-1.5 font-medium"><PenLine className="h-4 w-4" aria-hidden />
           {changes.length ? t("pw.count", { count: changes.length, pack }) : t("pw.none", { pack })}<InfoIcon id="topic.paramWrite" />
         </span>
-        <select value="" disabled={actLocked(!!busy, !!held) || !sources.length} onChange={(ev) => ev.target.value && onTakeOver(ev.target.value)} aria-label={t("pw.takeOver")}
+        <select value="" disabled={fieldLocked || !sources.length} onChange={(ev) => ev.target.value && onTakeOver(ev.target.value)} aria-label={t("pw.takeOver")}
           className="h-8 rounded-md border border-line bg-surface px-2 text-sm text-ink outline-none focus:border-charge">
           <option value="">{t("pw.takeOver")}</option>
           {sources.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
         </select>
         <label className="flex cursor-pointer items-center gap-2" title={t("pw.seriesHint")}>
-          <input type="checkbox" className="h-4 w-4 accent-[var(--charge)]" checked={e.seriesUnlocked} disabled={actLocked(!!busy, !!held)}
+          <input type="checkbox" className="h-4 w-4 accent-[var(--charge)]" checked={e.seriesUnlocked} disabled={fieldLocked}
             onChange={(ev) => onChange((x) => ({ ...x, seriesUnlocked: ev.target.checked }))} />
           {t("pw.unlockSeries")}
         </label>

@@ -118,6 +118,16 @@ export function seriesRowText(address: number, end: PackEnd | undefined, current
   }
 }
 
+/** The end line of a stopped series: the pack it stopped at and what its flash came to (nothing written, stopped
+ *  after the erase, transferred but not verified, …), not a reason that fits only one of these. */
+export function seriesStopText(rows: { address: number; end?: PackEnd }[], t: T, name: (a: number) => string): string {
+  const at = rows.find((r) => r.end && r.end.kind !== "flashed" && r.end.kind !== "notReached");
+  if (!at?.end) return t("maint.series.end.stopped");
+  const e = at.end;
+  const why = e.kind === "failed" ? (e.done.written ? "failedAfter" : "failed") : e.kind;
+  return t("maint.series.end.stoppedAt", { name: name(at.address), why: t(`maint.series.end.why.${why}`) });
+}
+
 /** The counts above the result list. */
 export interface FlashSeriesSummary { flashed: number; failed: number; notReached: number }
 

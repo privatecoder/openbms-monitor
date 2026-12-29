@@ -764,7 +764,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
       ? `${t("pw.gate.selfLock")}${(edit.address === 0 ? (edit.switches[0] & 4) === 0 : getProfile()?.gates?.start === false) ? ` ${t("pw.gate.selfLockBoth")}` : ""}`
     : null;
   const editable = (c: Source) => !lockedFor("params.editStart", { columnWritable: paramWritable && c.kind === "pack" && !!c.read && !held(c.address) });
-  const candidates = edit ? packs.filter((a) => a !== edit.address).map((a) => ({ address: a, readable: !!targetRead(a), failed: !!sources.find((x) => x.id === `pack-${a}`)?.error })) : [];
+  // a pack whose last write is unconfirmed is no target: what it holds is open until a read compared it
+  const candidates = edit ? packs.filter((a) => a !== edit.address && !held(a)).map((a) => ({ address: a, readable: !!targetRead(a), failed: !!sources.find((x) => x.id === `pack-${a}`)?.error })) : [];
   const readTargetLock = lockProps(decideUi("params.readTarget", pf), t);
   const chosenTargets = targets.filter((a) => candidates.some((c) => c.address === a && c.readable));
   // at a pause the paused pack's restore is free; everything else waits for the run
@@ -930,10 +931,10 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
               sources={takeOverSources}
               writeLabel={chosenTargets.length ? t("pw.multi.write", { pack: packNo(edit.address), count: chosenTargets.length }) : undefined}
               more={candidates.length > 0 && (
-                <Button variant="ghost" size="sm" disabled={lockedFor("params.editField")} onClick={() => setPicking((p) => !p)} aria-expanded={picking}>{t("pw.multi.more")}</Button>
+                <Button variant="ghost" size="sm" disabled={lockedFor("params.editField", { unconfirmed: !!edit && held(edit.address) })} onClick={() => setPicking((p) => !p)} aria-expanded={picking}>{t("pw.multi.more")}</Button>
               )}
               extra={<>
-                {picking && <TargetPicker candidates={candidates} chosen={chosenTargets} disabled={lockedFor("params.editField")} onChange={setTargets}
+                {picking && <TargetPicker candidates={candidates} chosen={chosenTargets} disabled={lockedFor("params.editField", { unconfirmed: !!edit && held(edit.address) })} onChange={setTargets}
                   onRead={readTarget} readLock={readTargetLock} readingAt={reading?.address ?? null} />}
                 {confirm && <MultiConfirm changes={editChanges} packs={[edit.address, ...confirm.plans.map((p) => p.address)]} skipped={confirm.skipped}
                   targets={confirm.plans.map((p) => ({ address: p.address, changes: p.changes, kept: p.kept }))}
@@ -1010,7 +1011,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                             </td>
                           )}
                           {cols.map((c, ci) => c.id === editId && edit ? (
-                            <EditCell key={c.id} e={edit} i={i} level={findings[ci].get(i)} disabled={lockedFor("params.editField") || (i === SERIES_INDEX && !edit.seriesUnlocked)}
+                            <EditCell key={c.id} e={edit} i={i} level={findings[ci].get(i)} disabled={lockedFor("params.editField", { unconfirmed: !!edit && held(edit.address) }) || (i === SERIES_INDEX && !edit.seriesUnlocked)}
                               onChange={(f) => setEdit((e) => e && f(e))} />
                           ) : (
                             <ValueCell key={c.id} c={c} off={diffParams[i].has(ci)} level={findings[ci].get(i)} missed={c.notTaken?.params.has(i)}
@@ -1074,7 +1075,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                                 // bits 4 and 5 of an unproven column: raw, also in the edit (never an on/off box)
                                 if (c.id === editId && edit && b >= 4 && gate && !gate.named) return <ValueCell key={c.id} c={c} off={false} title={why}><span className="text-muted">{t("par.rawBit", { v: (edit.switches[g] >> b) & 1 })}</span></ValueCell>;
                                 return c.id === editId && edit ? (
-                                  <EditSwitch key={c.id} e={edit} g={g} b={b} disabled={lockedFor("params.editField") || !!fixed} title={why} onChange={(f) => setEdit((e) => e && f(e))} />
+                                  <EditSwitch key={c.id} e={edit} g={g} b={b} disabled={lockedFor("params.editField", { unconfirmed: !!edit && held(edit.address) }) || !!fixed} title={why} onChange={(f) => setEdit((e) => e && f(e))} />
                                 ) : (
                                   <ValueCell key={c.id} c={c} off={off.has(ci)} missed={c.notTaken?.switches.has(g)} title={why}>{!c.switches ? null : cut?.cutoff === false || (gate && rawGate(c)) || (b >= 4 && gate && !gate.named)
                                     // a build without the cutoff, a stored or file column without a proof, bits 4/5 unproven: the raw bit, no on/off meaning

@@ -50,5 +50,9 @@ describe("diagnosis freshness", () => {
     expect(rating({ live: false, innerHigh: false, outerHigh: true, zeroed: true })).toEqual({ live: "noFresh", outer: true });
     expect(rating({ live: true, innerHigh: true, outerHigh: true, zeroed: true })).toEqual({ live: "inner", outer: true });
     expect(rating({ live: true, innerHigh: false, outerHigh: false, zeroed: false })).toEqual({ live: null, outer: false });
+    // „unauffällig“ only from a comparison: a value of its own and a fresh pack with one to compare with
+    expect(rating({ live: true, innerHigh: false, outerHigh: false, zeroed: true, measured: false, peers: 1 }).live).toBe("awaiting");
+    expect(rating({ live: true, innerHigh: false, outerHigh: false, zeroed: true, measured: true, peers: 0 }).live).toBe("noPeer");
+    expect(rating({ live: true, innerHigh: false, outerHigh: false, zeroed: true, measured: true, peers: 1 }).live).toBe("ok");
   });
 });

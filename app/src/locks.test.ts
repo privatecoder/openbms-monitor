@@ -232,6 +232,8 @@ describe("parameters: one write at a time", () => {
     expect(s("params.editStart", { columnWritable: true, writes: { clock: true } })).toBe("locked:lock.writeRunning");
     expect(s("params.editField", { writes: { multi: true } })).toBe("locked:lock.writeRunning");
     expect(s("params.editField", { writes: { clock: true } })).toBe("open");
+    // the draft of an unconfirmed write is frozen until a read compared it
+    expect(s("params.editField", { unconfirmed: true })).toBe("locked:lock.unconfirmed");
   });
   it("sections: each waits for the others; name for a read, Hard-Stop for the editor of its pack", () => {
     expect(s("params.section", { section: "clock", writes: { clock: true } })).toBe("open");

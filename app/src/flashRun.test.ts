@@ -114,6 +114,14 @@ describe("the post-flash check", () => {
     postReread(getRun().post!.id, 1, 1, read({ comparison: cmp("differs") }));
     expect(postRows(getRun().post!).find((r) => r.address === 1)?.state).toBe("changed");
   });
+  it("a verified pack that does not answer a later read keeps its result, marked as no answer now", () => {
+    flash(1);
+    const id = getRun().post!.id;
+    postReread(id, 1, 1, { ...read(), version: null, name: null, identity: null, comparison: null });
+    expect(postRows(getRun().post!)[0]).toMatchObject({ state: "verified", silentNow: true });
+    postReread(id, 1, 1, read());
+    expect(postRows(getRun().post!)[0].silentNow).toBeUndefined();
+  });
   it("a re-read's „same“ alone never verifies: the identity, the image's version and the stored proof count apart", () => {
     // no identity where one was expected
     flash(1, { identity: "unchecked", comparison: cmp("incomplete") });

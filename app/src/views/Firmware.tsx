@@ -478,14 +478,14 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
       <h2 className="flex items-center gap-1.5 font-display text-lg font-semibold">{t("fw.post.title")}<InfoIcon id="topic.firmware" /><GuideButton place="firmware" /></h2>
       <p className="text-muted">{t("fw.post.step1")}</p>
       <ul className="space-y-1.5">
-        {rows.map(({ address: a, state, why, custom, row }) => {
+        {rows.map(({ address: a, state, why, custom, silentNow, row }) => {
           const wait = waitAt(a);
           const rr = row?.reread;
           return (
             <li key={a} className="space-y-1 rounded-md border border-line p-2">
               <div className="flex flex-wrap items-center gap-3">
                 <span className="font-medium">{t("maint.packs.pack", { address: packNo(a) })}</span>
-                <span className={postTone[state]}>{t(`fw.post.state.${state}`)}</span>
+                <span className={postTone[state]}>{t(silentNow && state === "verified" ? "fw.post.verifiedAtFlash" : `fw.post.state.${state}`)}</span>
                 {rr?.bus === "quiet" && <span className="text-muted">{[rr.version, row?.comparison?.after.build?.version, rr.name].filter(Boolean).join(" · ") || t("fw.post.noAnswer")}</span>}
                 {rr?.bus === "traffic" && <span className="text-discharge">{t("fw.post.notQuiet")}</span>}
                 {rr?.bus === "monitor" && <span className="text-discharge">{t("fw.post.monitor")}</span>}
@@ -495,10 +495,11 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
                   <Button variant="secondary" size="sm" {...lockProps(locked, t)} onClick={() => { onUserAction(); void read(a, row?.flash?.attempt ?? null); }}>{reading === a ? t("rdiag.reading") : t(rr ? "fw.post.again" : "fw.post.read")}</Button>
                 </span>
               </div>
+              {silentNow && <p className="text-discharge">{t("fw.post.silentNow")}</p>}
               {/* what is still open, each fact on its own */}
               {state === "unconfirmed" && <p className="text-muted">{why.map((w) => t(`fw.post.why.${w}`)).join(" · ")}</p>}
               {/* a read never stores a missing proof: the way that does */}
-              {why.includes("evidence") && row?.flash?.proof === "absent" && <p className="text-discharge">{t("fw.post.proofOpen")}</p>}
+              {why.includes("evidence") && <p className="text-discharge">{t(row?.flash?.evidenceError || row?.flash?.proof === "failed" ? "fw.post.proofFailed" : "fw.post.proofOpen")}</p>}
               {/* an unknown custom image: any answer counts as its identity, its version is not checked */}
               {custom && state === "verified" && <p className="text-muted">{t("fw.outcome.customChecked")}</p>}
               {row?.mismatch && <p className="text-alarm">{t("fw.reports", { v: row.mismatch })}</p>}
