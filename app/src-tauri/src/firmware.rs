@@ -644,32 +644,39 @@ fn listed_name(code_sha256: &str) -> Option<&'static str> {
 /// strict format and header checks when custom firmware is allowed.
 pub fn image_info(bytes: &[u8], allow_custom: bool) -> openbms_flash::Result<(ehex::Image, ImageInfo)> {
     let image = ehex::parse(bytes)?;
-    let release = match listed_name(&image.code_sha256) {
+    let blocks = session::dry_run(&image)?.len() - 3;
+    let info = image_info_of(&image.code_sha256, &image.header.device, image.code.len(), blocks, allow_custom)?;
+    Ok((image, info))
+}
+
+/// `image_info` once the file is parsed: the classification by the code hash (also the browser simulator's image
+/// vectors, `sim_vectors.rs`, since a synthetic file cannot carry a listed hash).
+pub(crate) fn image_info_of(code_sha256: &str, device: &str, bytes: usize, blocks: usize, allow_custom: bool) -> openbms_flash::Result<ImageInfo> {
+    let release = match listed_name(code_sha256) {
         Some(name) => Some(name),
         None if allow_custom => None,
-        None => return Err(known::identify(&image).err().unwrap_or_else(|| openbms_flash::Error::Image("unknown image".into()))),
+        None => return Err(known::identify_code(code_sha256).err().unwrap_or_else(|| openbms_flash::Error::Image("unknown image".into()))),
     };
-    let (kind, known_build) = known::kind(&image);
+    let (kind, known_build) = known::kind_of_hash(code_sha256);
     let kind = match kind {
         known::ImageKind::Original => "original",
         known::ImageKind::Maintenance => "maintenance",
         known::ImageKind::Custom => "custom",
     };
-    let blocks = session::dry_run(&image)?.len() - 3;
-    let info = ImageInfo {
+    let build = known::patch_by_code(code_sha256);
+    Ok(ImageInfo {
         release: release.or(known_build).unwrap_or("custom").into(),
         kind,
         custom: release.is_none(),
-        device: image.header.device.clone(),
-        bytes: image.code.len(),
+        device: device.into(),
+        bytes,
         blocks,
-        sha256: image.code_sha256.clone(),
-        power_rtc: known::patch_by_code(&image.code_sha256).is_some_and(|b| b.power_rtc()),
-        pack_cutoff: known::patch_by_code(&image.code_sha256).is_some_and(|b| b.pack_cutoff()),
-        positive: known::patch_by_code(&image.code_sha256).is_some_and(|b| b.info().positive()),
-        base: known::patch_by_code(&image.code_sha256).map(|b| b.info().base_text()),
-    };
-    Ok((image, info))
+        sha256: code_sha256.into(),
+        power_rtc: build.is_some_and(|b| b.power_rtc()),
+        pack_cutoff: build.is_some_and(|b| b.pack_cutoff()),
+        positive: build.is_some_and(|b| b.info().positive()),
+        base: build.map(|b| b.info().base_text()),
+    })
 }
 
 fn confirmed_image(info: &ImageInfo, expected_sha256: &str, l: Lang) -> Result<(), String> {
@@ -682,7 +689,7 @@ fn confirmed_image(info: &ImageInfo, expected_sha256: &str, l: Lang) -> Result<(
     Ok(())
 }
 
-fn read_image(path: &str, allow_custom: bool, l: Lang) -> Result<(ehex::Image, ImageInfo), String> {
+pub(crate) fn read_image(path: &str, allow_custom: bool, l: Lang) -> Result<(ehex::Image, ImageInfo), String> {
     if !path.to_ascii_lowercase().ends_with(".ehex") {
         return Err(l.pick("Erwartet wird eine .ehex-Datei", "expected a .ehex file").into());
     }
@@ -1278,6 +1285,39 @@ fn maint_kind(kind: &str) -> known::ImageKind {
 #[tauri::command]
 pub fn reveal_firmware_logs(app: AppHandle, path: Option<String>) -> Result<(), String> {
     reveal(&logs_dir(&app)?, path)
+}
+
+/// The private rules the browser simulator mirrors, for its vectors (`sim_vectors.rs`).
+#[cfg(test)]
+pub(crate) mod sim_rules {
+    use super::*;
+
+    pub fn version_fits(reported: &str, info: &ImageInfo) -> bool {
+        super::version_fits(reported, info)
+    }
+
+    /// The key and, for a mismatch, what the board reports.
+    pub fn image_result(info: &ImageInfo, reported: &str, found: &crate::marker::Found) -> (&'static str, Option<String>) {
+        match super::image_result(info, reported, found) {
+            ImageResult::Mismatch(s) => ("mismatch", Some(s)),
+            r => (r.key(), None),
+        }
+    }
+
+    /// `log_result` of a run with these outcomes (everything else as after a plain flash).
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_result(ok: bool, pending: bool, evidence_error: Option<&str>, proof: &'static str, mismatch: Option<&str>, recovery: bool, verdict: Option<&'static str>, after: Option<&str>, info: &ImageInfo) -> &'static str {
+        let comparison = verdict.map(|verdict| crate::flash_check::Comparison {
+            before: Default::default(), after: Default::default(), identity: "same", params: Some(vec![]), switches: Some(vec![]), charge: Some(false), verdict,
+        });
+        let done = FirmwareDone {
+            attempt: 1, ok, error: None, stage: None, written: true, before: None,
+            after: after.map(|v| DeviceInfo { device_name: "SIM".into(), firmware_version: v.into(), can_protocol: String::new() }),
+            log: String::new(), pending, log_error: None, comparison, recovered_at: None, recovery, mismatch: mismatch.map(String::from), identity: "match",
+            evidence: ImageEvidence { ambiguous: false, error: evidence_error.map(String::from), proof },
+        };
+        super::log_result(&done, info)
+    }
 }
 
 #[cfg(test)]
