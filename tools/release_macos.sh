@@ -80,8 +80,13 @@ else
   [ -z "$local_tag" ] || [ "$local_tag" = "$head" ] || fail "local tag $tag points elsewhere"
   if [ "$key" = "$default_key" ]; then [ -r "$key" ] || fail "no updater key at $key"; fi
   if [ -z "$pass_set" ]; then
-    read -rsp "Password of the updater key: " pass < /dev/tty
-    echo
+    if { : < /dev/tty; } 2>/dev/null; then
+      read -rsp "Password of the updater key: " pass < /dev/tty
+      echo
+    else
+      # no terminal (e.g. started from an editor or an assistant's shell): a macOS dialog with a hidden answer
+      pass="$(osascript -e 'text returned of (display dialog "Password of the OpenBMS Monitor updater key" default answer "" with hidden answer with title "OpenBMS Monitor release")')" || fail "no password given"
+    fi
   fi
   target=aarch64-apple-darwin
   config=src-tauri/tauri.release.conf.json
