@@ -311,9 +311,11 @@ fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical
             }
         }
     }
-    // this link's serial read matched the place's board: the live observations from here on are bound to it (D6)
+    // this link's serial read matched the place's board: the live observations from here on are bound to it (D6), and
+    // what was observed on it is stored now (no store lock is held where a pack is noted)
     if known {
         state.ai_live.bound(gen, address);
+        crate::maint::firmware_flush(state, gen);
     }
     // every identity transition updates the live verdict at once, not only with the next answer
     crate::ai_live_refresh(state, gen);
@@ -390,6 +392,18 @@ pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: Option
         }
     }
     previous.is_some() || had_live || reset.is_some()
+}
+
+/// Per address of connection `gen`, the String 2 its serial read showed where the pack is known here (on the CAN socket
+/// only from canonical raw bytes): what a live observation may be stored under (`maint::firmware_flush`).
+pub(crate) fn bound_serials(state: &AppState, gen: u64) -> BTreeMap<u8, String> {
+    let Ok(b) = state.bank.lock() else { return BTreeMap::new() };
+    let Some(b) = b.current(gen) else { return BTreeMap::new() };
+    b.boards_read
+        .iter()
+        .filter(|(a, _)| matches!(b.packs.get(a), Some(Seen::Known)) && (b.pack_bus || b.canonical.get(a) == Some(&true)))
+        .map(|(a, s)| (*a, s.clone()))
+        .collect()
 }
 
 pub(crate) fn board_matches(state: &AppState, gen: u64, address: u8, serial: &str) -> bool {

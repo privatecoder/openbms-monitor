@@ -97,6 +97,67 @@ pub fn with_store<T>(state: &AppState, f: impl FnOnce(&Store) -> Result<T, Strin
     with_store_arc(&state.maint, f)
 }
 
+/// Store what connection `gen` observed of its boards' firmware (`firmware_seen`), whether or not AI access is on.
+/// Called by every accepted observation and by the bank's binding of a board. Only observations made on the board this
+/// link's serial read bound, not from the feed and not stored yet; the candidates are copied first (bank, then cache),
+/// every guard released, then one transaction checks again that the link and its installation are current and the
+/// place's current board is the one read, and each half replaces only an older one. The cache acknowledges exactly
+/// what was written. The BMS is never asked again.
+pub fn firmware_flush(state: &AppState, gen: u64) {
+    let link = crate::link_now(state);
+    let Some(inst) = link.installation.clone().filter(|_| link.gen == gen) else { return };
+    let serials = crate::bank::bound_serials(state, gen);
+    let g = state.ai_live.copy();
+    if g.link != gen || serials.is_empty() {
+        return;
+    }
+    use openbms_read::live::{Obs, ObsSource};
+    fn due<'a, T>(o: &'a Option<Obs<T>>, m: &openbms_read::live::PackMeta) -> Option<&'a Obs<T>> {
+        o.as_ref().filter(|o| o.source != ObsSource::Feed && o.value.is_ok() && m.board.checked(&o.ticket) && o.stored_seq != Some(o.ticket.seq))
+    }
+    let mut written = vec![];
+    let r = with_store(state, |s| {
+        s.atomic(|s| {
+            // the link may have changed while the store was busy
+            if crate::link_now(state).gen != gen {
+                return Ok(());
+            }
+            for (a, m) in &g.meta {
+                let Some(serial) = serials.get(a) else { continue };
+                let (oem, can, ext) = (due(&m.firmware.oem, m), due(&m.firmware.can, m), due(&m.firmware.ext, m).filter(|o| !matches!(o.value, Ok(openbms_read::catalog::ExtSeen::Undecided))));
+                if oem.is_none() && can.is_none() && ext.is_none() {
+                    continue;
+                }
+                let Some(board) = s.firmware_board(&inst, *a, serial)? else { continue };
+                if let Some(o) = oem {
+                    s.put_firmware_oem(&inst, *a, board, o.value.clone().ok(), None, o.at_ms, o.ticket.seq, o.source.as_str())?;
+                }
+                if let Some(c) = can {
+                    s.put_firmware_oem(&inst, *a, board, None, c.value.clone().ok(), c.at_ms, c.ticket.seq, c.source.as_str())?;
+                }
+                if let Some(top) = oem.map(|o| o.ticket.seq).max(can.map(|o| o.ticket.seq)) {
+                    written.push((*a, openbms_read::live::Half::Oem, top));
+                }
+                if let Some(o) = ext {
+                    if let Ok(seen) = &o.value {
+                        s.put_firmware_ext(&inst, *a, board, seen, o.at_ms, o.ticket.seq, o.source.as_str())?;
+                        written.push((*a, openbms_read::live::Half::Ext, o.ticket.seq));
+                    }
+                }
+            }
+            Ok(())
+        })
+    });
+    match r {
+        Ok(()) => {
+            for (a, half, seq) in written {
+                state.ai_live.stored(gen, a, half, seq);
+            }
+        }
+        Err(e) => eprintln!("firmware seen: {e:?}"),
+    }
+}
+
 /// `with_store` for the flash thread, which has no `State`.
 pub fn with_store_arc<T>(store: &Arc<Mutex<Option<Store>>>, f: impl FnOnce(&Store) -> Result<T, String>) -> Result<T, MaintError> {
     let guard = store.lock().map_err(|e| store_err(e.to_string()))?;
@@ -1148,6 +1209,148 @@ fn marker_action_inner(state: &AppState, installation: &str, action: Action, rel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod firmware_seen {
+        use super::*;
+        use openbms_read::catalog::ExtSeen;
+        use rusqlite::OptionalExtension;
+
+        const FULL_168: [u8; 21] = [0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x08, 0xDF, 0xEC, 0x54, 0x1B, 0xB3, 0x19, 0xD0, 0x39, 0xFE, 0x00, 0x7F];
+
+        fn set(s: &str) -> SerialValue {
+            SerialValue::Set { value: s.into(), truncated: false }
+        }
+
+        /// A connection of installation A whose pack 2 (board SYN-A) is known: RS485-1/2, its serial read binds it.
+        fn bound(name: &str) -> (AppState, crate::Link) {
+            let state = AppState::default();
+            let dir = std::env::temp_dir().join(format!("openbms-fwseen-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let s = Store::open(&dir.join("maintenance.sqlite")).unwrap();
+            let inst = s.create_installation("A", None, vec![]).unwrap();
+            s.board_seen(&inst.id, 2, &set("SYN-A"), &SerialValue::NoAnswer, 1).unwrap();
+            *state.maint.lock().unwrap() = Some(s);
+            crate::new_link(&state, Some(inst.id.clone()));
+            let link = crate::link_now(&state);
+            crate::bank::begin(&state, link.gen, true, None);
+            crate::bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+            crate::bank::uart1_known(&state, &link, 2);
+            (state, link)
+        }
+
+        fn row(state: &AppState, inst: &str) -> Option<(Option<String>, Option<i64>, Option<i64>)> {
+            with_store(state, |s| {
+                s.raw().query_row("SELECT ext_state, ext_at, oem_major FROM firmware_seen WHERE installation = ?1 AND address = 2", [inst], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+        }
+
+        fn probe(state: &AppState, link: &crate::Link, at_ms: i64) {
+            let t = state.ai_live.ticket(link.gen, None, 2).unwrap();
+            let seen = ExtSeen::Proven(openbms_proto::ExtInfo::parse(&FULL_168).unwrap());
+            assert!(state.ai_live.identity(&t, seen, crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), at_ms));
+        }
+
+        #[test]
+        fn a_late_probe_with_no_later_refresh_is_stored_and_acknowledged() {
+            let (state, link) = bound("late");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            // the producer's own trigger, nothing else follows
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst), Some((Some("proven".into()), Some(50), None)));
+            let g = state.ai_live.copy();
+            let ext = g.meta[&2].firmware.ext.as_ref().unwrap();
+            assert_eq!(ext.stored_seq, Some(ext.ticket.seq));
+        }
+
+        #[test]
+        fn an_older_observation_stored_after_a_newer_one_changes_nothing() {
+            let (state, link) = bound("order");
+            let inst = link.installation.clone().unwrap();
+            let seen = ExtSeen::Negative(None);
+            with_store(&state, |s| {
+                let board = s.firmware_board(&inst, 2, "SYN-A")?.unwrap();
+                s.put_firmware_ext(&inst, 2, board, &ExtSeen::Proven(openbms_proto::ExtInfo::parse(&FULL_168).unwrap()), 100, 2, "pack_probe")?;
+                s.put_firmware_ext(&inst, 2, board, &seen, 90, 9, "pack_probe")?;
+                s.put_firmware_oem(&inst, 2, board, Some((16, 6)), Some(Some(3)), 100, 2, "scan")?;
+                s.put_firmware_oem(&inst, 2, board, Some((15, 1)), Some(Some(5)), 90, 9, "scan")
+            })
+            .unwrap();
+            assert_eq!(row(&state, &inst), Some((Some("proven".into()), Some(100), Some(16))));
+        }
+
+        #[test]
+        fn a_board_swapped_before_the_transaction_gets_nothing() {
+            let (state, link) = bound("swap");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            // another board became current at the place meanwhile (the store is checked again)
+            with_store(&state, |s| s.board_seen(&inst, 2, &set("SYN-B"), &SerialValue::NoAnswer, 60).map(|_| ())).unwrap();
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst), None);
+            assert_eq!(state.ai_live.copy().meta[&2].firmware.ext.as_ref().unwrap().stored_seq, None);
+        }
+
+        #[test]
+        fn a_flash_with_only_an_oem_read_back_leaves_no_ext_and_a_failed_one_nothing() {
+            let (state, link) = bound("flash");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            firmware_flush(&state, link.gen);
+            let places = vec![(inst.clone(), 2u8)];
+            // the flash start forgets the current board's row
+            with_store(&state, |s| s.forget_firmware(&places)).unwrap();
+            assert_eq!(row(&state, &inst), None, "a failed transfer: nothing comes back");
+            // the read-back of a finished flash: OEM only
+            with_store(&state, |s| {
+                let board = s.firmware_board(&inst, 2, "SYN-A")?.unwrap();
+                s.put_firmware_oem(&inst, 2, board, Some((16, 6)), None, 70, 0, "flash")
+            })
+            .unwrap();
+            assert_eq!(row(&state, &inst), Some((None, None, Some(16))), "no old EXT resurrected");
+        }
+
+        #[test]
+        fn a_store_error_leaves_the_acknowledgement_open_and_the_feed_is_never_stored() {
+            let (state, link) = bound("error");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            let s = state.maint.lock().unwrap().take();
+            firmware_flush(&state, link.gen);
+            assert_eq!(state.ai_live.copy().meta[&2].firmware.ext.as_ref().unwrap().stored_seq, None);
+            *state.maint.lock().unwrap() = s;
+            // a feed observation replaces it: never stored
+            let t = state.ai_live.ticket(link.gen, None, 2).unwrap();
+            state.ai_live.identity(&t, ExtSeen::Negative(None), crate::ai_live::ObsSource::Feed, std::time::Instant::now(), 80);
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst), None);
+        }
+
+        #[test]
+        fn an_observation_before_the_binding_is_never_stored() {
+            let state = AppState::default();
+            let dir = std::env::temp_dir().join(format!("openbms-fwseen-unbound-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let s = Store::open(&dir.join("maintenance.sqlite")).unwrap();
+            let inst = s.create_installation("A", None, vec![]).unwrap();
+            s.board_seen(&inst.id, 2, &set("SYN-A"), &SerialValue::NoAnswer, 1).unwrap();
+            *state.maint.lock().unwrap() = Some(s);
+            crate::new_link(&state, Some(inst.id.clone()));
+            let link = crate::link_now(&state);
+            crate::bank::begin(&state, link.gen, true, None);
+            // a scan before the first serial read
+            probe(&state, &link, 40);
+            crate::bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+            crate::bank::uart1_known(&state, &link, 2);
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst.id), None, "made before the board was bound");
+        }
+    }
 
     #[test]
     fn a_missed_serial_cannot_establish_that_the_other_boards_are_unique() {

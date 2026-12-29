@@ -301,8 +301,9 @@ pub fn master_seen(m: &openbms_flash::maint::policy::Master) -> ExtSeen {
     }
 }
 
-/// An identity the add-on read (feed): proven for a supported build, else negative with its numbers.
-pub fn feed_seen(i: &openbms_proto::ExtInfo) -> ExtSeen {
+/// A 64/03 identity read elsewhere (the feed, the read-back after a flash): proven for a supported build, else negative
+/// with its numbers.
+pub fn info_seen(i: &openbms_proto::ExtInfo) -> ExtSeen {
     if openbms_flash::known::caps_of(i).is_some() { ExtSeen::Proven(*i) } else { ExtSeen::Negative(Some(*i)) }
 }
 
@@ -1085,7 +1086,7 @@ mod tests {
         assert_eq!(master_seen(&openbms_flash::maint::policy::Master::No0x64), ExtSeen::Negative(None));
         assert_eq!(master_seen(&openbms_flash::maint::policy::Master::Unknown), ExtSeen::Undecided);
         let i = openbms_proto::ExtInfo::parse(&FULL_168).unwrap();
-        assert_eq!(feed_seen(&i), ExtSeen::Proven(i));
+        assert_eq!(info_seen(&i), ExtSeen::Proven(i));
     }
 
     #[test]

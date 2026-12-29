@@ -862,6 +862,79 @@ impl Store {
         Ok(false)
     }
 
+    /// The connection itself, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn raw(&self) -> &Connection {
+        &self.db
+    }
+
+    /// The current board row of the place when `serial` is its String 2 or one of its aliases (None: another board, or
+    /// none current): what a firmware observation is stored under.
+    pub fn firmware_board(&self, inst: &str, address: u8, serial: &str) -> Result<Option<i64>, String> {
+        let Some(b) = self.current_board(inst, address)? else { return Ok(None) };
+        let alias = || self.db.query_row("SELECT EXISTS(SELECT 1 FROM serial_alias WHERE board = ?1 AND serial = ?2)", params![b.id, serial], |r| r.get::<_, bool>(0)).map_err(e);
+        Ok(if b.bms_serial == serial || alias()? { Some(b.id) } else { None })
+    }
+
+    /// The OEM half of what a board was seen running: the numbers of 0x51 and the CAN protocol's code (`can`: None
+    /// leaves the stored code, `Some(None)` a text the catalog does not offer). Only a newer observation replaces one
+    /// (by its time, then its order on the link).
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_firmware_oem(&self, inst: &str, address: u8, board: i64, oem: Option<(u8, u8)>, can: Option<Option<u8>>, at: i64, seq: u64, source: &str) -> Result<(), String> {
+        self.db.execute("INSERT OR IGNORE INTO firmware_seen(installation, address, board) VALUES (?1, ?2, ?3)", params![inst, address, board]).map_err(e)?;
+        if let Some((major, minor)) = oem {
+            self.db
+                .execute(
+                    "UPDATE firmware_seen SET oem_major = ?4, oem_minor = ?5, oem_at = ?6, oem_seq = ?7, oem_source = ?8 WHERE installation = ?1 AND address = ?2 AND board = ?3
+                       AND (oem_at IS NULL OR ?6 > oem_at OR (?6 = oem_at AND ?7 > oem_seq))",
+                    params![inst, address, board, major, minor, at, seq as i64, source],
+                )
+                .map_err(e)?;
+        }
+        if let Some(code) = can {
+            self.db
+                .execute("UPDATE firmware_seen SET can_code = ?4, can_at = ?5 WHERE installation = ?1 AND address = ?2 AND board = ?3 AND (can_at IS NULL OR ?5 >= can_at)", params![inst, address, board, code, at])
+                .map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// The EXT half: a proven or negative 64/03 with its numbers (none for a negative without), never an undecided one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_firmware_ext(&self, inst: &str, address: u8, board: i64, seen: &openbms_read::catalog::ExtSeen, at: i64, seq: u64, source: &str) -> Result<(), String> {
+        if matches!(seen, openbms_read::catalog::ExtSeen::Undecided) {
+            return Ok(());
+        }
+        let i = seen.info();
+        let fmt5 = i.is_some_and(|i| i.format == 5);
+        self.db.execute("INSERT OR IGNORE INTO firmware_seen(installation, address, board) VALUES (?1, ?2, ?3)", params![inst, address, board]).map_err(e)?;
+        self.db
+            .execute(
+                "UPDATE firmware_seen SET ext_state = ?4, ext_format = ?5, base_major = ?6, base_minor = ?7, base_rev = ?8, patch_major = ?9, patch_minor = ?10,
+                   patch_rev = ?11, build_id = ?12, image_flags = ?13, read_caps = ?14, ext_at = ?15, ext_seq = ?16, ext_source = ?17
+                 WHERE installation = ?1 AND address = ?2 AND board = ?3 AND (ext_at IS NULL OR ?15 > ext_at OR (?15 = ext_at AND ?16 > ext_seq))",
+                params![
+                    inst, address, board, seen.state(), i.map(|i| i.format), i.map(|i| i.base[0]), i.map(|i| i.base[1]),
+                    i.map(|i| i.base[2]).filter(|r| *r != openbms_proto::ExtInfo::REVISION_UNKNOWN), i.map(|i| i.patch[0]), i.map(|i| i.patch[1]),
+                    i.filter(|_| fmt5).map(|i| i.patch_rev), i.map(|i| i.build_id_hex()), i.map(|i| i.image_flags()), i.filter(|_| fmt5).map(|i| i.read_caps),
+                    at, seq as i64, source
+                ],
+            )
+            .map_err(e)?;
+        Ok(())
+    }
+
+    /// A flash of these places begins: what their current boards were seen running no longer holds (neither an old EXT
+    /// nor an old negative may come back through one half). Rows of earlier boards stay.
+    pub fn forget_firmware(&self, places: &[(String, u8)]) -> Result<(), String> {
+        for (inst, address) in places {
+            if let Some(b) = self.current_board(inst, *address)? {
+                self.db.execute("DELETE FROM firmware_seen WHERE installation = ?1 AND address = ?2 AND board = ?3", params![inst, address, b.id]).map_err(e)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The hard-stop observations of the installation that hold for the board now current at their place (the same
     /// board row, or the same canonical String 2).
     pub fn hard_stops(&self, inst: &str) -> Result<Vec<HardStopSeen>, String> {

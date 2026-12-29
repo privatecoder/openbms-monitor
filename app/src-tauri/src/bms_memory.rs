@@ -298,6 +298,7 @@ pub async fn set_can_protocol(state: State<'_, AppState>, address: u8, installat
                 cache.can_code(t, crate::ai_live::device_of(d).1.flatten(), std::time::Instant::now(), crate::ai_live::wall_ms());
             }
         });
+        crate::maint::firmware_flush(&state, link.gen);
         CanProtocolSet::from_read(read)
     })
 }

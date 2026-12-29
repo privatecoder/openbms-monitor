@@ -747,6 +747,8 @@ async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting
             }
         });
         found.extend(answer?);
+        // stored at once where the board is bound (no later refresh needed)
+        maint::firmware_flush(&state, at.gen);
     }
     // a search that ended on another connection is not that connection's answer
     step_link(link_now(&state), Some(at.gen))?;

@@ -85,11 +85,13 @@ pub fn detect(conn: &mut Connection) -> (Master, Option<u8>) {
 /// A read of the master's profile on `link` (`detect`), with the live cache's ticket taken before it: the identity it
 /// found is kept for address 0 unless the master's board changed meanwhile.
 fn master_read<E>(state: &AppState, link: &Link, read: impl FnOnce() -> Result<(Master, Option<u8>), E>) -> Result<(Master, Option<u8>), E> {
-    state.ai_live.observed(link.gen, 0, read, |cache, t, r| {
+    let r = state.ai_live.observed(link.gen, 0, read, |cache, t, r| {
         if let Ok((m, _)) = r {
             cache.identity(t, crate::ai_live::master_seen(m), crate::ai_live::ObsSource::MasterProfile, std::time::Instant::now(), crate::ai_live::wall_ms());
         }
-    })
+    });
+    crate::maint::firmware_flush(state, link.gen);
+    r
 }
 
 pub fn of(endpoint: &str, bus: Bus, read: Option<(Master, Option<u8>)>) -> Profile {
@@ -488,6 +490,7 @@ pub fn probe_pack_on(state: &AppState, link: &Link, address: u8) -> Result<PackF
             cache.identity(t, crate::ai_live::seen_of(&PackFinding::of(*a)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), crate::ai_live::wall_ms());
         }
     })?;
+    crate::maint::firmware_flush(state, link.gen);
     let f = PackFinding::of(answer);
     // told only when kept for the current connection: a late answer after a reconnect reaches no other bank's view
     if bank::set_live(state, link.gen, address, f) {

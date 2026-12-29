@@ -411,7 +411,7 @@ impl Feeder {
                 self.params(p.address, part);
             }
             let device = p.device.as_ref().and_then(|d| d.value.as_ref().ok().map(|v| (crate::ai_live::device_of(v), d.t)));
-            let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::feed_seen(i), d.t)));
+            let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::info_seen(i), d.t)));
             if device.is_some() || identity.is_some() {
                 let t = device.map(|d| d.1).max(identity.map(|i| i.1)).unwrap_or(0);
                 out.push(Effect::Firmware { address: p.address, device: device.map(|d| d.0), identity: identity.map(|i| i.0), t });
