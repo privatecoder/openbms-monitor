@@ -111,7 +111,7 @@ export function seriesRowText(address: number, end: PackEnd | undefined, current
   switch (end.kind) {
     case "flashed": return t("maint.series.res.flashed", { to: label, v: end.to ?? "?" });
     case "refused": return t("maint.series.res.refused", { why: errText(end.error) });
-    case "failed": return t(end.done.written ? "maint.series.res.failedAfter" : "maint.series.res.failed", { why: end.done.error ?? "?" });
+    case "failed": return t(end.done.written ? "maint.series.res.failedAfter" : "maint.series.res.failed", { why: end.done.error ? errText(end.done.error) : "?" });
     case "pending": return t("maint.series.res.pending");
     case "deviates": return t(`maint.series.res.deviates.${end.why}`, { v: end.done.after?.firmware_version ?? "?" });
     case "notReached": return t("maint.series.res.notReached");

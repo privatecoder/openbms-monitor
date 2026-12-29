@@ -6,12 +6,13 @@ import { customIdentity, flashOutcome, imageLabel, seriesAskKey, seriesPhrase } 
 import { judge, seriesOrder, seriesRowText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
 import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
-import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, storedPort, type Tone } from "../maint";
+import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, hasSlaves, storedPort, type Tone } from "../maint";
 import type { Maint } from "../maintStore";
 import { Button } from "../components/ui/button";
 import { InfoIcon } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
+import { packNo } from "../format";
 import { RowSocNote } from "../components/RemoteDiagnosis";
 
 const select = "h-9 rounded-md border border-line bg-surface px-3 text-sm text-ink outline-none focus:border-charge disabled:opacity-50";
@@ -161,7 +162,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const quiet = live?.bus === "quiet";
   const busy = !!action || scanning;
   // what may be done now (`locks.ts`)
-  const facts: UiFacts = { source: null, chosen: inst?.id ?? null, busy, flashRunning: running, quiet };
+  const facts: UiFacts = { source: null, chosen: inst?.id ?? null, busy, flashRunning: running, quiet, seriesOpen: (ask && !!image) || (!!rows && seriesEnd === null) };
   const may = (a: UiAction) => lockProps(decideUi(a, facts), t);
   // the running flash stores its own record before the restart: it counts only once the flash has ended (like the banner)
   const pendingHere = running ? [] : maint.alerts.pending.filter((p) => port && p.endpoint === port);
@@ -209,6 +210,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const canText = can ? `${t(`conn.${can.kind}`)} ${can.target}` : t("maint.panel.noCan");
   const mLine = master ? masterLine(master, t) : null;
   const bank = scan?.bank;
+  // the search found another bank's master: no flash until its serial is adopted (the backend refuses `other-bank`)
+  const foreignBank = bank?.state === "mismatch";
   const packs: [number, DeviceInfo | null][] = [
     ...(scan?.packs ?? []).map(([a, d]) => [a, d] as [number, DeviceInfo | null]),
     // a pending pack does not answer 0x51: it is listed without a version
@@ -219,6 +222,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   // (its 64/03 on RS485-1/2, or over the CAN socket for the same board); never another bank's master profile
   const versionOf = (a: number, d: DeviceInfo | null) => (d ? packVersionText(d.firmware_version, scan?.identities?.find((x) => x.address === a), t) : null);
   const answering = packs.filter(([, d]) => d);
+  // a single pack: no slaves to report, no DIP 5–8 to set back
+  const slaves = hasSlaves(packs.map(([a]) => a), master);
   const chosen = picked.filter((a) => answering.some(([x]) => x === a));
   const order = seriesOrder(chosen);
   const phrase = seriesPhrase(order.length, image?.custom);
@@ -228,9 +233,9 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   useEffect(() => { if (askedFor.current !== askKey) { setAsk(false); setTyped(""); } }, [askKey]);
   const consent = customIdentity(image, imagePath);
   const portLabel = port ? keyParts(port)?.target ?? port : "";
-  const seriesFacts: UiFacts = { ...facts, picked: chosen, available: answering.length >= 2, serialDiscoveryIncomplete: scan?.series_scan == null, serialMissing: serialMissing(scan?.serials), flash: { image, quiet, busy, running, address: 0, master: flashMaster, pending: maint.alerts.pending, port } };
+  const seriesFacts: UiFacts = { ...facts, picked: chosen, available: answering.length >= 2, serialDiscoveryIncomplete: scan?.series_scan == null, serialMissing: serialMissing(scan?.serials), flash: { image, quiet, busy, running, address: 0, master: flashMaster, pending: maint.alerts.pending, port, otherBank: foreignBank } };
   const pick = decideUi("maintenance.seriesPick", seriesFacts);
-  const packName = (a: number) => (a === 0 ? t("maint.packs.master") : t("maint.packs.pack", { address: a }));
+  const packName = (a: number) => (a === 0 ? t("maint.packs.master") : t("maint.packs.pack", { address: packNo(a) }));
   const toggle = (a: number) => { setAsk(false); setPicked((p) => (p.includes(a) ? p.filter((x) => x !== a) : [...p, a])); };
   const startSeries = () => {
     if (!series || !image || !inst || scan?.series_scan == null) return;
@@ -328,7 +333,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       {/* the packs on the quiet bus */}
       {(quiet || running) && (
         <div className="space-y-3">
-          <p className="text-muted">{t("maint.packs.inverter")}</p>
+          {slaves && <p className="text-muted">{t("maint.packs.inverter")}</p>}
           {keyParts(port)?.kind === "tcp" && <p className="text-discharge">{t("fw.tcpUntested")}</p>}
           {imagePicker}
           {/* a custom image is named where it is confirmed: its file, a short digest and the port */}
@@ -351,9 +356,9 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
           <ul className="space-y-2">
             {packs.map(([a, d]) => {
               const pending = pendingHere.find((p) => p.pack === a);
-              const row = decideUi("maintenance.flash", { ...facts, flash: { image, quiet, busy, running, address: a, master: flashMaster, pending: maint.alerts.pending, port } });
+              const row = decideUi("maintenance.flash", { ...facts, flash: { image, quiet, busy, running, address: a, master: flashMaster, pending: maint.alerts.pending, port, otherBank: foreignBank } });
               const blocked = row.locked ? row.reason ?? null : null;
-              const name = a === 0 ? t("maint.packs.master") : t("maint.packs.pack", { address: a });
+              const name = packName(a);
               const version = d ? d.firmware_version : null;
               return (
                 <li key={a} className="space-y-1 rounded-md border border-line p-2">
@@ -366,11 +371,11 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
                     {d && <ActButton variant="secondary" size="sm" className="ml-auto" spinning={(action === "flash" || running) && target === a} disabled={!!blocked} title={blocked ? t(blocked.key, blocked.params) : undefined} onClick={() => flash(a, version)}>{t("maint.packs.flash")}</ActButton>}
                   </div>
                   {d && image && <RowSocNote port={port} address={a} disabled={decideUi("firmware.readTarget", { ...facts, port: !!port }).locked} />}
-                  {pending && <p className="text-alarm">{t("maint.packs.pending", { pack: a })}</p>}
+                  {pending && <p className="text-alarm">{t("maint.packs.pending", { pack: packNo(a) })}</p>}
                   {(() => {
                     const sn = d ? serialNote(scan?.serials, a) : null;
                     return sn && (
-                      <p className={cn("flex flex-wrap items-center gap-2", toneClass[sn.tone])}>{t(sn.key, { pack: String(a).padStart(2, "0") })}
+                      <p className={cn("flex flex-wrap items-center gap-2", toneClass[sn.tone])}>{t(sn.key, { pack: packNo(a) })}
                         {sn.retry && <Button variant="ghost" size="sm" {...may("maintenance.rescan")} onClick={() => { onUserAction(); void doScan(inst?.id ?? null, port); }}>{t("maint.packs.serial.retry")}</Button>}</p>
                     );
                   })()}
@@ -440,7 +445,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
 
       {released && <p className={released === "unverified" ? "text-discharge" : "text-ok"}>{t(`maint.done.polling.${released}`)}</p>}
       {/* done: give the bus back to the master */}
-      {showDone(!!attempt, master) && !running && (
+      {showDone(!!attempt, master, slaves) && !running && (
         <div className="space-y-2 border-t border-line pt-3">
           {/* after a failed or unconfirmed run the way back stays, without saying the update is done */}
           <h3 className="font-medium">{t(attempt && !attempt.verified ? "maint.done.titleOpen" : "maint.done.title")}</h3>
@@ -453,7 +458,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
                     {t("maint.done.dipOff")}
                   </label>
                 )}
-                <ActButton variant="primary" size="sm" spinning={action === "release"} {...may("maintenance.release")} onClick={() => marker(true)}>{t("maint.release")}</ActButton>
+                <ActButton variant={facts.seriesOpen ? "secondary" : "primary"} size="sm" spinning={action === "release"} {...may("maintenance.release")} onClick={() => marker(true)}>{t("maint.release")}</ActButton>
               </div>
             ) : (
               <div className="space-y-1">

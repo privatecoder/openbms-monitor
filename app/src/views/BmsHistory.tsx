@@ -14,8 +14,9 @@ import { Panel } from "../components/ui/card";
 import { SevIcon } from "../components/widgets";
 import { InfoIcon, helpTitle } from "../help";
 import { cn, fmt } from "../lib/utils";
+import { packNo as no } from "../format";
+import { masterMayPoll } from "../maint";
 
-const no = (a: number) => String(a).padStart(2, "0");
 
 // the chosen pack, kept while the app runs (the running read and the last result live in bmsMemory)
 let keptAddress: number | null = null;
@@ -158,7 +159,7 @@ export function BmsHistory({ connected, bus, packs: livePacks, installation }: {
             : !connected ? accessHint(t, "bmsh.needConnection")
             : canRead ? t("bmsh.canRead")
             : bus === "can" && !isDemo ? (capsPhase === "asking" || rechecking ? t("bmsh.canBusAsking") : capsPhase === "failed" ? accessHint(t, "bmsh.canBusNoReply") : accessHint(t, "bmsh.canBus"))
-            : t("bmsh.packBus")}
+            : `${t("bmsh.packBus")}${masterMayPoll(bus, livePacks) ? ` ${t("bmsh.packBusMaster")}` : ""}`}
         </p>
         {recheckUi.visible && <Button size="sm" {...lockProps(recheckUi, t)} onClick={() => void recheck()}>{t("bmsh.askAgain")}</Button>}
         {usable && clock && (

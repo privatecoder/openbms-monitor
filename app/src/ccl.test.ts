@@ -109,7 +109,7 @@ describe("CCL decrease step over the add-on's feed", () => {
     const at = (ms: number) => `@${ms}`;
     const lines = feedCclLines({ state: "current", step, at: 1_000 }, 4, de, at);
     expect(lines[0]).toEqual({ text: de("ccl.value", { v: 10 }), tone: "ok" });
-    expect(lines.map((l) => l.text)).toContain(de("ccl.example", { n: 4, a: 40 }));
+    expect(lines.map((l) => l.text)).toContain(de("ccl.example", { count: 4, a: 40 }));
     expect(lines.at(-1)?.text).toBe("Gelesen vom Add-on @1000.");
     expect(feedCclLines({ state: "current", step: { ...step, down: 1 }, at: 1 }, 0, en, at).map((l) => l.text)).toEqual([
       `${en("ccl.value", { v: 1 })} ${en("ccl.isDefault")}`, en("ccl.up", { up: 1, min: 1, max: 20 }), "Read by the add-on @1.",

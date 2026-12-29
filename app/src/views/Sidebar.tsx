@@ -911,9 +911,9 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
           {decideUi("connection.cancel", { ...facts, waiting }).visible && <Button variant="ghost" onClick={waiting ? stopWaiting : cancelConnect}>{t("conn.cancel")}</Button>}
           {decideUi("connection.disconnect", facts).visible && <Button variant="ghost" {...lockProps(decideUi("connection.disconnect", facts), t)} onClick={disconnect}>{t("conn.disconnect")}</Button>}
         </div>
-        {/* fixed room for three lines, so the block does not jump when a status or error appears; long texts are clamped, the full text is the tooltip */}
+        {/* fixed room for three lines, so the block does not jump when a status appears; a status is clamped (full text as tooltip), an error is shown in full: its instruction is at the end */}
         <div className="min-h-[3.75rem] space-y-0.5">
-          {shown && <p title={shown} className={cn("break-words text-sm", failed ? "line-clamp-5" : "line-clamp-2", lost || failed ? "text-alarm" : "text-muted")}>{shown}</p>}
+          {shown && <p title={shown} className={cn("break-words text-sm", lost || failed ? "text-alarm" : "line-clamp-2 text-muted")}>{shown}</p>}
           {connected && src === "mqtt" && feedText(feed, t) && <p className="text-sm text-alarm">{feedText(feed, t)}</p>}
           {connected && getSource() !== "mqtt" && <FirmwareProfileLine locked={locked} />}
           {mqttAsk && connected && (

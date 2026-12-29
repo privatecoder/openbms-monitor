@@ -160,7 +160,7 @@
     "off": "{{name}} aus",
     "masterOnly": "nur am Master",
     "base": "Original ab {{v}}",
-    "oem": "Originalfirmware",
+    "oem": "jede Firmware",
     "yields": {
      "both-serials": "beide Nummern, je bis 30 Zeichen",
      "battery-string1": "nur String 1, 22 Zeichen"
@@ -342,7 +342,7 @@
     "off": "{{name}} off",
     "masterOnly": "only at the master",
     "base": "original from {{v}}",
-    "oem": "original firmware",
+    "oem": "any firmware",
     "yields": {
      "both-serials": "both numbers, up to 30 characters each",
      "battery-string1": "String 1 only, 22 characters"

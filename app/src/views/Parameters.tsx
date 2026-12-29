@@ -31,7 +31,7 @@ import { withHardStop } from "../access";
 import { PackControlSection } from "../components/PackControl";
 import { MarkerSection } from "../components/MarkerControl";
 import { errorText, packBusy, uart1Error, writeError } from "../control";
-import { latestOnly } from "../maint";
+import { latestOnly, masterMayPoll } from "../maint";
 import { cutoffBits, cutoffRowLabel, gateBits, gateRowLabel, getProfile, inverseG0, keepMask, positivePatch, TAKE_OVER_KEEP, LOCK_BIT, lockChanged, packLockActive, selfLock, switchOn, useProfile, writeLocked } from "../profile";
 import { usePackProbes } from "../packProbes";
 import { channelOf, controlHint, controlMode, controlOffers, packCutoff, packFirmware, powerLocked } from "../power";
@@ -41,11 +41,11 @@ import { FullDetectFeedLine, FullDetectSection } from "../components/FullDetectS
 import { fdRevision } from "../fullDetect";
 import { cellName, config } from "./CellAssign";
 import { confirmIdentity } from "../identity";
+import { numUpTo, packNo } from "../format";
 
 /** The writes after which the full detection's section reads again. */
 const FD_RELEVANT = ["params", "multi", "hs", "serial"] as const;
 
-const packNo = (a: number) => String(a).padStart(2, "0");
 
 // kept while the app runs, so switching views does not drop what was read; `keptLink` is the site and connection it
 // was read on: after a change the pack columns stay for comparison but can no longer be edited
@@ -494,7 +494,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     if (!confirmed) {
       let fullAh: number | null = null, err = "";
       try { fullAh = await api.packFullCapacity(a); } catch (e) { err = String(e); }
-      const nf = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+      const nf = { format: (v: number) => numUpTo(v, 2) };
       if (fullAh === null) return { text: t("pw.full.unknown", { err }), error: true, confirm: true };
       if (capacityResets(fullAh, raws[RATED_INDEX])) return { text: t("pw.full.resets", { full: nf.format(fullAh), rated: nf.format(fromRaw(RATED_INDEX, raws[RATED_INDEX])) }), error: true, confirm: true };
       if (linkNow() !== l) return { text: t("hs.linkChanged"), error: true };
@@ -799,7 +799,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
             : !connected ? accessHint(t, "par.needConnection")
             : bus === "can" && !isDemo ? accessHint(t, "par.canBus")
             : !installation && !isDemo ? t("par.viewOnly")
-            : t("par.packBus")}
+            : `${t("par.packBus")}${masterMayPoll(bus, packs) ? ` ${t("par.packBusMaster")}` : ""}`}
         </p>
         {/* why „Aus den Packs lesen“ waits and what to do (an open edit, a write); not connected says the line above */}
         {!reading && readWhy && readWhy.key !== "lock.notConnected" && (
@@ -843,7 +843,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         {/* shown only when one of the master's sections renders (the head alone would announce nothing) */}
         <div className="hidden space-y-3 has-[>*:nth-child(2)]:block">
           <MasterHead />
-          <CclStepSection connected={connected && !isDemo} bus={bus} installation={installation?.id ?? null} packs={packs.length} linkKey={link}
+          <CclStepSection connected={connected && !isDemo} bus={bus} installation={installation?.id ?? null} packs={packs.length} masterPolls={masterMayPoll(bus, packs)} linkKey={link}
             locked={section("ccl")} onBusy={busyFor("ccl")} />
           <CclFeedSection packs={packs.length} />
         </div>

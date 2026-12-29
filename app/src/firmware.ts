@@ -1,5 +1,6 @@
 import type { BenchPack, BenchScan, FirmwareDone, FirmwareImage, FirmwareProgress, FlashComparison, FlashSide } from "./api";
 import { G0 } from "./access";
+import { packNo } from "./format";
 
 /** Custom images get their own phrase, so consent to one kind never covers the other. */
 export const confirmationPhrase = (address: number, custom = false) => custom ? `FLASH CUSTOM ${address}` : `FLASH ${address}`;
@@ -61,8 +62,10 @@ export function progressFraction(p: FirmwareProgress | null): number {
 /** The version line of a result. 0x51 reports only major.minor ("16.06"), so "from" is what the pack reported
  *  (before the flash, else at "check pack") and "to" the flashed image's release in full ("16.06.13",
  *  "EMU1101-EXT Full 1.6.5"). A pack that reports another version afterwards, or a custom image, says what it reports. */
-export function resultVersions(done: Pick<FirmwareDone, "before" | "after">, checked: string | null, image: FirmwareImage | null, t: T): { from: string; to: string } {
-  const from = done.before?.firmware_version ?? checked ?? "?";
+export function resultVersions(done: Pick<FirmwareDone, "before" | "after"> & { comparison?: FirmwareDone["comparison"] }, checked: string | null, image: FirmwareImage | null, t: T): { from: string; to: string } {
+  // 0x51 knows only major.minor: the EMU1101-EXT build read before the flash (its 64/03) names an EXT → EXT update
+  const was = done.comparison?.before?.build?.version;
+  const from = `${done.before?.firmware_version ?? checked ?? "?"}${was ? ` · ${was}` : ""}`;
   const after = done.after?.firmware_version ?? null;
   if (!image) return { from, to: after ?? "?" };
   if (image.kind === "custom") return { from, to: after ? `${t("fw.customName")} (${t("fw.reports", { v: after })})` : t("fw.customName") };
@@ -117,7 +120,7 @@ export function transferSummary(done: DoneFacts & Pick<FirmwareDone, "before">, 
       return { tone: "alarm", text: t("fw.mismatch", { image: label, v: done.mismatch ?? done.after?.firmware_version ?? "?" }) };
     case "unverified":
       if (o.why === "noAddress") return { tone: "warn", text: t("fw.rec.okUnchecked") };
-      if (o.why === "recovery") return { tone: "warn", text: t("fw.rec.okFound", { address: done.recovered_at, version: done.after?.firmware_version ?? "?" }), detail: next };
+      if (o.why === "recovery") return { tone: "warn", text: t("fw.rec.okFound", { address: packNo(done.recovered_at!), version: done.after?.firmware_version ?? "?" }), detail: next };
       return { tone: "warn", text: t("fw.outcome.unverified", { why: t(`fw.outcome.why.${o.why}`) }), detail: next };
     case "pending":
       return { tone: "alarm", text: t("fw.outcome.pending") };
@@ -209,8 +212,8 @@ export function recoveryGate(g: RecoveryGate, e: RecoveryEvent): RecoveryGate {
 /** The line under a result whose board may still hang in its bootloader. A recovery has no address until the restarted
  *  application answered at one: never the placeholder 0 (the master). */
 export function pendingAfterText(done: Pick<FirmwareDone, "recovery" | "recovered_at">, flashed: { address: number; recovery?: boolean }, t: T): string {
-  if (done.recovery || flashed.recovery) return done.recovered_at == null ? t("fw.rec.pendingUnknown") : t("fw.pendingAfter", { pack: done.recovered_at });
-  return t("fw.pendingAfter", { pack: flashed.address });
+  if (done.recovery || flashed.recovery) return done.recovered_at == null ? t("fw.rec.pendingUnknown") : t("fw.pendingAfter", { pack: packNo(done.recovered_at) });
+  return t("fw.pendingAfter", { pack: packNo(flashed.address) });
 }
 
 /** The phrase a recovery is confirmed with (backend `recovery_confirmation_ok`): no pack address, the bootloader has none. */
