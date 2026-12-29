@@ -371,4 +371,16 @@ mod tests {
         copy.sort();
         assert_eq!(copy, known);
     }
+
+    /// The reader's build catalog equals the flash crate's listed builds field for field, in order.
+    #[test]
+    fn the_readers_builds_are_the_flash_crates() {
+        let ours: Vec<_> = openbms_read::catalog::BUILDS.iter().map(|b| (b.name, b.format, b.base, b.patch, b.patch_rev, b.build_id, b.flags, b.read_caps)).collect();
+        let theirs: Vec<_> = openbms_flash::known::PATCH_BUILDS.iter().map(|b| (b.name, b.ext_format, b.base, b.patch, b.patch_rev, b.build_id, b.flags, b.read_caps)).collect();
+        assert_eq!(ours, theirs);
+        // the tuple match is the flash crate's
+        for b in openbms_flash::known::PATCH_BUILDS {
+            assert_eq!(openbms_read::catalog::listed(b.ext_format, b.base, b.patch, b.build_id).map(|x| x.name), Some(b.name));
+        }
+    }
 }
