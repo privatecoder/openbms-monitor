@@ -34,25 +34,37 @@ const snap = (o: Partial<SocSnapshot>, ext: Partial<SocExt> | null): SocSnapshot
   ...o, ext: ext && { high: 0, low: 0, extra_wait: 0, candidate: 0, blocker: 0, mode: 0, ...ext },
 });
 
-const SNAPS: Record<number, () => SocSnapshot> = {
-  // Monitor: 56.85 V over the 56.80 V target, the voltage counter still running
-  0: () => snap({ soc_tenths: 992 }, { high: 1432, low: 31, blocker: 5, mode: 1 }),
-  // Active: the voltage held, the low-current counter running at +0.50 A
-  1: () => snap({ soc_tenths: 999, soc_rounded: 100, current_ca: 50, pack_cv: 5640, cell_max_mv: 3529, cell_min_mv: 3518 }, { high: 1801, low: 24, blocker: 6, mode: 2 }),
+/** The measured part per pack, and the EXT tail of a running Monitor/Active evaluation. */
+const MEASURED: Record<number, Partial<SocSnapshot>> = {
+  // 56.85 V over the 56.80 V target
+  0: { soc_tenths: 992 },
+  // the voltage held, +0.50 A
+  1: { soc_tenths: 999, soc_rounded: 100, current_ca: 50, pack_cv: 5640, cell_max_mv: 3529, cell_min_mv: 3518 },
   // Light: native values only, raw Event6 bit 7 set
-  2: () => snap({ soc_tenths: 990, event6_raw: 0x80, native_low: 24, native_high: 1801 }, null),
-  // suspended Active: no EXT qualification
-  5: () => snap({}, { blocker: 1, mode: 3 }),
-  // Monitor the parameters do not allow: evaluated as OEM, the tail zero
-  6: () => snap({ soc_tenths: 1000, soc_rounded: 100, native_flags: 0x02 }, { mode: 0 }),
+  2: { soc_tenths: 990, event6_raw: 0x80, native_low: 24, native_high: 1801 },
+  5: {},
+  6: { soc_tenths: 1000, soc_rounded: 100, native_flags: 0x02 },
 };
+const RUNNING: Record<number, Partial<SocExt>> = { 0: { high: 1432, low: 31, blocker: 5 }, 1: { high: 1801, low: 24, blocker: 6 } };
+const MODE: Record<FdPolicy["effective"], number> = { oem: 0, monitor: 1, active: 2, suspended: 3 };
+
+/** The evaluation follows the stored setting like the firmware's next pass: OEM zeroes the tail, suspended blocks on the
+ *  inputs, Monitor/Active run (a pack without a running scenario: both dwells mature, the native side decides). */
+function snapshotOf(address: number): SocSnapshot {
+  const id = IDS[address];
+  if (!(id.read_caps & 0x40)) return snap(MEASURED[address] ?? {}, null);
+  const mode = MODE[policyOf(address).effective];
+  const tail: Partial<SocExt> = mode === 0 ? { mode } : mode === 3 ? { blocker: 1, mode } : { high: 1801, low: 31, blocker: 7, ...RUNNING[address], mode };
+  return snap(MEASURED[address] ?? {}, tail);
+}
 
 export const demoFd = {
   async snapshot(address: number, detail: boolean): Promise<SnapshotRead> {
     const id = IDS[address];
     if (!id || !(id.read_caps & 0x20)) return noCap();
     const policy = id.read_caps & 0x40 ? policyOf(address) : null;
-    return { address, gen: 0, at_ms: Date.now(), identity: id, snapshot: SNAPS[address](), policy: detail ? policy : null, limits: detail ? limitsOf(address) : null };
+    const at = Date.now();
+    return { address, gen: 0, at_ms: at, identity: id, snapshot: snapshotOf(address), policy: detail ? policy : null, limits: detail ? limitsOf(address) : null, detail_at_ms: detail ? at : null };
   },
   async read(address: number): Promise<FdRead> {
     const id = IDS[address];

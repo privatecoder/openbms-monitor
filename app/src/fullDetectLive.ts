@@ -33,8 +33,10 @@ export function lagging(s: SocSnapshot, p: FdPolicy | null): boolean {
   return s.ext.mode !== MODE_OF[p.effective];
 }
 
-/** Why the pack is (not yet) taken as full, as far as the data says. `cells`: P65 of the pack's fresh 0x47 (null: not
- *  read; then no statement about the target pack voltage). */
+/** Why the pack is (not yet) taken as full, as far as the data says. The blocker and candidate are the last evaluation's
+ *  (read apart from the measured values, not one atomic sample): they are said as such, and a statement about the values
+ *  now only where they show it. `p` and `cells` (P65): the pack's setting and limits, only when read fresh for this pack
+ *  and build (else null: no statement that needs them). */
 export function whyNotFull(s: SocSnapshot, p: FdPolicy | null, cells: number | null): Why[] {
   const out: Why[] = [];
   const e = s.ext;
@@ -45,6 +47,11 @@ export function whyNotFull(s: SocSnapshot, p: FdPolicy | null, cells: number | n
   if (!e) {
     if (skips) out.push({ key: "fdl.why.oemSkips" });
     if (s.soc_tenths >= 1000 && !nativeWaiting(s)) out.push({ key: "fdl.why.notProof" });
+    return out;
+  }
+  // an unknown evaluated mode: nothing that depends on it
+  if (e.mode > 3) {
+    out.push({ key: "fdl.why.unknown", params: { what: "mode", n: e.mode } });
     return out;
   }
   if (lagging(s, p)) {
@@ -60,7 +67,6 @@ export function whyNotFull(s: SocSnapshot, p: FdPolicy | null, cells: number | n
     out.push({ key: "fdl.why.suspended", tone: "alarm" });
     return out;
   }
-  if (e.mode > 3) out.push({ key: "fdl.why.unknown", params: { what: "mode", n: e.mode } });
   if (e.extra_wait === 1) out.push({ key: "fdl.why.waitingExtra", tone: "ok" });
   else if (e.extra_wait > 1) out.push({ key: "fdl.why.unknown", params: { what: "wait", n: e.extra_wait } });
   if (e.candidate === 1) out.push({ key: "fdl.why.candFinal" });
@@ -69,19 +75,22 @@ export function whyNotFull(s: SocSnapshot, p: FdPolicy | null, cells: number | n
   switch (e.blocker) {
     case 0: break;
     case 1: out.push({ key: "fdl.why.inputs", tone: "warn" }); break;
-    case 2: out.push({ key: "fdl.why.spread", params: { spread: spreadMv(s) ?? "?", max: p?.setting.spread_mv ?? "?" }, tone: "warn" }); break;
+    case 2:
+      out.push(p && p.setting.mode !== "oem" ? { key: "fdl.why.spread", params: { max: p.setting.spread_mv }, tone: "warn" } : { key: "fdl.why.spreadNoMax", tone: "warn" });
+      break;
     case 3: out.push({ key: "fdl.why.discharge" }); break;
     case 4: out.push({ key: "fdl.why.blockWaiting" }); break;
     case 5: {
+      out.push({ key: "fdl.why.voltageHold", params: { n: e.high, of: VOLTAGE_PASSES } });
+      // the values now: below N × threshold (P65 and the setting read fresh) the target is not reached
       const target = cells !== null && p && p.setting.mode !== "oem" ? cells * Math.floor(p.setting.threshold_mv / 10) : null;
       if (target !== null && s.pack_cv < target) out.push({ key: "fdl.why.voltageLow", params: { pack: s.pack_cv, target } });
-      else out.push({ key: "fdl.why.voltageHold", params: { n: e.high, of: VOLTAGE_PASSES } });
       break;
     }
     case 6: {
+      out.push({ key: "fdl.why.currentHold", params: { n: e.low, of: LOW_PASSES } });
       const latch = (s.status & 0x80) !== 0;
       if (s.current_ca >= HIGH_CA || (latch && s.current_ca >= LATCH_CA)) out.push({ key: "fdl.why.currentHigh", params: { current: s.current_ca } });
-      else out.push({ key: "fdl.why.currentHold", params: { n: e.low, of: LOW_PASSES } });
       break;
     }
     case 7: out.push({ key: "fdl.why.nativeGates" }); break;
@@ -91,17 +100,19 @@ export function whyNotFull(s: SocSnapshot, p: FdPolicy | null, cells: number | n
   return out;
 }
 
-export interface Progress { key: string; n: number; of: number; done: boolean; ext: boolean; lowByte?: boolean }
+/** `done` null: not decidable from the data (the validity's low byte below 30 may have wrapped). `past`: the last
+ *  evaluation passed this gate (no claim about now). */
+export interface Progress { key: string; n: number; of: number; done: boolean | null; ext: boolean; lowByte?: boolean; past?: boolean }
 
-/** The qualification counters as progress: native validity (≥ 30; only its low byte is sent), native voltage (> 1800),
- *  native low current (> 30), and with the Full tail the EXT counters (saturating at 1801 and 31). */
+/** The qualification counters as progress: native validity (≥ 30; only the raw low byte of the 16-bit counter is sent),
+ *  native voltage (> 1800), native low current (> 30), and with the Full tail the EXT counters (saturating at 1801, 31). */
 export function progress(s: SocSnapshot): Progress[] {
   const e = s.ext;
-  // the firmware passed the validity gate when it evaluated past the inputs (blocker not 1, a mode running)
-  const passed = !!e && e.blocker !== 1 && e.mode >= 1 && e.mode <= 2;
-  const validity = s.native_validity >= VALIDITY || passed;
+  // the last evaluation got past the inputs (blocker not 1, Monitor/Active running): the gate was passed then
+  const past = !!e && e.blocker !== 1 && e.mode >= 1 && e.mode <= 2;
+  // a low byte ≥ 30 means a counter ≥ 30; below it the counter may be 256 more
   const rows: Progress[] = [
-    { key: "fdl.p.validity", n: s.native_validity, of: VALIDITY, done: validity, ext: false, ...(validity ? {} : { lowByte: true }) },
+    { key: "fdl.p.validity", n: s.native_validity, of: VALIDITY, done: s.native_validity >= VALIDITY ? true : null, ext: false, lowByte: true, past },
     { key: "fdl.p.nativeV", n: s.native_high, of: VOLTAGE_PASSES, done: s.native_high > 1800, ext: false },
     { key: "fdl.p.nativeI", n: s.native_low, of: LOW_PASSES, done: s.native_low > 30, ext: false },
   ];

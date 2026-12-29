@@ -28,19 +28,24 @@ describe("the snapshots decode alike in Rust and TS", () => {
 describe("why a pack is not yet full", () => {
   it("names each blocker by what the data says", () => {
     expect(keys(snap({}, { blocker: 1 }), ACTIVE)).toEqual(["fdl.why.inputs"]);
-    const spread = whyNotFull(snap({ cell_max_mv: 3600, cell_min_mv: 3540 }, { blocker: 2 }), ACTIVE, 16);
-    expect(spread[0]).toMatchObject({ key: "fdl.why.spread", params: { spread: 60, max: 30 } });
+    // the blocker is the last evaluation's: never set against the spread measured now (11 mV, limit 20 mV)
+    const spread = whyNotFull(snap({ cell_max_mv: 3529, cell_min_mv: 3518 }, { blocker: 2 }), pol("active", "active", 3550, 20), 16);
+    expect(spread).toEqual([{ key: "fdl.why.spread", params: { max: 20 }, tone: "warn" }]);
+    // without the setting read: no limit named, no „?“
+    expect(keys(snap({}, { blocker: 2 }), null)).toEqual(["fdl.why.spreadNoMax"]);
     expect(keys(snap({ current_ca: -500 }, { blocker: 3 }), ACTIVE)).toEqual(["fdl.why.discharge"]);
     expect(keys(snap({}, { blocker: 4 }), ACTIVE)).toEqual(["fdl.why.blockWaiting"]);
-    // the voltage dwell: below N × threshold (P65 known) the target is not reached, above it the voltage is not held long enough
-    expect(whyNotFull(snap({ pack_cv: 5670 }, { blocker: 5, high: 0 }), ACTIVE, 16)[0]).toMatchObject({ key: "fdl.why.voltageLow", params: { pack: 5670, target: 5680 } });
-    expect(whyNotFull(snap({ pack_cv: 5685 }, { blocker: 5, high: 1432 }), ACTIVE, 16)[0]).toMatchObject({ key: "fdl.why.voltageHold", params: { n: 1432, of: 1801 } });
+    // the voltage dwell (last evaluation), and apart from it what the values show now (with P65 and the setting)
+    expect(whyNotFull(snap({ pack_cv: 5670 }, { blocker: 5, high: 0 }), ACTIVE, 16)).toEqual([
+      { key: "fdl.why.voltageHold", params: { n: 0, of: 1801 } }, { key: "fdl.why.voltageLow", params: { pack: 5670, target: 5680 } },
+    ]);
+    expect(keys(snap({ pack_cv: 5685 }, { blocker: 5, high: 1432 }), ACTIVE)).toEqual(["fdl.why.voltageHold"]);
     // without P65 no claim about the target
     expect(keys(snap({ pack_cv: 5670 }, { blocker: 5, high: 0 }), ACTIVE, null)).toEqual(["fdl.why.voltageHold"]);
-    // the low-current dwell: ≥ 3.00 A (≥ 2.80 A with the latch) is too much current, below it the counter runs
-    expect(keys(snap({ current_ca: 300 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHigh"]);
-    expect(keys(snap({ current_ca: 290, status: 0x80 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHigh"]);
-    expect(whyNotFull(snap({ current_ca: 250 }, { blocker: 6, low: 24 }), ACTIVE, 16)[0]).toMatchObject({ key: "fdl.why.currentHold", params: { n: 24, of: 31 } });
+    // the low-current dwell; the current now ≥ 3.00 A (≥ 2.80 A with the latch) is said as a measurement
+    expect(keys(snap({ current_ca: 300 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHold", "fdl.why.currentHigh"]);
+    expect(keys(snap({ current_ca: 290, status: 0x80 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHold", "fdl.why.currentHigh"]);
+    expect(whyNotFull(snap({ current_ca: 250 }, { blocker: 6, low: 24 }), ACTIVE, 16)).toEqual([{ key: "fdl.why.currentHold", params: { n: 24, of: 31 } }]);
     expect(keys(snap({}, { blocker: 7 }), ACTIVE)).toEqual(["fdl.why.nativeGates"]);
     expect(keys(snap({}, { blocker: 8 }), ACTIVE)).toEqual(["fdl.why.unknown"]);
     expect(keys(snap({}, { blocker: 0 }), ACTIVE)).toEqual([]);
@@ -81,6 +86,10 @@ describe("why a pack is not yet full", () => {
     expect(keys(snap({}, { mode: 1, blocker: 5 }), ACTIVE)).toEqual(["fdl.why.lag"]);
     expect(lagging(snap({}, { mode: 2 }), null)).toBe(false);
   });
+  it("an unknown evaluated mode allows no conclusion, also with a known setting", () => {
+    expect(keys(snap({}, { mode: 4, blocker: 5 }), ACTIVE)).toEqual(["fdl.why.unknown"]);
+    expect(keys(snap({}, { mode: 7, blocker: 2, candidate: 1 }), null)).toEqual(["fdl.why.unknown"]);
+  });
   it("names every code and keeps unknown ones as numbers", () => {
     expect([0, 1, 2, 3].map(candidateKey)).toEqual(["fdl.cand.c0", "fdl.cand.c1", "fdl.cand.c2", null]);
     expect([0, 7, 8].map(blockerKey)).toEqual(["fdl.block.b0", "fdl.block.b7", null]);
@@ -91,12 +100,22 @@ describe("why a pack is not yet full", () => {
 describe("the counters", () => {
   it("shows native and EXT progress, the validity low byte never as „not met“ for sure", () => {
     const p = progress(snap({ native_validity: 12, native_high: 2400, native_low: 24 }, { high: 1432, low: 24, blocker: 5, mode: 2 }));
-    expect(p.map((r) => [r.key, r.n, r.of, r.done])).toEqual([
-      ["fdl.p.validity", 12, 30, true], ["fdl.p.nativeV", 2400, 1801, true], ["fdl.p.nativeI", 24, 31, false], ["fdl.p.extV", 1432, 1801, false], ["fdl.p.extI", 24, 31, false],
+    // a low byte of 12 may be 268: not decidable now; that the last evaluation passed the gate is said apart
+    expect(p.map((r) => [r.key, r.n, r.of, r.done, r.past])).toEqual([
+      ["fdl.p.validity", 12, 30, null, true], ["fdl.p.nativeV", 2400, 1801, true, undefined], ["fdl.p.nativeI", 24, 31, false, undefined],
+      ["fdl.p.extV", 1432, 1801, false, undefined], ["fdl.p.extI", 24, 31, false, undefined],
     ]);
-    // blocker 1: the gate may not be passed; only the low byte is known
+    // always labelled as the raw low byte; ≥ 30 proves the counter ≥ 30
+    for (const v of [2, 29, 30, 255]) {
+      const r = progress(snap({ native_validity: v }, { blocker: 2, mode: 2 }))[0];
+      expect([r.lowByte, r.done]).toEqual([true, v >= 30 ? true : null]);
+    }
+    // blocker 1: no evidence of a pass either
     const q = progress(snap({ native_validity: 12 }, { blocker: 1, mode: 2 }))[0];
-    expect([q.done, q.lowByte]).toEqual([false, true]);
+    expect([q.done, q.lowByte, q.past]).toEqual([null, true, false]);
+    // Light: 2 and 258 look alike, so nothing decided, no past evidence
+    const l = progress(snap({ native_validity: 2 }, null))[0];
+    expect([l.done, l.past]).toEqual([null, false]);
     // Light: no EXT rows
     expect(progress(snap({}, null)).every((r) => !r.ext)).toBe(true);
     expect(progress(snap({}, { high: 1801, low: 31 })).slice(3).every((r) => r.done)).toBe(true);

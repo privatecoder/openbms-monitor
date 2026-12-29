@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { BatteryFull, RefreshCw } from "lucide-react";
-import { api, isDemo, linkGenNow, linkNow, type FdLimits, type FdPolicy, type SnapshotRead } from "../api";
+import { api, isDemo, linkGenNow, linkNow } from "../api";
 import { accessHint } from "../access";
-import { accept, offerOf } from "../fullDetect";
-import { blockerKey, candidateKey, modeKey, nativeFull, nativeWaiting, progress, SNAPSHOT_POLL_MS, spreadMv, stale, whyNotFull, type Why } from "../fullDetectLive";
+import { offerOf } from "../fullDetect";
+import { liveCtl, usableDetail, type LiveState } from "../fullDetectCtl";
+import { blockerKey, candidateKey, modeKey, nativeFull, nativeWaiting, progress, spreadMv, stale, whyNotFull, type Why } from "../fullDetectLive";
 import { demoCaps } from "../demo/fullDetect";
 import { errorText } from "../control";
 import { decideUi } from "../locks";
@@ -30,38 +31,24 @@ export function FullDetectLive({ address, known }: { address: number; known: num
   const caps = isDemo ? demoCaps(address) : source === "mqtt" ? feed?.packs.find((p) => p.address === address)?.read_caps : asked;
   const offer = offerOf(caps);
   const panel = decideUi("fdl.panel", { source: isDemo ? null : source, chosen: null, connected: direct, demo: isDemo, offered: offer === "config" || offer === "live" });
-  const [read, setRead] = useState<SnapshotRead | null>(null);
-  const [detail, setDetail] = useState<{ policy: FdPolicy | null; limits: FdLimits | null } | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const seq = useRef(0);
+  const [st, setSt] = useState<LiveState>({ read: null, detail: null, busy: false, error: null });
+  const ctl = useRef<ReturnType<typeof liveCtl> | null>(null);
   const now = useNow();
   const live = panel.visible && source !== "mqtt";
-
-  const load = async (full: boolean) => {
-    const mine = ++seq.current;
-    setBusy(true);
-    try {
-      const r = await api.socSnapshotRead(address, full);
-      if (!accept(r, { address, gen: linkGenNow(), seq: seq.current, mine })) return;
-      setRead(r); setError(null);
-      if (full) setDetail({ policy: r.policy, limits: r.limits });
-    } catch (e) {
-      // keep the last values (they turn outdated), say why this read gave none
-      if (seq.current === mine) setError(errorText(e, t));
-    } finally {
-      if (seq.current === mine) setBusy(false);
-    }
-  };
-  // a new pack or link: nothing of the one before; read once with the setting, then the snapshot periodically
+  // a new pack, link or capability mask: a controller of its own (nothing of the one before); stopped on leaving
   useEffect(() => {
-    seq.current += 1;
-    setRead(null); setDetail(null); setError(null); setBusy(false);
+    setSt({ read: null, detail: null, busy: false, error: null });
     if (!live) return;
-    void load(true);
-    const id = setInterval(() => { if (document.visibilityState === "visible") void load(false); }, SNAPSHOT_POLL_MS);
-    return () => { clearInterval(id); seq.current += 1; };
-  }, [address, link, live]); // eslint-disable-line react-hooks/exhaustive-deps
+    const c = liveCtl({
+      address, read: (a, full, gen) => api.socSnapshotRead(a, full, gen), gen: linkGenNow, now: Date.now,
+      visible: () => document.visibilityState === "visible", errorText: (e) => errorText(e, t), onChange: setSt,
+    });
+    ctl.current = c;
+    c.start();
+    return () => { c.stop(); if (ctl.current === c) ctl.current = null; };
+  }, [address, link, live, caps]); // eslint-disable-line react-hooks/exhaustive-deps
+  const { read, busy, error } = st;
+  const load = () => ctl.current?.refresh();
 
   if (!panel.visible) return null;
   const head = (
@@ -69,7 +56,7 @@ export function FullDetectLive({ address, known }: { address: number; known: num
       <BatteryFull className="h-5 w-5 text-muted" aria-hidden />{t("fdl.title")}<InfoIcon id="topic.fullDetectLive" />
       {live && (
         <Button variant="ghost" size="icon" className="h-8 w-8" disabled={decideUi("fdl.refresh", { source, chosen: null, busy }).locked}
-          onClick={() => void load(true)} aria-label={t("fdl.read")} title={t("fdl.read")}>
+          onClick={load} aria-label={t("fdl.read")} title={t("fdl.read")}>
           <RefreshCw className={cn("h-4 w-4", busy && "animate-spin")} />
         </Button>
       )}
@@ -85,6 +72,8 @@ export function FullDetectLive({ address, known }: { address: number; known: num
   const cv = (c: number) => `${n(c / 100, 2)} V`;
   const mv = (m: number) => `${n(m / 1000, 3)} V`;
   const amps = (ca: number) => `${ca > 0 ? "+" : ""}${n(ca / 100, 2)} A`;
+  // the setting and limits only while fresh and of the build this sample came from
+  const detail = usableDetail(st, now);
   const cells = detail?.limits?.cells ?? null;
   const policy = detail?.policy ?? null;
   const onOff = (b: boolean) => t(b ? "fdl.on" : "fdl.off");
@@ -131,14 +120,17 @@ export function FullDetectLive({ address, known }: { address: number; known: num
               {progress(s).map((r) => (
                 <div key={r.key}>
                   <div className="flex justify-between gap-3"><span className="text-muted">{t(r.key)}</span>
-                    <span className="tabular-nums">{r.n} / {r.of}{r.lowByte ? ` (${t("fdl.lowByte")})` : ""}</span></div>
-                  <div className="h-1.5 overflow-hidden rounded bg-sunken" role="meter" aria-valuenow={r.n} aria-valuemin={0} aria-valuemax={r.of}>
-                    <div className={cn("h-full", r.done ? "bg-ok" : "bg-charge")} style={{ width: `${Math.min(100, (r.n / r.of) * 100)}%` }} />
+                    <span className="tabular-nums">{r.n} / {r.of}{r.lowByte ? ` (${t("fdl.lowByte")})` : ""}{r.past ? ` · ${t("fdl.past")}` : ""}</span></div>
+                  {/* not decidable (a low byte that may have wrapped): no fill that would claim progress */}
+                  <div className="h-1.5 overflow-hidden rounded bg-sunken" role="meter" aria-valuenow={Math.min(r.n, r.of)} aria-valuemin={0} aria-valuemax={r.of}
+                    aria-valuetext={`${r.n} / ${r.of}`}>
+                    {r.done !== null && <div className={cn("h-full", r.done ? "bg-ok" : "bg-charge")} style={{ width: `${Math.min(100, (r.n / r.of) * 100)}%` }} />}
                   </div>
                 </div>
               ))}
               <p className="text-xs text-muted">{t("fdl.cycles")}</p>
               {!e && <p className="text-xs text-muted">{t("fdl.lightNone")}</p>}
+              {s.ext_unexpected && <p className="text-xs text-muted">{t("fdl.extUnexpected")}</p>}
             </div>
           </div>
         </div>

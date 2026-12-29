@@ -74,9 +74,21 @@ export function effectiveView(p: FdPolicy): { key: string; tone: "ok" | "warn" |
   return { key: mode === "active" ? "fd.eff.active" : "fd.eff.monitor", tone: "ok" };
 }
 
-/** What a shown value belongs to: link, profile generation, address, build ID; any change drops it. */
-export const fdKey = (linkKey: string, gen: number | undefined, address: number | null, buildId: string | null | undefined): string =>
-  `${linkKey}|${gen ?? ""}|${address ?? ""}|${buildId ?? ""}`;
+/** What a shown value belongs to: link, profile generation, address, the pack's capability mask, and `revision` (what
+ *  the view knows of this pack's parameters, switches and board, and every write's end): any change drops it and reads
+ *  again. The build is checked by the read itself and again by every write. */
+export const fdKey = (linkKey: string, gen: number | undefined, address: number | null, caps: number | null | undefined, revision: string): string =>
+  `${linkKey}|${gen ?? ""}|${address ?? ""}|${caps ?? ""}|${revision}`;
+
+/** The parameters the firmware checks (P2, P3, P4, P14, P65, P80). */
+const LIMIT_INDICES = [2, 3, 4, 14, 65, 80];
+/** The part of the view's own knowledge of a pack that the full detection depends on: its limits, Group0 (the CAN
+ *  socket's release) and its board, plus the count of finished writes (an uncertain write changes nothing in a column
+ *  but may have changed the pack). Any change reads the section again. */
+export function fdRevision(read: { parameters: { raw: number }[]; function_switches: number[]; bms_serial?: string | null } | undefined, writeEnds: number): string {
+  const r = read ? `${LIMIT_INDICES.map((i) => read.parameters[i]?.raw ?? "").join(",")}|${read.function_switches[0] ?? ""}|${read.bms_serial ?? ""}` : "-";
+  return `${writeEnds}|${r}`;
+}
 
 /** Whether a result that just arrived still belongs to the section: the same pack, the same link generation, and the
  *  request was the last one started (`seq`). A late answer for another pack or an earlier connection is dropped. */

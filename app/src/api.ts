@@ -484,7 +484,9 @@ export interface SocExt { high: number; low: number; extra_wait: number; candida
 export interface SocSnapshot { status: number; native_flags: number; event6_raw: number; event1: number; event2: number; soc_tenths: number;
   current_ca: number; pack_cv: number; cell_max_mv: number; cell_min_mv: number; native_target_cv: number; soc_rounded: number;
   native_validity: number; native_low: number; native_high: number; ext: SocExt | null; ext_unexpected: boolean }
-export interface SnapshotRead { address: number; gen: number; at_ms: number; identity: PackIdentity; snapshot: SocSnapshot; policy: FdPolicy | null; limits: FdLimits | null }
+/** `at_ms`: when the 09 answer arrived; `detail_at_ms`: when the setting and limits were read (null: not asked this time). */
+export interface SnapshotRead { address: number; gen: number; at_ms: number; identity: PackIdentity; snapshot: SocSnapshot; policy: FdPolicy | null; limits: FdLimits | null;
+  detail_at_ms: number | null }
 export interface SocStoreRead { store: SocStore; records: boolean; energy: boolean; checkpoint: boolean }
 export interface MemoryDiagnosis { params: [DiagRecord, DiagRecord]; params_compare: DiagCompare; soc: [DiagRecord, DiagRecord]; soc_compare: DiagCompare; lock: [boolean | null, boolean | null]; cache: number }
 export interface PackProbeView { gen: number; address: number; state: "proven" | "negative" | "undecided";
@@ -590,9 +592,10 @@ const tauriApi = {
   /** one explicit save of the master's step; `expected`: the master's String 2 the shown value was read with */
   cclStepWrite: (installation: string | null, value: number, expected: string) => invoke<CclSaved>("ccl_step_write", { installation, value, expected }),
   /** the live SOC snapshot of one pack (64/09); `detail`: also its setting and the limits (on open and on a refresh) */
-  socSnapshotRead: (address: number, detail: boolean) => invoke<SnapshotRead>("soc_snapshot_read", { address, detail }),
+  /** `gen`: the connection the request was made on (refused before any frame once another one took over) */
+  socSnapshotRead: (address: number, detail: boolean, gen: number) => invoke<SnapshotRead>("soc_snapshot_read", { address, detail, gen }),
   /** one pack's full detection setting (64/0A) with its fresh limits; never a stand-in value */
-  fullDetectRead: (address: number) => invoke<FdRead>("full_detect_read", { address }),
+  fullDetectRead: (address: number, gen: number) => invoke<FdRead>("full_detect_read", { address, gen }),
   /** one explicit save of one pack's setting; `expected`, `buildId`, `gen`: those of the read the shown value came from */
   fullDetectWrite: (installation: string | null, address: number, setting: FdSetting, expected: string, buildId: string, gen: number) =>
     invoke<FdSaved>("full_detect_write", { installation, address, setting, expected, buildId, gen }),

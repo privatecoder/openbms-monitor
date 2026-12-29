@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import VECTORS from "./generated/fulldetect.vectors.json";
 import type { FdLimits, FdPolicy, FdRead, FdSetting } from "./api";
-import { FD_SPREADS, FD_THRESHOLDS, accept, check, effectiveFor, effectiveView, fdKey, localCvlDv, offerOf, packCv, sameSetting, settingOf, validSetting, validate, violationText } from "./fullDetect";
+import { FD_SPREADS, FD_THRESHOLDS, accept, check, effectiveFor, effectiveView, fdKey, fdRevision, localCvlDv, offerOf, packCv, sameSetting, settingOf, validSetting, validate, violationText } from "./fullDetect";
 
 const BASE: FdLimits = { cells: 16, p80: 96, p2_mv: 3000, p3_mv: 3100, p4_mv: 3650, p14_cv: 5760 };
 const read = (o: Partial<FdRead> = {}): FdRead => ({
@@ -69,12 +69,26 @@ describe("stored and effective", () => {
 });
 
 describe("what a value belongs to", () => {
-  it("changes its key with link, generation, pack and build", () => {
-    const k = fdKey("L|1", 3, 1, "dfec541bb319d039");
-    expect(fdKey("L|2", 3, 1, "dfec541bb319d039")).not.toBe(k);
-    expect(fdKey("L|1", 4, 1, "dfec541bb319d039")).not.toBe(k);
-    expect(fdKey("L|1", 3, 2, "dfec541bb319d039")).not.toBe(k);
-    expect(fdKey("L|1", 3, 1, "b0b2891622f8db39")).not.toBe(k);
+  it("changes its key with link, generation, pack, capability mask and the pack's parameter state", () => {
+    const rev = fdRevision(undefined, 0);
+    const k = fdKey("L|1", 3, 1, 0x7f, rev);
+    expect(fdKey("L|2", 3, 1, 0x7f, rev)).not.toBe(k);
+    expect(fdKey("L|1", 4, 1, 0x7f, rev)).not.toBe(k);
+    expect(fdKey("L|1", 3, 2, 0x7f, rev)).not.toBe(k);
+    expect(fdKey("L|1", 3, 1, 0x2f, rev)).not.toBe(k);
+    expect(fdKey("L|1", 3, 1, 0x7f, fdRevision(undefined, 1))).not.toBe(k);
+  });
+  it("tracks the limits, Group0 and board of the view's own read, and every finished write", () => {
+    const params = (p14: number, g0: number, serial = "SYN-1") => ({ parameters: Array.from({ length: 87 }, (_, i) => ({ raw: i === 14 ? p14 : 1 })), function_switches: [g0, 0], bms_serial: serial });
+    const r = fdRevision(params(5760, 0xff), 2);
+    // P14 written to 57.40 V on this pack, the release switched, another board, an uncertain write that changed no column
+    for (const other of [fdRevision(params(5740, 0xff), 2), fdRevision(params(5760, 0xfe), 2), fdRevision(params(5760, 0xff, "SYN-2"), 2), fdRevision(params(5760, 0xff), 3)]) {
+      expect(other).not.toBe(r);
+    }
+    // a parameter the firmware does not check leaves it
+    const p = params(5760, 0xff);
+    p.parameters[0].raw = 3600;
+    expect(fdRevision(p, 2)).toBe(r);
   });
   it("drops a late answer for another pack, an earlier connection or an older request", () => {
     expect(accept({ address: 1, gen: 4 }, { address: 1, gen: 4, seq: 2, mine: 2 })).toBe(true);

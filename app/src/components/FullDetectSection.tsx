@@ -1,86 +1,81 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { BatteryFull } from "lucide-react";
-import { api, isDemo, linkGenNow, type Bus, type FdMode, type FdRead, type FdViolation } from "../api";
+import { api, isDemo, linkGenNow, type Bus, type FdMode, type FdViolation } from "../api";
 import { accessHint } from "../access";
-import { FD_SPREADS, FD_THRESHOLDS, accept, check, effectiveView, fdKey, localCvlDv, offerOf, packCv, sameSetting, settingOf, validSetting, validate, violationText } from "../fullDetect";
+import { FD_SPREADS, FD_THRESHOLDS, effectiveView, fdKey, localCvlDv, offerOf, packCv, sameSetting, settingOf, validSetting, validate, violationText } from "../fullDetect";
+import { sectionCtl, type SectionState } from "../fullDetectCtl";
 import { demoCaps } from "../demo/fullDetect";
 import { errorText, uart1Error } from "../control";
 import { decideUi, lockProps } from "../locks";
 import { useProfile } from "../profile";
-import { askBitsAgain, useReadCaps } from "../imageFlags";
+import { askBitsAgain, useReadCapsState } from "../imageFlags";
 import { useFeed, useSource } from "../source";
 import { Button } from "./ui/button";
 import { Segmented } from "./PackPicker";
 import { SectionHead, StatusLine, type StatusTone } from "./Section";
 
-type Note = { text: string; tone: StatusTone; violations?: FdViolation[] } | null;
 const TONE = { ok: "ok", warn: "warn", alarm: "error" } as const;
 
 /** „EXT — Vollerkennung“ of the chosen pack (EMU1101-EXT Full 1.6.8, capability bit 6 of that pack's own 64/03 on this
  *  connection): its stored and its effective mode, read when the section appears and again after any change of link,
  *  profile, pack or capabilities (`fdKey`); a value is shown only from a confirmed read and belongs to that pack only.
  *  Saving is its own explicit action for this pack; nothing is copied to another pack. Packs without bit 6 get one line. */
-export function FullDetectSection({ address, known, connected, bus, installation, linkKey, locked, onBusy }: {
+export function FullDetectSection({ address, known, connected, bus, installation, linkKey, revision, locked, onBusy }: {
   address: number | null; known: number | null | undefined; connected: boolean; bus: Bus | null; installation: string | null; linkKey: string;
-  locked?: boolean; onBusy?: (busy: boolean) => void;
+  /** what the view knows of this pack's parameters, switches and board, and every write's end: a change reads again */
+  revision: string; locked?: boolean; onBusy?: (busy: boolean) => void;
 }) {
   const { t, i18n } = useTranslation();
   const profile = useProfile();
   const [tick, setTick] = useState(0);
   const [checking, setChecking] = useState(false);
   // the pack's own capabilities on this link (CAN socket master: its profile; every other pack: its own 64/03)
-  const asked = useReadCaps(connected && !isDemo ? address : null, known, linkKey, tick);
-  const caps = isDemo ? (address === null ? null : demoCaps(address) ?? 0) : asked;
-  const offer = offerOf(caps);
+  const asked = useReadCapsState(connected && !isDemo ? address : null, known, linkKey, tick);
+  const caps = isDemo ? (address === null ? null : demoCaps(address) ?? 0) : asked.value;
+  // an answer without a supported identity (e.g. the original) is known to have nothing new, not an open question
+  const answered = isDemo || caps !== null || asked.phase === "answered";
+  const offer = caps === null && answered ? "none" : offerOf(caps);
   const src = connected || isDemo ? "bus" : null;
   const facts = { source: src, chosen: installation, bus, connected, demo: isDemo, offered: offer === "config" } as const;
   const visible = address !== null && decideUi("fd.section", facts).visible;
-  const key = fdKey(linkKey, profile?.gen, address, String(caps));
-  const [read, setRead] = useState<FdRead | null>(null);
+  const key = fdKey(linkKey, profile?.gen, address, caps, revision);
+  const [st, setSt] = useState<SectionState>({ read: null, busy: null, note: null });
+  const ctl = useRef<ReturnType<typeof sectionCtl> | null>(null);
+  if (!ctl.current) {
+    ctl.current = sectionCtl({
+      read: (a, gen) => api.fullDetectRead(a, gen), write: api.fullDetectWrite, gen: linkGenNow,
+      errorText: (e) => errorText(e, t), violationsOf: (e) => uart1Error(e)?.violations, saved: t("fd.saved"), onChange: setSt,
+    });
+  }
+  // nothing after leaving the view: no late answer, no read after a failed save
+  useEffect(() => () => ctl.current?.dispose(), []);
+  const { read, busy, note } = st;
   const [mode, setMode] = useState<FdMode>("oem");
   const [mv, setMv] = useState<number | null>(null);
   const [spread, setSpread] = useState<number | null>(null);
-  const [busy, setBusy] = useState<"read" | "save" | null>(null);
-  const [note, setNote] = useState<Note>(null);
-  const seq = useRef(0);
-  const at = useRef<number | null>(address);
-  at.current = address;
   useEffect(() => onBusy?.(busy === "save"), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
   const n = (x: number, d: number) => new Intl.NumberFormat(i18n.language, { minimumFractionDigits: d, maximumFractionDigits: d }).format(x);
   const volts = (mvx: number) => `${n(mvx / 1000, 3)} V`;
   const cv = (c: number) => `${n(c / 100, 2)} V`;
 
-  const fill = (r: FdRead) => {
-    const s = r.policy.setting;
-    setMode(s.mode);
-    setMv(s.mode === "oem" ? null : s.threshold_mv);
-    setSpread(s.mode === "oem" ? null : s.spread_mv);
-  };
-  const load = async (keep?: Note) => {
-    if (address === null) return;
-    const mine = ++seq.current;
-    setBusy("read"); setRead(null); setNote(keep ?? null);
-    try {
-      const r = await api.fullDetectRead(address);
-      // a late answer for another pack, an earlier connection or an older request is dropped
-      if (!accept(r, { address: at.current, gen: linkGenNow(), seq: seq.current, mine })) return;
-      setRead(r); fill(r);
-    } catch (e) {
-      if (seq.current === mine) setNote({ text: [keep?.text, errorText(e, t)].filter(Boolean).join(" "), tone: "error", violations: keep?.violations });
-    } finally {
-      if (seq.current === mine) setBusy(null);
-    }
-  };
+  // the controls start from each confirmed read, never from defaults
   useEffect(() => {
-    seq.current += 1;
-    setRead(null); setNote(null); setBusy(null); setMode("oem"); setMv(null); setSpread(null);
-    if (visible) void load();
+    const s = read?.policy.setting;
+    setMode(s?.mode ?? "oem");
+    setMv(s && s.mode !== "oem" ? s.threshold_mv : null);
+    setSpread(s && s.mode !== "oem" ? s.spread_mv : null);
+  }, [read]);
+  const load = () => void ctl.current?.load();
+  // a new link, profile, pack, capability mask or parameter state: what was shown belongs to before; read again
+  useEffect(() => {
+    ctl.current?.target(address);
+    if (visible) load();
   }, [key, visible]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (address === null) return null;
   if (!visible) {
-    const noteUi = decideUi("fd.note", { ...facts, available: caps !== null });
+    const noteUi = decideUi("fd.note", { ...facts, available: answered });
     if (noteUi.visible && offer !== "config") {
       return (
         <div className="space-y-1 border-t border-line pt-3 text-sm">
@@ -89,7 +84,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
         </div>
       );
     }
-    const recheck = decideUi("fd.recheck", { ...facts, available: caps !== null, busy: checking });
+    const recheck = decideUi("fd.recheck", { ...facts, available: answered, busy: checking });
     if (!recheck.visible) return null;
     const again = async () => {
       setChecking(true);
@@ -115,26 +110,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
     invalid: v?.state === "invalid", unknownLimits: v?.state === "unknown", same: !!read && ready && sameSetting(setting, read.policy.setting),
   });
   const reread = decideUi("fd.read", { ...facts, busy: busy !== null, held: !!locked });
-  const run = async () => {
-    if (!read?.serial || !ready) return;
-    const mine = ++seq.current;
-    setBusy("save"); setNote(null);
-    try {
-      const r = await api.fullDetectWrite(installation, address, setting, read.serial, read.identity.build_id, read.gen);
-      if (!accept(r, { address: at.current, gen: linkGenNow(), seq: seq.current, mine })) return;
-      const next = { ...read, policy: r.policy, violations: read.limits ? check(r.policy.setting, read.limits) : [] };
-      setRead(next); fill(next);
-      setNote({ text: t("fd.saved"), tone: "ok" });
-    } catch (e) {
-      if (seq.current !== mine) return;
-      // a refused or open save: the shown setting is no longer confirmed; read it again and keep the message
-      setBusy(null);
-      void load({ text: errorText(e, t), tone: "error", violations: uart1Error(e)?.violations });
-      return;
-    } finally {
-      if (seq.current === mine) setBusy(null);
-    }
-  };
+  const run = () => { if (read?.serial && ready) void ctl.current?.save(installation, setting); };
 
   const s = read?.policy.setting;
   const stored = s && t("fd.stored", {
@@ -149,7 +125,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
 
   return (
     <div className="space-y-2 border-t border-line pt-3 text-sm">
-      <SectionHead icon={BatteryFull} title={t("fd.title")} help="topic.fullDetect" onReload={() => void load()} reloading={busy === "read"}
+      <SectionHead icon={BatteryFull} title={t("fd.title")} help="topic.fullDetect" onReload={load} reloading={busy === "read"}
         reloadDisabled={reread.locked} reloadLabel={t("fd.read")} />
       {busy === "read" ? <StatusLine>{t("fd.reading")}</StatusLine>
         : read && eff ? (
@@ -190,7 +166,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
                 {FD_SPREADS.map((x) => <option key={x} value={x}>{x === 0 ? t("fd.off") : `${x} mV`}</option>)}
               </select>
             </label>
-            <Button size="sm" {...lockProps(save, t)} onClick={() => void run()}>{busy === "save" ? t("fd.saving") : t("fd.save")}</Button>
+            <Button size="sm" {...lockProps(save, t)} onClick={run}>{busy === "save" ? t("fd.saving") : t("fd.save")}</Button>
           </div>
           {mode !== "oem" && mv !== null && lim && cells !== null && (
             <StatusLine>{t("fd.pack", { n: cells, v: volts(mv), pack: cv(packCv(cells, mv)), p14: cv(lim.p14_cv), cvl: cv(localCvlDv(lim.p14_cv) * 10) })}</StatusLine>

@@ -5,6 +5,7 @@ import { parseNumber } from "./calibration";
 import { refusalOf } from "./wiring";
 import { decode, kindOf } from "./errors";
 import { accessHint } from "./access";
+import i18next from "i18next";
 
 /** System status bit 5: switched off by command (0x45 type 4). */
 export const OFF_BIT = 0x20;
@@ -217,7 +218,7 @@ export type Uart1Error = { error: "no-answer" | "protocol" | "pending" | "other-
   | "ccl-bad-value" | "ccl-no-cap" | "ccl-no-answer" | "ccl-silent" | "ccl-malformed" | "ccl-read-refused" | "ccl-invalid" | "ccl-denied" | "ccl-persist" | "ccl-unknown"
   | "ccl-readback-differs" | "ccl-readback-failed"
   | "fd-bad-value" | "fd-no-cap" | "fd-no-answer" | "fd-silent" | "fd-malformed" | "fd-read-refused" | "fd-no-limits" | "fd-invalid" | "fd-invalid-fw"
-  | "fd-denied" | "fd-persist" | "fd-unknown" | "fd-readback-differs" | "fd-readback-failed" | "fd-stale" | "fd-build-changed";
+  | "fd-denied" | "fd-persist" | "fd-unknown" | "fd-readback-differs" | "fd-readback-failed" | "fd-stale" | "fd-build-changed" | "fd-id-refused" | "fd-id-unknown";
   code?: number; address?: number; board?: number; at?: number | null; gen?: number; group?: number; bit?: number;
   /** the CCL step's save: what a read after the attempt found (null: that read failed); the full detection's: its setting */
   now?: number | FdPolicy | null;
@@ -263,7 +264,7 @@ export function errorText(e: unknown, t: (k: string, o?: Record<string, unknown>
     if (u.error.startsWith("fd-")) {
       if (u.now === null || typeof u.now !== "object") return u.error === "fd-invalid" ? text : `${text} ${t("uart1.fd-now-unknown")}`;
       const s = u.now.setting;
-      return `${text} ${t("uart1.fd-now", { mode: t(`fd.mode.${s.mode}`), eff: t(`fd.mode.${u.now.effective}`), v: s.mode === "oem" ? "" : ` · ${(s.threshold_mv / 1000).toFixed(3)} V · ${s.spread_mv ? `${s.spread_mv} mV` : "–"}` })}`;
+      return `${text} ${t("uart1.fd-now", { mode: t(`fd.mode.${s.mode}`), eff: t(`fd.mode.${u.now.effective}`), v: s.mode === "oem" ? "" : ` · ${new Intl.NumberFormat(i18next.language || "de", { minimumFractionDigits: 3, maximumFractionDigits: 3 }).format(s.threshold_mv / 1000)} V · ${s.spread_mv ? `${s.spread_mv} mV` : "–"}` })}`;
     }
     return `${text} ${u.now === null ? t("uart1.ccl-now-unknown") : t("uart1.ccl-now", { now: u.now })}`;
   }
