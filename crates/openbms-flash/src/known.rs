@@ -169,10 +169,11 @@ impl PatchBuild {
     }
 }
 
-/// The listed builds (the supported ones): the seven EMU1101-EXT releases, all on OEM 16.06.13 with soft stop as
-/// default, read caps 000F (Full 1.6.7: 001F, the CCL decrease step), and the TEMP(maint-1.6) build (no read caps). A
-/// later build: append one entry. .4 and .5 (the atomic scheduler fix) differ only by version and build ID; Light 1.5.6
-/// and Full 1.6.6 add the early UART0 poll completion on the master (no command, permission or flag changes).
+/// The listed builds (the supported ones): the nine EMU1101-EXT releases, all on OEM 16.06.13 with soft stop as
+/// default, read caps 000F (Full 1.6.7: 001F, the CCL decrease step; Light 1.5.7: 002F, the live SOC snapshot; Full
+/// 1.6.8: 007F, snapshot and per-pack full detection), and the TEMP(maint-1.6) build (no read caps). A later build:
+/// append one entry. .4 and .5 (the atomic scheduler fix) differ only by version and build ID; Light 1.5.6 and Full
+/// 1.6.6 add the early UART0 poll completion on the master (no command, permission or flag changes).
 pub const PATCH_BUILDS: &[PatchBuild] = &[
     // EMU1101-EXT Light 1.5.4: flags 3A (power and clock with Group0 bit 3 at 1, RS485-1/2 marker and identity, the 64/04
     // diagnosis, fixed soft stop)
@@ -266,6 +267,32 @@ pub const PATCH_BUILDS: &[PatchBuild] = &[
         build_id: "f445666c205184a8",
         code_sha256: "a81d8b12ea97717a241fdaf929ba9d131bb89715b0eddb33940e279b0bbd4b4c",
         ehex_sha256: "24665349103b44362c6dffd31d21e52cb67ef09e0dd2788a8cc6ba2a31b4255a",
+    },
+    // EMU1101-EXT Light 1.5.7: 1.5.6 plus the live SOC snapshot 64/09 (capability bit 5, mask 002F)
+    PatchBuild {
+        name: "EMU1101-EXT Light 1.5.7",
+        base: [16, 6, 13],
+        patch: [1, 5],
+        patch_rev: 7,
+        ext_format: 5,
+        flags: 0x3A,
+        read_caps: 0x002F,
+        build_id: "b0b2891622f8db39",
+        code_sha256: "86af6b4c2933a3cc35131c04657424668f98abec4ce0f6fe23da897e9e9a9ce7",
+        ehex_sha256: "ff65c0ffb4a48f9e543745344f9fd4729ee92e259c5177c6284fd8f69b2de7c5",
+    },
+    // EMU1101-EXT Full 1.6.8: 1.6.7 plus the snapshot and the per-pack full detection 64/0A–0B (bits 5 and 6, mask 007F)
+    PatchBuild {
+        name: "EMU1101-EXT Full 1.6.8",
+        base: [16, 6, 13],
+        patch: [1, 6],
+        patch_rev: 8,
+        ext_format: 5,
+        flags: 0xFE,
+        read_caps: 0x007F,
+        build_id: "dfec541bb319d039",
+        code_sha256: "926e1100f2d28ce883f1a268e8ff56037456e9646476c1db301f180272e65331",
+        ehex_sha256: "967e2dc7f5d9ae81b88b1076fce844884334c0931c08f24c4f1eb97570dfa145",
     },
     // TEMP(maint-1.6): the first MAINT 1.6 (V1_6_CUTOFF), MNT format 3 with image flags 06: power and clock (bit 3 at 0
     // allows), the stored pack cutoff; hard stop off. Supported until the installation runs EMU1101-EXT Full, then
@@ -376,6 +403,8 @@ mod tests {
             ("EMU1101-EXT Light 1.5.6", "4558540510060D010506FE7CBA82F861F3373A000F", "20fe53a245ef7cb19ab8087aa28a168d6d0830e8198052ec8aad1c40f7f8ab62"),
             ("EMU1101-EXT Full 1.6.6", "4558540510060D0106062508B93F45C29F31FE000F", "f97f3ade59e483ac7483a44f16b9a8a3d634dbdc9543bbdb0c1e89d31e739cb0"),
             ("EMU1101-EXT Full 1.6.7", "4558540510060D010607F445666C205184A8FE001F", "a81d8b12ea97717a241fdaf929ba9d131bb89715b0eddb33940e279b0bbd4b4c"),
+            ("EMU1101-EXT Light 1.5.7", "4558540510060D010507B0B2891622F8DB393A002F", "86af6b4c2933a3cc35131c04657424668f98abec4ce0f6fe23da897e9e9a9ce7"),
+            ("EMU1101-EXT Full 1.6.8", "4558540510060D010608DFEC541BB319D039FE007F", "926e1100f2d28ce883f1a268e8ff56037456e9646476c1db301f180272e65331"),
         ] {
             let b = PATCH_BUILDS.iter().find(|b| b.name == name).unwrap();
             let live = ExtInfo::parse(&hex(info_hex)).unwrap();
@@ -392,15 +421,20 @@ mod tests {
         assert!(patch_build(3, [16, 6, 13], [1, 6], "13464fc91a6e6a20").is_none(), "other format");
         assert!(patch_build(5, [16, 6, 12], [1, 6], "13464fc91a6e6a20").is_none(), "other base");
         assert!(patch_build(5, [16, 6, 13], [1, 6], "0000000000000000").is_none(), "other build");
-        // every listed build is supported; only Full 1.6.7 announces the CCL decrease step
+        // every listed build is supported; the CCL step from Full 1.6.7, the snapshot in Light 1.5.7 and Full 1.6.8, the
+        // full detection in Full 1.6.8 only
         assert!(PATCH_BUILDS.iter().all(|b| b.caps().is_some()));
-        let ccl: Vec<_> = PATCH_BUILDS.iter().filter(|b| b.info().cap(openbms_proto::maint::CAP_CCL_STEP)).map(|b| b.name).collect();
-        assert_eq!(ccl, ["EMU1101-EXT Full 1.6.7"]);
+        let with = |bit: u8| PATCH_BUILDS.iter().filter(|b| b.info().cap(bit)).map(|b| b.name).collect::<Vec<_>>();
+        assert_eq!(with(openbms_proto::maint::CAP_CCL_STEP), ["EMU1101-EXT Full 1.6.7", "EMU1101-EXT Full 1.6.8"]);
+        assert_eq!(with(openbms_proto::maint::CAP_SOC_SNAPSHOT), ["EMU1101-EXT Light 1.5.7", "EMU1101-EXT Full 1.6.8"]);
+        assert_eq!(with(openbms_proto::maint::CAP_FULL_DETECT), ["EMU1101-EXT Full 1.6.8"]);
         // the published .ehex hashes of the new releases, as their release metadata names them
         let ehex = |name: &str| PATCH_BUILDS.iter().find(|b| b.name == name).unwrap().ehex_sha256;
         assert_eq!(ehex("EMU1101-EXT Light 1.5.6"), "2535115af7ca492930fe5bb6ae926bb2696f5cab6d7f36801142924272fd8f5e");
         assert_eq!(ehex("EMU1101-EXT Full 1.6.6"), "63568f2b87f1df5a7851c15a244505f2ded13bdbeee681e30e3a442661dbd3a2");
         assert_eq!(ehex("EMU1101-EXT Full 1.6.7"), "24665349103b44362c6dffd31d21e52cb67ef09e0dd2788a8cc6ba2a31b4255a");
+        assert_eq!(ehex("EMU1101-EXT Light 1.5.7"), "ff65c0ffb4a48f9e543745344f9fd4729ee92e259c5177c6284fd8f69b2de7c5");
+        assert_eq!(ehex("EMU1101-EXT Full 1.6.8"), "967e2dc7f5d9ae81b88b1076fce844884334c0931c08f24c4f1eb97570dfa145");
     }
 
     #[test]

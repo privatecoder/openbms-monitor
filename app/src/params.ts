@@ -244,7 +244,8 @@ const HEADER = [
 const RELEASE_FLAGS: [string, number, [number, number]][] = [
   ["EMU1101-EXT Light 1.5.4", 0x3a, [1, 5]], ["EMU1101-EXT Light 1.5.5", 0x3a, [1, 5]], ["EMU1101-EXT Light 1.5.6", 0x3a, [1, 5]],
   ["EMU1101-EXT Full 1.6.4", 0xfe, [1, 6]], ["EMU1101-EXT Full 1.6.5", 0xfe, [1, 6]], ["EMU1101-EXT Full 1.6.6", 0xfe, [1, 6]],
-  ["EMU1101-EXT Full 1.6.7", 0xfe, [1, 6]], ["16.06.13 MAINT 1.6", 0x06, [1, 6]],
+  ["EMU1101-EXT Full 1.6.7", 0xfe, [1, 6]], ["EMU1101-EXT Light 1.5.7", 0x3a, [1, 5]], ["EMU1101-EXT Full 1.6.8", 0xfe, [1, 6]],
+  ["16.06.13 MAINT 1.6", 0x06, [1, 6]],
 ];
 const DEPENDENT = "Firmware-dependent (capability unverified)";
 const RESERVED = "Reserved on this firmware";
