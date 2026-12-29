@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { dipOffTick, keyParts, portKey, refusalParams, saveOffer, storedPort, withPort, packIsCanAdapter, busLine, busyMessage, busyWaitStep, defaultName, endpointKey, mergeSuggestion, pickable, preselect, errorKey, flashBlocked, latestOnly, masterLine, nameCheck, notOnBus, otherBank, packPortOf, packVersion, pendingBlock, portBusy, releaseFirst, setupEndpoints, setupFields, showDone } from "./maint";
-import type { FirmwareImage, Installation, MasterView, Pending } from "./api";
+import { dipOffTick, keyParts, portKey, refusalParams, saveOffer, storedPort, withPort, packIsCanAdapter, busLine, needsQuiet, serialMissing, serialNote, busyMessage, busyWaitStep, defaultName, endpointKey, mergeSuggestion, pickable, preselect, errorKey, flashBlocked, latestOnly, masterLine, nameCheck, notOnBus, otherBank, packPortOf, packVersion, pendingBlock, portBusy, releaseFirst, setupEndpoints, setupFields, showDone } from "./maint";
+import type { FirmwareImage, Installation, LiveStatus, MasterView, Pending } from "./api";
 
 const inst: Installation = { id: "i", name: "Bank", endpoints: [], control: { kind: "serial", path: "/dev/a" } };
 const tr = (key: string, params?: Record<string, unknown>) => (params ? `${key} ${JSON.stringify(params)}` : key);
@@ -145,14 +145,30 @@ describe("backend errors", () => {
 
 describe("live status", () => {
   it("names a quiet bus, a polling master, other traffic and no connection", () => {
-    const live = (bus: "quiet" | "polling" | "traffic" | "no-port" | "error", polled: number[] = []) => ({ bus, polled, bus_error: null, master: null, master_error: null });
+    const live = (bus: LiveStatus["bus"], polled: number[] = [], bus_error: string | null = null) => ({ bus, polled, bus_error, master: null, master_error: null });
     expect(busLine(live("quiet"), false, tr)).toEqual({ tone: "ok", text: "maint.live.quiet" });
     expect(busLine(live("polling", [1, 2, 3]), false, tr)).toEqual({ tone: "warn", text: 'maint.live.polling {"count":3}' });
     expect(busLine(live("traffic"), false, tr).tone).toBe("warn");
     expect(busLine(live("no-port"), false, tr).text).toBe("maint.live.noPort");
-    expect(busLine(live("error"), false, tr).text).toBe("maint.live.noPort");
+    // a set port that cannot be opened or listened to is not a missing one: its error is named
+    expect(busLine(live("port-error", [], '{"kind":"connection","message":"busy"}'), false, tr)).toEqual({ tone: "alarm", text: 'maint.live.portError {"err":"maint.err.connection {\\"text\\":\\"busy\\"}"}' });
+    expect(busLine(live("error", [], "timeout"), false, tr)).toEqual({ tone: "alarm", text: 'maint.live.listenError {"err":"timeout"}' });
+    expect(busLine(live("monitor"), false, tr)).toEqual({ tone: "warn", text: "maint.live.monitor" });
+    // the advice to make the bus quiet only after a listen heard a talker
+    expect((["polling", "traffic"] as const).every((b) => needsQuiet(live(b)))).toBe(true);
+    expect((["quiet", "no-port", "port-error", "error", "monitor"] as const).some((b) => needsQuiet(live(b)))).toBe(false);
     // a flash runs: the status line gives way to its progress
     expect(busLine(live("polling", [1]), true, tr).text).toBe("maint.live.running");
+  });
+  it("each pack row says what its serial means for a series: read again, or the series stops after it", () => {
+    const rows = [{ address: 0, state: "verified" as const }, { address: 1, state: "unread" as const }, { address: 2, state: "blank" as const }, { address: 3, state: "duplicate" as const }];
+    expect(serialNote(rows, 0)).toBeNull();
+    expect(serialNote(rows, 1)).toEqual({ key: "maint.packs.serial.unread", tone: "warn", retry: true });
+    expect(serialNote(rows, 2)?.key).toBe("maint.packs.serial.blank");
+    expect(serialNote(rows, 3)?.key).toBe("maint.packs.serial.duplicate");
+    expect(serialNote(undefined, 1)).toBeNull();
+    expect(serialMissing(rows)).toBe(1);
+    expect(serialMissing(rows.filter((r) => r.state !== "unread"))).toBeNull();
   });
   it("a quiet port while the master polls its slaves is not on the pack bus", () => {
     expect(notOnBus("quiet", master({}))).toBe(true);

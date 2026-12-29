@@ -434,6 +434,33 @@ pub fn series_clean(ok: bool, pending: bool, verdict: Option<&str>, after: Optio
     ok && !pending && verdict == Some("same") && after.is_some_and(|v| info.kind == "custom" || version_fits(v, info))
 }
 
+/// The installation log's result of a finished run, by the UI's rule (`flashOutcome`): "ok" only when everything was
+/// checked and fits; "unverified" (transferred, a check outstanding: no full answer after the restart, the proof not
+/// stored, a recovery without a comparison), "differs", "pending", "failed".
+fn log_result(done: &FirmwareDone, info: &ImageInfo) -> &'static str {
+    if done.ok && done.evidence.error.is_some() {
+        return "unverified";
+    }
+    if done.pending {
+        return "pending";
+    }
+    if !done.ok {
+        return "failed";
+    }
+    if done.mismatch.is_some() {
+        return "differs";
+    }
+    if done.recovery {
+        return "unverified";
+    }
+    match (done.comparison.as_ref().map(|c| c.verdict), done.after.as_ref()) {
+        (Some("differs"), _) => "differs",
+        (Some("same"), Some(a)) if info.kind == "custom" || version_fits(&a.firmware_version, info) => "ok",
+        (Some("same"), Some(_)) => "differs",
+        _ => "unverified",
+    }
+}
+
 /// 0x51 reports major.minor ("16.06"): it fits "16.06.13", not "16.06.1x" of another minor. An EMU1101-EXT name carries
 /// no OEM base: the listed build's base stands for it.
 fn version_fits(reported: &str, info: &ImageInfo) -> bool {
@@ -658,6 +685,62 @@ pub async fn firmware_group0(app: AppHandle, state: State<'_, AppState>, port: S
 
 const FLASHING_TEXT: &str = "a firmware update is running";
 
+/// The state each finished flash of an installation started from (its side and the raw values before), for the
+/// post-flash check: a later read compares against exactly this, not against whatever was stored since. Kept for this
+/// app run only, one entry per installation, port and address.
+type Pinned = (String, String, u8, flash_check::Side, session::PackState);
+static PINNED: std::sync::Mutex<Vec<Pinned>> = std::sync::Mutex::new(Vec::new());
+
+fn pin(installation: &str, key: &str, address: u8, side: flash_check::Side, state: session::PackState) {
+    if let Ok(mut p) = PINNED.lock() {
+        p.retain(|(i, k, a, _, _)| !(i == installation && k == key && *a == address));
+        p.push((installation.into(), key.into(), address, side, state));
+    }
+}
+
+fn pinned(installation: &str, key: &str, address: u8) -> Option<(flash_check::Side, session::PackState)> {
+    PINNED.lock().ok()?.iter().find(|(i, k, a, _, _)| i == installation && k == key && *a == address).map(|(_, _, _, s, st)| (s.clone(), st.clone()))
+}
+
+/// What the post-flash check read at one address: its 0x51 answer and device name, and the comparison against the
+/// state its flash started from (None: no flash pinned there in this app run). `quiet` false: the bus was not quiet,
+/// nothing was asked.
+#[derive(Serialize)]
+pub struct Recheck {
+    quiet: bool,
+    info: Option<DeviceInfo>,
+    name: Option<String>,
+    comparison: Option<flash_check::Comparison>,
+}
+
+/// The post-flash check's read of one pack over the installation's RS485-1/2 port, only while the bus is quiet: the
+/// same reads as a flash's before and after (0x51, String 2, the identity 64/03 where the build shows it, 0x47, 0x42),
+/// compared with the pinned state before its flash. Reads only; stops a monitor on that port like the other pack bus
+/// steps.
+#[tauri::command]
+pub async fn firmware_recheck(app: AppHandle, state: State<'_, AppState>, installation: String, port: String, address: u8) -> Result<Recheck, String> {
+    if state.flashing.load(Ordering::SeqCst) {
+        return Err(FLASHING_TEXT.into());
+    }
+    let to_text = |e: maint::MaintError| serde_json::to_string(&e).unwrap_or_default();
+    let _port_slot = crate::control::reserve_bus_wait(&state).ok_or("the port is busy with another operation")?;
+    let key = maint::pack_key(&port).map_err(to_text)?;
+    let mut link = maint::open_pack_for(&state, &app, &key).map_err(to_text)?;
+    let quiet = bus::listen(&mut link, &SystemClock::new(), maint::LISTEN).map(|t| t.quiet()).unwrap_or(false);
+    if !quiet {
+        return Ok(Recheck { quiet, info: None, name: None, comparison: None });
+    }
+    let info = link.device_info(address).ok();
+    let serial = maint::string2(&mut link, address);
+    let found = crate::bench::rs485_marker(&mut link, address);
+    let now = session::PackState { parameters: link.parameters(address).ok(), telemetry: link.telemetry(address).ok() };
+    let name = now.parameters.as_ref().map(|p| p.device_name.clone());
+    let after = flash_check::Side::new(serial, Some(&found), None, &now);
+    let comparison = pinned(&installation, &key, address).map(|(before, was)| flash_check::compare(before, after, &was, &now));
+    maint::event(&state, Some(&installation), &format!("post-flash check address={address} compare={}", comparison.as_ref().map_or("-", |c| c.verdict)));
+    Ok(Recheck { quiet, info, name, comparison })
+}
+
 /// Validates everything again, then the kept checks before the restart (design: simple flash flow): no other pack
 /// pending in its bootloader, on any endpoint (`maint::pending_refusal`). With an `installation` (the pack bus panel, on
 /// its own RS485-1/2 port) a patched master with its marker on is released before a non-maintenance image (C'), the
@@ -866,6 +949,10 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             let _ = writeln!(log, "IDENTITY after={} expected={} answered={answered}", found_after.info.map(|i| format!("{} {}", i.version(), i.build_id_hex())).unwrap_or_else(|| "-".into()), known::patch_by_code(&info.sha256).map_or("-", |b| b.build_id));
             board = proof_serial(stored.as_deref(), serial_after.clone());
             let before = flash_check::Side::new(stored.clone(), Some(&found_before), None, &r.state_before);
+            // the post-flash check compares later reads against this state (`firmware_recheck`)
+            if let Some(i) = installation.as_deref() {
+                pin(i, &key, address, before.clone(), r.state_before.clone());
+            }
             let after = flash_check::Side::new(serial_after, Some(&found_after), positive_after, &r.state_after);
             let mut c = flash_check::compare(before, after, &r.state_before, &r.state_after);
             // another identity than the image flashed is a difference; none where one was expected leaves it open
@@ -905,7 +992,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         let state = app.state::<AppState>();
         maint::event(&state, installation.as_deref(), &format!("flash done address={address} ok={} stage={:?} error={:?} log_error={:?} compare={} mismatch={:?} evidence={:?}", done.ok, done.stage, done.error, done.log_error, done.comparison.as_ref().map_or("-", |c| c.verdict), done.mismatch, done.evidence));
         if let Some(id) = log_id {
-            let result = if done.ok { "ok" } else if done.pending { "pending" } else { "failed" };
+            let result = log_result(&done, &info);
             let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, result));
         }
         if let Some((run, info)) = &in_series {
@@ -1027,7 +1114,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
         let state = app.state::<AppState>();
         maint::event(&state, None, &format!("recovery done ok={} found={:?} stage={:?} error={:?} mismatch={:?} evidence={:?}", done.ok, done.recovered_at, done.stage, done.error, done.mismatch, done.evidence));
         if let Some(id) = log_id {
-            let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, if done.ok { "ok" } else { "failed" }));
+            let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, log_result(&done, &info)));
         }
         drop(single);
         drop(slot);
@@ -1431,6 +1518,38 @@ mod tests {
         assert_eq!(image_result(&orig, "16.06", &found), ImageResult::Mismatch(format!("{} ({})", full.name, full.build_id)));
         assert_eq!(image_result(&orig, "16.05", &silent), ImageResult::Mismatch("16.05".into()));
         assert_eq!(image_result(&orig, "16.06", &silent), ImageResult::Match);
+    }
+
+    #[test]
+    fn the_post_flash_check_compares_with_the_state_of_its_own_flash() {
+        let side = |s: &str| flash_check::Side { serial: Some(s.into()), ..Default::default() };
+        pin("inst-pin", "serial:/dev/pin", 3, side("SYN-1"), Default::default());
+        pin("inst-pin", "serial:/dev/pin", 3, side("SYN-2"), Default::default());
+        // the latest flash at that place replaces the earlier one
+        assert_eq!(pinned("inst-pin", "serial:/dev/pin", 3).map(|(s, _)| s.serial), Some(Some("SYN-2".into())));
+        // another installation, port or address has none
+        assert!(pinned("inst-other", "serial:/dev/pin", 3).is_none());
+        assert!(pinned("inst-pin", "serial:/dev/other", 3).is_none());
+        assert!(pinned("inst-pin", "serial:/dev/pin", 4).is_none());
+    }
+
+    #[test]
+    fn the_log_says_ok_only_for_a_verified_run() {
+        let orig = ImageInfo { release: "16.06.13".into(), device: "EMU1101".into(), bytes: 0, blocks: 0, sha256: String::new(), kind: "original", custom: false, power_rtc: false, pack_cutoff: false, positive: false, base: None };
+        let dev = |v: &str| DeviceInfo { device_name: "SYN".into(), firmware_version: v.into(), can_protocol: String::new() };
+        let cmp = |verdict: &'static str| flash_check::Comparison { before: Default::default(), after: Default::default(), identity: "same", params: Some(vec![]), switches: Some(vec![]), charge: Some(false), verdict };
+        let done = |verdict: Option<&'static str>, after: &str| FirmwareDone { ok: true, error: None, stage: None, written: true, before: None, after: Some(dev(after)), log: String::new(), pending: false, log_error: None,
+            comparison: verdict.map(cmp), recovered_at: None, recovery: false, mismatch: None, evidence: ImageEvidence::default() };
+        assert_eq!(log_result(&done(Some("same"), "16.06"), &orig), "ok");
+        assert_eq!(log_result(&done(Some("incomplete"), "16.06"), &orig), "unverified");
+        assert_eq!(log_result(&done(None, "16.06"), &orig), "unverified");
+        assert_eq!(log_result(&done(Some("differs"), "16.06"), &orig), "differs");
+        assert_eq!(log_result(&done(Some("same"), "16.05"), &orig), "differs");
+        assert_eq!(log_result(&FirmwareDone { mismatch: Some("?".into()), ..done(Some("same"), "16.06") }, &orig), "differs");
+        assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { ambiguous: false, error: Some("x".into()) }, ..done(Some("same"), "16.06") }, &orig), "unverified");
+        assert_eq!(log_result(&FirmwareDone { recovery: true, recovered_at: Some(2), ..done(None, "16.06") }, &orig), "unverified");
+        assert_eq!(log_result(&FirmwareDone { ok: false, pending: true, ..done(None, "16.06") }, &orig), "pending");
+        assert_eq!(log_result(&FirmwareDone { ok: false, ..done(None, "16.06") }, &orig), "failed");
     }
 
     #[test]

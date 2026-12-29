@@ -2,10 +2,11 @@ import { useEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { LoaderCircle, TriangleAlert } from "lucide-react";
 import { api, type DeviceInfo, type FirmwareDone, type FirmwareImage, type LiveStatus, type MasterView, type PackScan } from "../api";
-import { imageLabel, seriesPhrase } from "../firmware";
-import { judge, seriesOrder, seriesRowText, seriesView, startFlashSeries, summarizeSeries, withEnd, type FlashSeriesEnd, type PackEnd, type SeriesView } from "../flashSeries";
+import { customIdentity, flashOutcome, imageLabel, seriesAskKey, seriesPhrase } from "../firmware";
+import { judge, seriesOrder, seriesRowText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
+import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
-import { seriesOpen, busLine, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, storedPort, type Tone } from "../maint";
+import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, storedPort, type Tone } from "../maint";
 import type { Maint } from "../maintStore";
 import { Button } from "../components/ui/button";
 import { InfoIcon } from "../help";
@@ -24,7 +25,7 @@ function ActButton({ spinning, children, className, ...props }: Parameters<typeo
 /** The pack bus panel (design: simple flash flow): one screen with a live status line, „Bus ruhig machen“ while the
  *  bus is not quiet, the packs that answer with one „Flashen“ each, and „Fertig“. No steps to tick: the backend
  *  re-checks a quiet bus and the target right before each flash. */
-export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, image, running, flashTick, onFlash, onMaster, onUserAction, series, onSeriesEnd }: {
+export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, image, imagePath, running, onFlash, onMaster, onUserAction, series, onSeriesEnd }: {
   maint: Maint;
   /** the RS485-1/2 port of the installation as its endpoint key ("" = none) */
   port: string;
@@ -33,10 +34,10 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   onEditPorts: () => void;
   imagePicker: ReactNode;
   image: FirmwareImage | null;
+  /** the chosen file (its name is shown where a custom image is confirmed) */
+  imagePath: string | null;
   /** a flash runs: the panel sends nothing on the pack bus */
   running: boolean;
-  /** counts finished flashes: the list is scanned again and „Fertig“ shows */
-  flashTick: number;
   /** start a flash of `address` (confirmed here); throws a refusal */
   onFlash: (address: number, from: string | null) => Promise<void>;
   /** the master read of the live status (for the full version of address 0 elsewhere) */
@@ -58,18 +59,24 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const [actionError, setActionError] = useState<{ text: string; serial: string | null; orphan?: boolean } | null>(null);
   // the pack whose „Prüfen & flashen“ was pressed last (its button spins while the check and the flash run)
   const [target, setTarget] = useState<number | null>(null);
-  const [flashed, setFlashed] = useState(false);
+  // the last run of this panel's installation and port (`flashRun.ts`): attempted, and whether it was verified. A run
+  // finished before this panel was shown, or on the bench or another installation, never counts here.
+  const fr = useRun();
+  const seen = useRef(fr.last?.id ?? 0);
+  const [attempt, setAttempt] = useState<{ verified: boolean } | null>(null);
   // after a flash the master polls again (DIP back or released): the maintenance is over
   const [back, setBack] = useState(false);
   // the flash series: the packs picked, its confirmation (the phrase typed), its rows and how it ended
   const [picked, setPicked] = useState<number[]>([]);
   const [ask, setAsk] = useState(false);
   const [typed, setTyped] = useState("");
-  // the series shown: its rows with the label of its own image, replaced together (`seriesView`)
-  const [view, setView] = useState<SeriesView | null>(null);
+  // the series shown: its rows with the label of its own image (`seriesView`), kept at app level for this installation
+  // and port
+  const shownSeries = fr.series && fr.series.installation === inst?.id && fr.series.port === port ? fr.series : null;
+  const view = shownSeries?.view ?? null;
   const rows = view?.rows ?? null;
-  const [seriesEnd, setSeriesEnd] = useState<FlashSeriesEnd | null>(null);
-  const [current, setCurrent] = useState<number | null>(null);
+  const seriesEnd = shownSeries?.end ?? null;
+  const current = shownSeries?.current ?? null;
   const [cancelling, setCancelling] = useState(false);
   const cancelled = useRef(false);
   // a series stops before its next pack when the panel goes away
@@ -80,6 +87,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   args.current = { installation: inst?.id ?? null, port, running, action };
   const liveRef = useRef<LiveStatus | null>(null);
   const wantScan = useRef(true);
+  // „Monitoring anhalten und Bus prüfen“: the next live status may stop a monitor that holds the port, once
+  const take = useRef(false);
 
   const doScan = async (installation: string | null, p: string) => {
     setScanning(true);
@@ -87,6 +96,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
     try {
       const r = await api.maintScanPacks(installation, p);
       if (args.current.port === p && args.current.installation === installation) setScan(r);
+      // the post-flash check lists the answering packs it did not flash as untouched
+      if (installation && !r.cancelled) postScanned(installation, p, r.packs.map(([a]) => a));
       if (r.cleared.length) void maint.loadLists();
     } catch (e) {
       if (errorKey(e).key !== "maint.err.busy") { const k = errorKey(e); setActionError({ text: t(k.key, k.params), serial: null }); }
@@ -103,7 +114,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       const a = args.current;
       if (alive && a.port && !a.running && !a.action) {
         try {
-          const l = await api.maintLive(a.installation, a.port);
+          const taking = take.current; take.current = false;
+          const l = await api.maintLive(a.installation, a.port, taking);
           if (alive && args.current.port === a.port && args.current.installation === a.installation) {
             if (l.bus === "quiet" && liveRef.current?.bus !== "quiet") wantScan.current = true;
             if (l.master?.marker !== liveRef.current?.master?.marker) void maint.loadLists();
@@ -126,8 +138,16 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const [dipOffTicked, dipOff] = useReducer(dipOffTick, false);
   // another port or installation: nothing of the old one counts (a series running stops before its next pack by itself)
   useEffect(() => { liveRef.current = null; setLive(null); setScan(null); setTarget(null); setActionError(null); setBack(false); setAskSlaves(null); setReleased(null); setPicked([]); setAsk(false); dipOff({ kind: "context" }); wantScan.current = true; }, [port, inst?.id]);
-  useEffect(() => { if (flashTick) { setFlashed(true); setBack(false); wantScan.current = true; } }, [flashTick]);
-  useEffect(() => { if (flashed && !running && live?.bus === "polling") { setFlashed(false); setBack(true); } }, [flashed, running, live?.bus]);
+  useEffect(() => { setAttempt(null); }, [port, inst?.id]);
+  useEffect(() => {
+    const m = fr.last;
+    if (!m || m.id <= seen.current) return;
+    seen.current = m.id;
+    if (m.bench || m.installation !== (inst?.id ?? null) || m.port !== port) return;
+    setAttempt({ verified: !!fr.done && !!fr.flashed && flashOutcome(fr.done, fr.flashed.image).kind === "verified" });
+    setBack(false); wantScan.current = true;
+  }, [fr.last?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (attempt && !running && live?.bus === "polling") { setAttempt(null); setBack(true); } }, [attempt, running, live?.bus]);
 
   const master: MasterView | null = live?.master ?? null;
   const flashMaster = live?.master_error ? null : master;
@@ -197,7 +217,13 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const chosen = picked.filter((a) => answering.some(([x]) => x === a));
   const order = seriesOrder(chosen);
   const phrase = seriesPhrase(order.length, image?.custom);
-  const seriesFacts: UiFacts = { ...facts, picked: chosen, available: answering.length >= 2, serialDiscoveryIncomplete: scan?.series_scan == null, flash: { image, quiet, busy, running, address: 0, master: flashMaster, pending: maint.alerts.pending, port } };
+  // the confirmation counts for the image, search, port and targets it was opened for: any change closes it
+  const askKey = seriesAskKey(image?.sha256 ?? null, scan?.series_scan ?? null, port, order);
+  const askedFor = useRef(askKey);
+  useEffect(() => { if (askedFor.current !== askKey) { setAsk(false); setTyped(""); } }, [askKey]);
+  const consent = customIdentity(image, imagePath);
+  const portLabel = port ? keyParts(port)?.target ?? port : "";
+  const seriesFacts: UiFacts = { ...facts, picked: chosen, available: answering.length >= 2, serialDiscoveryIncomplete: scan?.series_scan == null, serialMissing: serialMissing(scan?.serials), flash: { image, quiet, busy, running, address: 0, master: flashMaster, pending: maint.alerts.pending, port } };
   const pick = decideUi("maintenance.seriesPick", seriesFacts);
   const packName = (a: number) => (a === 0 ? t("maint.packs.master") : t("maint.packs.pack", { address: a }));
   const toggle = (a: number) => { setAsk(false); setPicked((p) => (p.includes(a) ? p.filter((x) => x !== a) : [...p, a])); };
@@ -214,7 +240,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
         const end = await startFlashSeries({
           link: () => `${args.current.installation}|${args.current.port}`,
           begin: () => series.begin(chosen, typedNow, scanId),
-          onOrder: (listed) => { setView(seriesView(listed, from, label)); setSeriesEnd(null); },
+          onOrder: (listed) => setSeries({ view: seriesView(listed, from, label), end: null, current: null, installation: inst.id, port }),
           end: onSeriesEnd,
           cancelled: () => cancelled.current,
           // read fresh: the list shown may still hold the record of the flash just finished; a failed read goes on, the
@@ -224,11 +250,11 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
           judge: (d) => judge(d, img),
           // the packs the search found without a String 2 of their own: the series ends after them
           stopAfter: scan?.no_serial ?? [],
-          report: (a, e) => setView((v) => withEnd(v, a, e)),
-          start: (a) => { setCurrent(a); setTarget(a); },
+          report: seriesRow,
+          start: (a) => { seriesCurrent(a); setTarget(a); },
         });
-        setSeriesEnd(end);
-      } finally { setCurrent(null); setPicked([]); }
+        seriesEnded(end);
+      } finally { seriesCurrent(null); setPicked([]); }
     });
   };
   const errText = (e: unknown) => { const k = errorKey(e); return t(k.key, k.params); };
@@ -267,6 +293,11 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       {/* live status */}
       {port && <div role="status" className="space-y-1 rounded-md bg-sunken p-3">
         <p className={cn("font-medium", toneClass[line.tone])}>{line.text}</p>
+        {/* the monitor holds the port: the loop never takes it by itself */}
+        {live?.bus === "monitor" && !running && <Button variant="secondary" size="sm" {...may("maintenance.takePort")} onClick={() => { onUserAction(); take.current = true; }}>{t("maint.live.take")}</Button>}
+        {(live?.bus === "port-error" || live?.bus === "error") && !running && (
+          <p className="text-muted">{t("maint.live.retry")}{" "}<button className="underline hover:text-ink" onClick={onEditPorts}>{t("maint.panel.editPorts")}</button></p>
+        )}
         {mLine && <p className={toneClass[mLine.tone]} title={master?.build_id ? t("maint.live.buildId", { id: master.build_id }) : undefined}>{t("maint.live.master", { text: mLine.text })}</p>}
         {notOnBus(live?.bus, flashMaster) && !running && <p className="text-discharge">{t("maint.live.notOnBus")}</p>}
         {back && <p className="text-ok">{t("maint.done.back")}</p>}
@@ -275,7 +306,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       </div>}
 
       {/* make the bus quiet: only while the master (or anything else) still talks */}
-      {live && !quiet && !running && live.bus !== "no-port" && (
+      {/* only after a listen heard a talker: no DIP advice for a port that failed or a monitor that holds it */}
+      {needsQuiet(live) && !running && (
         <div className="space-y-2">
           <h3 className="font-medium">{t("maint.quiet.title")}</h3>
           {/* a halted master may finish the round it had started: no DIP advice for that */}
@@ -294,6 +326,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
           <p className="text-muted">{t("maint.packs.inverter")}</p>
           {keyParts(port)?.kind === "tcp" && <p className="text-discharge">{t("fw.tcpUntested")}</p>}
           {imagePicker}
+          {/* a custom image is named where it is confirmed: its file, a short digest and the port */}
+          {consent && <p className="text-alarm">{t("fw.consent", { ...consent, port: portLabel })}</p>}
           {bank && bank.state !== "none" && (
             bank.state === "mismatch" ? (
               <div className="space-y-1 text-alarm">
@@ -328,6 +362,13 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
                   </div>
                   {d && image && <RowSocNote port={port} address={a} disabled={decideUi("firmware.readTarget", { ...facts, port: !!port }).locked} />}
                   {pending && <p className="text-alarm">{t("maint.packs.pending", { pack: a })}</p>}
+                  {(() => {
+                    const sn = d ? serialNote(scan?.serials, a) : null;
+                    return sn && (
+                      <p className={cn("flex flex-wrap items-center gap-2", toneClass[sn.tone])}>{t(sn.key, { pack: String(a).padStart(2, "0") })}
+                        {sn.retry && <Button variant="ghost" size="sm" {...may("maintenance.rescan")} onClick={() => { onUserAction(); void doScan(inst?.id ?? null, port); }}>{t("maint.packs.serial.retry")}</Button>}</p>
+                    );
+                  })()}
                   {a === 0 && cPrime && <p className="text-discharge">{t("maint.packs.cPrime")}</p>}
                 </li>
               );
@@ -338,7 +379,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="ghost" size="sm" {...lockProps(pick, t)} onClick={() => { setAsk(false); setPicked(answering.map(([a]) => a)); }}>{t("maint.series.all")}</Button>
               <Button variant="ghost" size="sm" {...lockProps(pick, t)} onClick={() => { setAsk(false); setPicked([]); }}>{t("maint.series.none")}</Button>
-              <Button variant="secondary" size="sm" {...lockProps(decideUi("maintenance.flashSeries", seriesFacts), t)} onClick={() => { setAsk(true); setTyped(""); }}>{t("maint.series.open", { count: chosen.length })}</Button>
+              <Button variant="secondary" size="sm" {...lockProps(decideUi("maintenance.flashSeries", seriesFacts), t)} onClick={() => { askedFor.current = askKey; setAsk(true); setTyped(""); }}>{t("maint.series.open", { count: chosen.length })}</Button>
               <InfoIcon id="topic.maintenance" />
             </div>
           )}
@@ -352,6 +393,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
                   return <li key={a}>{t("maint.series.line", { name: packName(a), from: v ?? "?", to: imageLabel(image, t) })}</li>;
                 })}
               </ol>
+              {consent && <p className="text-alarm">{t("fw.consent", { ...consent, port: portLabel })}</p>}
               <p className="text-muted">{t("maint.series.rules")}</p>
               {/* a board without a String 2 of its own cannot be confirmed after its flash: the series stops after it */}
               {(() => { const ns = order.filter((a) => scan?.no_serial?.includes(a)); return ns.length > 0 && <p className="text-discharge">{t("maint.series.noSerial", { list: ns.map(packName).join(", ") })}</p>; })()}
@@ -374,7 +416,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
             <span className="font-medium">{seriesEnd === null ? t("maint.series.running", { n: rows.filter((r) => r.end).length, of: rows.length }) : t(`maint.series.end.${seriesEnd}`)}</span>
             <span className="ml-auto flex gap-2">
               {seriesEnd === null && <Button variant="ghost" size="sm" onClick={() => { cancelled.current = true; setCancelling(true); }}>{t(cancelling ? "maint.series.cancelling" : "maint.series.cancel")}</Button>}
-              {seriesEnd !== null && <Button variant="ghost" size="sm" onClick={() => setView(null)}>{t("maint.series.close")}</Button>}
+              {seriesEnd !== null && <Button variant="ghost" size="sm" onClick={() => setSeries(null)}>{t("maint.series.close")}</Button>}
             </span>
           </div>
           {seriesEnd !== null && <p className="tabular-nums">{t("maint.series.sum", { ...summarizeSeries(rows) })}</p>}
@@ -393,9 +435,10 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
 
       {released && <p className={released === "unverified" ? "text-discharge" : "text-ok"}>{t(`maint.done.polling.${released}`)}</p>}
       {/* done: give the bus back to the master */}
-      {showDone(flashed, master) && !running && (
+      {showDone(!!attempt, master) && !running && (
         <div className="space-y-2 border-t border-line pt-3">
-          <h3 className="font-medium">{t("maint.done.title")}</h3>
+          {/* after a failed or unconfirmed run the way back stays, without saying the update is done */}
+          <h3 className="font-medium">{t(attempt && !attempt.verified ? "maint.done.titleOpen" : "maint.done.title")}</h3>
           {master?.may_release && inst ? (
             askSlaves === null ? (
               <div className="space-y-2">

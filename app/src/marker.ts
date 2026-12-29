@@ -21,7 +21,7 @@ export function markerLine(v: MarkerView, t: T): { text: string; tone: "ok" | "w
   }
 }
 
-const KEYS = ["marker-master-only", "marker-set-can-only", "halt-not-offered", "release-not-offered"];
+const KEYS = ["marker-master-only", "marker-set-can-only", "marker-view-only", "halt-not-offered", "release-not-offered"];
 
 /** A refusal of `marker_read`/`marker_set` as text; a start the master refused (RTN 05) with its cause. */
 export function markerError(e: unknown, t: T): string {

@@ -315,6 +315,9 @@ export interface FlashComparison {
   charge: boolean | null;
   verdict: "same" | "differs" | "incomplete";
 }
+/** A post-flash check read (backend `firmware_recheck`): `quiet` false: nothing asked; `comparison` null: no flash pinned
+ *  at that address in this app run. */
+export interface Recheck { quiet: boolean; info: DeviceInfo | null; name: string | null; comparison: FlashComparison | null }
 /** The right-bank check of a flash: "none" without an installation. */
 /** `marker` (master only): "checked" when a fresh read of the installation's control channel decided C', "unchecked"
  *  without one (the marker last seen was not on). */
@@ -473,11 +476,13 @@ export type MaintError =
   | { kind: "timeout"; marker: "off" | "on" | "foreign"; slaves: number } | { kind: "refused"; reason: string } | { kind: "busy" }
   | { kind: "store"; message: string } | { kind: "other-bank"; serial: string } | { kind: "bootloader-pending"; pack: number; endpoint: string };
 /** The panel's live status: a short listen on the pack bus, and with a CAN socket the master read. */
-export interface LiveStatus { bus: "quiet" | "polling" | "traffic" | "no-port" | "error"; polled: number[]; bus_error: string | null; master: MasterView | null; master_error: MaintError | null }
+export interface LiveStatus { bus: "quiet" | "polling" | "traffic" | "no-port" | "port-error" | "error" | "monitor"; polled: number[]; bus_error: string | null; master: MasterView | null; master_error: MaintError | null }
 export interface BankView { state: "match" | "stored" | "mismatch" | "unchecked" | "absent" | "none"; serial: string | null }
 /** `cancelled`: stopped by „Abbrechen“, `packs` holds what answered until then */
 /** `identities`: each pack's own 64/03 as far as known (the pack bus cannot give it); missing: not checked */
-export interface PackScan { packs: [number, DeviceInfo][]; bank: BankView; cleared: number[]; cancelled: boolean; identities?: PackProbeView[]; no_serial?: number[]; series_scan: number | null }
+export interface PackScan { packs: [number, DeviceInfo][]; bank: BankView; cleared: number[]; cancelled: boolean; identities?: PackProbeView[]; no_serial?: number[]; series_scan: number | null;
+  /** each found pack's String 2 for a series (backend `serial_states`) */
+  serials?: { address: number; state: "verified" | "blank" | "duplicate" | "unread" }[] }
 /** A pack that may hang in its bootloader after an interrupted flash, per pack bus endpoint. */
 export interface Pending { id: number; endpoint: string; pack: number; release: string; since: number; bms_serial?: string | null }
 /** `latent`: the marker was last seen on and the master now runs an image without 0x64 (the marker word stays in flash). */
@@ -489,6 +494,7 @@ export interface Alerts { markers: { installation: string; name: string; at: num
  *  write when the connection belongs to another one. Set by the installation store. */
 let chosen: string | null = null;
 export const setChosenInstallation = (id: string | null) => { chosen = id; };
+export const chosenInstallation = (): string | null => chosen;
 // the backend's generation of the last connect (`connect` returns it)
 let linkGen = 0;
 /** The chosen installation and the last connection as one key: a series of writes or a late answer that began under
@@ -679,8 +685,9 @@ const tauriApi = {
   /** `expect`: for off, the extended off (Group0 bit 4 at 0) the confirmation showed; the backend compares it with a fresh
    *  0x47 right before sending (`cutoff-changed`); RS485-1/2 sends no off without it */
   packOnOff: (address: number, on: boolean, expect?: boolean) => written(address, invoke<{ value: void; unchecked: boolean }>("pack_on_off", { address, on, installation: chosen, expect: expect ?? null })),
-  /** The maintenance marker over this connection, also without an installation: the CAN socket at the master (every
-   *  supported EMU1101-EXT build; set and clear), RS485-1/2 at the pack's own address (image flag bit 4; read and clear). */
+  /** The maintenance marker over this connection (read also without an installation, set and clear only with one): the
+   *  CAN socket at the master (every supported EMU1101-EXT build; set and clear), RS485-1/2 at the pack's own address
+   *  (image flag bit 4; read and clear). */
   markerRead: (address: number) => invoke<MarkerView>("marker_read", { address, installation: chosen }),
   markerSet: (address: number, on: boolean) => invoke<MarkerView>("marker_set", { address, on, installation: chosen }),
   packHeater: (address: number, on: boolean) => written(address, invoke<{ value: void; unchecked: boolean }>("pack_heater", { address, on, installation: chosen })),
@@ -764,7 +771,8 @@ const tauriApi = {
   /** „Latenten Marker verwerfen“ (only a marker kept on under an image without 0x64) */
   maintDiscardLatentMarker: (installation: string) => invoke<void>("maint_discard_latent_marker", { installation }),
   /** refused busy while a flash or another operation runs */
-  maintLive: (installation: string | null, port: string) => invoke<LiveStatus>("maint_live", { installation, port }),
+  /** `take`: the user said to stop a monitor that holds the port („Monitoring anhalten und Bus prüfen“) */
+  maintLive: (installation: string | null, port: string, take = false) => invoke<LiveStatus>("maint_live", { installation, port, take }),
   /** `port`: the RS485-1/2 endpoint key (`serial:…` / `tcp:…`), like `maintLive`, `firmwareInspect` and `firmwareStart` */
   maintScanPacks: (installation: string | null, port: string) => invoke<PackScan>("maint_scan_packs", { installation, port }),
   maintScanCancel: () => invoke<void>("maint_scan_cancel"),
@@ -777,6 +785,8 @@ const tauriApi = {
   /** before flashing an image with the patch functions: the target's Group0 from a fresh read on the pack bus (null:
    *  not readable now) */
   firmwareGroup0: (port: string, address: number) => invoke<number | null>("firmware_group0", { port, address }),
+  /** The post-flash check's read of one pack on a quiet RS485-1/2 bus, compared with the state its flash started from */
+  firmwareRecheck: (installation: string, port: string, address: number) => invoke<Recheck>("firmware_recheck", { installation, port, address }),
   onFirmwareProgress: (f: (p: FirmwareProgress) => void) => listen<FirmwareProgress>("firmware-progress", (e) => f(e.payload)),
   onFirmwareDone: (f: (d: FirmwareDone) => void) => listen<FirmwareDone>("firmware-done", (e) => f(e.payload)),
   /** The window was not closed because a flash is running. */
@@ -1112,6 +1122,7 @@ function demoApi(): typeof tauriApi {
     maintRelease: async () => { throw new Error("desktop app only"); },
     maintExpectedSlaves: async () => null,
     firmwareGroup0: async () => null,
+    firmwareRecheck: async () => { throw new Error("desktop app only"); },
     firmwareSocStore: async () => null,
     onFirmwareProgress: async () => () => {},
     onFirmwareDone: async () => () => {},

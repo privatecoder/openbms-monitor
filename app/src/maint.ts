@@ -1,4 +1,4 @@
-import type { Bus, ControlEndpoint, Endpoint, FirmwareImage, Installation, LiveStatus, MaintError, MasterView, PackProbeView, Pending } from "./api";
+import type { Bus, ControlEndpoint, Endpoint, FirmwareImage, Installation, LiveStatus, MaintError, MasterView, PackProbeView, PackScan, Pending } from "./api";
 import { hardStopConfigurable } from "./access";
 import { buildName, patchName } from "./profile";
 import { refusalOf } from "./wiring";
@@ -166,7 +166,7 @@ export function errorKey(e: unknown): { key: string; params?: Record<string, unk
       case "rejected": return { key: "maint.err.rejected", params: { rtn: m.rtn.toString(16).padStart(2, "0") } };
       case "connection": case "store": return { key: `maint.err.${m.kind}`, params: { text: m.message } };
       case "other-bank": return { key: "maint.err.other-bank", params: { serial: m.serial } };
-      case "bootloader-pending": return { key: "maint.err.bootloader-pending", params: { pack: pendingPackLabel(m.pack ?? 0), port: keyLabel(m.endpoint ?? "") } };
+      case "bootloader-pending": return { key: "maint.err.bootloader-pending", params: { pack: pendingPackLabel(m.pack ?? RECOVERY_PACK), port: keyLabel(m.endpoint ?? "") } };
       default: return { key: `maint.err.${m.kind}` };
     }
   }
@@ -223,9 +223,30 @@ export function busLine(live: LiveStatus | null, running: boolean, t: T): { tone
     case "quiet": return { tone: "ok", text: t("maint.live.quiet") };
     case "polling": return { tone: "warn", text: t("maint.live.polling", { count: live.polled.filter((a) => a !== 0).length }) };
     case "traffic": return { tone: "warn", text: t("maint.live.traffic") };
+    // a set port that cannot be opened, or opened but not listened to: its error, never „no port“
+    case "port-error": { const k = errorKey(live.bus_error ?? ""); return { tone: "alarm", text: t("maint.live.portError", { err: t(k.key, k.params) }) }; }
+    case "error": return { tone: "alarm", text: t("maint.live.listenError", { err: live.bus_error ?? "?" }) };
+    case "monitor": return { tone: "warn", text: t("maint.live.monitor") };
     default: return { tone: "muted", text: t("maint.live.noPort") };
   }
 }
+
+/** A pack row's String 2 note for the series (`PackScan.serials`): unread (read again or flash it alone), blank or shared
+ *  (a series stops after it); null for its own serial. */
+export function serialNote(rows: PackScan["serials"], address: number): { key: string; tone: Tone; retry: boolean } | null {
+  switch (rows?.find((r) => r.address === address)?.state) {
+    case "unread": return { key: "maint.packs.serial.unread", tone: "warn", retry: true };
+    case "blank": return { key: "maint.packs.serial.blank", tone: "warn", retry: false };
+    case "duplicate": return { key: "maint.packs.serial.duplicate", tone: "warn", retry: false };
+    default: return null;
+  }
+}
+
+/** The first found pack whose String 2 did not answer: the series waits for it (null: none, or not known). */
+export const serialMissing = (rows: PackScan["serials"]): number | null => rows?.find((r) => r.state === "unread")?.address ?? null;
+
+/** The advice to make the bus quiet (halt the master, DIP 5–8) only after a listen heard a talker. */
+export const needsQuiet = (live: LiveStatus | null): boolean => live?.bus === "polling" || live?.bus === "traffic";
 
 /** The master's part of the status line (with a CAN socket): version, marker and the slaves it polls. */
 /** A quiet port while the master, read over the CAN socket, says it polls its slaves: the port hears nothing, it is not

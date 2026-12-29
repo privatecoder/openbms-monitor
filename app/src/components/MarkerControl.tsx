@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { actLocked } from "../locks";
+import { actLocked, decideUi, lockProps } from "../locks";
 import { useTranslation } from "react-i18next";
 import { Wrench } from "lucide-react";
-import { api, type MarkerView } from "../api";
+import { api, chosenInstallation, type MarkerView } from "../api";
 import { markerError, markerLine } from "../marker";
 import { useCurrent } from "./Calibration";
 import { SectionHead, StatusLine } from "./Section";
 import { Button } from "./ui/button";
 
-/** „Wartungs-Marker“ next to „Steuern“: read, set and clear the marker of the chosen pack over this connection, also
- *  without an installation (a board on the bench). CAN socket: the master; RS485-1/2: image flag bit 4, clear only. */
+/** „Wartungs-Marker“ next to „Steuern“: read the marker of the chosen pack over this connection, also without an
+ *  installation; set and clear it only with one. CAN socket: the master; RS485-1/2: image flag bit 4, clear only. */
 export function MarkerSection({ address, bus, locked, onBusy, onChanged, linkKey }: {
   address: number | null; bus: "can" | "pack" | null; locked?: boolean; onBusy?: (busy: boolean) => void;
   /** a read or change at the master: the maintenance banner reloads */
@@ -54,6 +54,8 @@ export function MarkerSection({ address, bus, locked, onBusy, onChanged, linkKey
 
   // its own action, or another write holding the section (`locks.ts`)
   const disabled = actLocked(busy !== null, !!locked);
+  // set and clear only for an installation; „Nur ansehen“ reads (the backend refuses a change too)
+  const change = decideUi("marker.change", { source: null, chosen: chosenInstallation(), busy: busy !== null, held: !!locked });
   const line = view ? markerLine(view, t) : null;
   return (
     <div className="space-y-3 border-t border-line pt-3 text-sm">
@@ -63,14 +65,15 @@ export function MarkerSection({ address, bus, locked, onBusy, onChanged, linkKey
         <div className="space-y-2">
           {masterOnly && <StatusLine>{t("mk.masterOnly")}</StatusLine>}
           {line && <StatusLine tone={line.tone}>{line.text}</StatusLine>}
-          {view && (view.may_set || view.may_clear) && (
+          {view && change.visible && (view.may_set || view.may_clear) && (
             <div className="flex flex-wrap items-center gap-2">
-              {view.may_set && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run("set", address)}>{busy === "set" ? t("mk.setting") : t("mk.set")}</Button>}
-              {view.may_clear && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run("clear", address)}>{busy === "clear" ? t("mk.clearing") : t("mk.clear")}</Button>}
+              {view.may_set && <Button size="sm" variant="secondary" {...lockProps(change, t)} onClick={() => void run("set", address)}>{busy === "set" ? t("mk.setting") : t("mk.set")}</Button>}
+              {view.may_clear && <Button size="sm" variant="secondary" {...lockProps(change, t)} onClick={() => void run("clear", address)}>{busy === "clear" ? t("mk.clearing") : t("mk.clear")}</Button>}
             </div>
           )}
-          {view?.may_set && <StatusLine>{t("mk.setHint")}</StatusLine>}
-          {view?.may_clear && <StatusLine>{t(view.bus === "can" ? "mk.clearHint" : "mk.clearHintPack")}</StatusLine>}
+          {view && change.note && <StatusLine>{t(change.note.key)}</StatusLine>}
+          {change.visible && view?.may_set && <StatusLine>{t("mk.setHint")}</StatusLine>}
+          {change.visible && view?.may_clear && <StatusLine>{t(view.bus === "can" ? "mk.clearHint" : "mk.clearHintPack")}</StatusLine>}
           {note && <StatusLine tone={note.tone}>{note.text}</StatusLine>}
         </div>
       )}

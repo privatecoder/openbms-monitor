@@ -50,11 +50,15 @@ export type UiAction =
   | "maintenance.halt"
   | "maintenance.release"
   | "maintenance.rescan"
+  /** the monitor holds the panel's port: „Monitoring anhalten und Bus prüfen“ (the live loop never takes it alone) */
+  | "maintenance.takePort"
   /** take the master serial / a board over for the installation */
   | "maintenance.adopt"
   | "maintenance.editPorts"
   /** the banner's release of a marker or discard of a latent one */
   | "marker.release"
+  /** „Wartungs-Marker“ under Parameters: set or clear it (reading is free); never with „Nur ansehen“ */
+  | "marker.change"
   /** the banner's „cleared by hand“ of a pending bootloader record */
   | "pending.clear"
   // Parameters view: one write at a time (`writes`); the pack picker stays put while one runs
@@ -209,6 +213,8 @@ export interface UiFacts {
   /** maintenance: the packs picked for a flash series */
   picked?: number[];
   serialDiscoveryIncomplete?: boolean;
+  /** maintenance: the first found pack whose String 2 did not answer (the series' reason names it) */
+  serialMissing?: number | null;
   /** Parameters: the writes running now */
   writes?: Partial<Record<WriteKind, boolean>>;
   /** Parameters: a read of the parameters runs */
@@ -282,6 +288,11 @@ const inputsLock = (f: UiFacts): UiDecision | null =>
 const otherWrite = (f: UiFacts, ...own: WriteKind[]) => Object.entries(f.writes ?? {}).some(([k, on]) => on && !own.includes(k as WriteKind));
 const paramsWrite = (f: UiFacts) => !!f.writes?.params || !!f.writes?.multi;
 
+// a series needs every found pack's String 2: the pack that did not answer is named, else the search is asked for
+const seriesScanLock = (f: UiFacts): UiDecision => f.serialMissing != null
+  ? { visible: true, locked: true, reason: { key: "maint.packs.serial.unread", params: { pack: String(f.serialMissing).padStart(2, "0") } } }
+  : lock("maint.err.refused.series-needs-scan");
+
 export function decideUi(action: UiAction, f: UiFacts): UiDecision {
   const own = f.subject != null && f.subject === f.chosen;
   // the subject's connection is open (either source): its answers are recorded under it
@@ -337,14 +348,14 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     }
     case "maintenance.seriesPick":
       if (!f.available) return hide;
-      if (f.serialDiscoveryIncomplete) return lock("maint.err.refused.series-needs-scan");
+      if (f.serialDiscoveryIncomplete) return seriesScanLock(f);
       return inputsLock(f) ?? show();
     case "maintenance.seriesEndIdle":
       if (!f.available) return hide;
       return inputsLock(f) ?? show();
     case "maintenance.flashSeries":
     case "maintenance.seriesStart": {
-      if (f.serialDiscoveryIncomplete) return lock("maint.err.refused.series-needs-scan");
+      if (f.serialDiscoveryIncomplete) return seriesScanLock(f);
       if (!f.flash) return lock("lock.loading");
       if (f.flashRunning || f.flash.running) return lock("maint.packs.why.running");
       if (f.busy || f.flash.busy) return lock("maint.packs.why.busy");
@@ -363,6 +374,9 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "maintenance.halt":
     case "maintenance.release":
       return f.busy ? lock("lock.busy") : show();
+    case "maintenance.takePort":
+      if (f.flashRunning) return lock("lock.flashRunning");
+      return f.busy ? lock("lock.busy") : show();
     case "maintenance.rescan":
       if (f.busy) return lock("lock.busy");
       if (f.flashRunning) return lock("lock.flashRunning");
@@ -371,6 +385,11 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "marker.release":
       if (f.busy) return lock("lock.busy");
       return f.flashRunning ? lock("lock.flashRunning") : show();
+    // „Nur ansehen“ writes nothing to a pack: the marker is shown, set and clear are not offered (the backend refuses too)
+    case "marker.change":
+      if (!f.chosen) return { visible: false, locked: true, note: { key: "lock.viewOnly" } };
+      if (f.busy) return lock("lock.busy");
+      return f.held ? lock("lock.writeRunning") : show();
     // the manual clearing of a pending record stays reachable whatever else is locked by it
     case "pending.clear":
       return f.busy ? lock("lock.busy") : show();

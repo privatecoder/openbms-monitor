@@ -3,7 +3,7 @@
  *  `firmware_start` with every check of a single flash) and waits for its end. */
 
 import type { FirmwareDone, FirmwareImage } from "./api";
-import { fitsImage } from "./firmware";
+import { flashOutcome } from "./firmware";
 
 /** The order of a series: the slaves by address, the master (address 0) last (backend `series_order`). */
 export const seriesOrder = (addresses: number[]): number[] =>
@@ -24,16 +24,15 @@ export type PackEnd =
 /** A finished flash's end event as the series sees it: only a pack that answers cleanly with the new image lets the
  *  next one start (the backend applies the same rule before it admits the next pack). */
 export function judge(done: FirmwareDone, image: FirmwareImage): PackEnd {
-  if (done.ok && done.evidence?.error) return { kind: "deviates", done, why: "evidence" };
-  if (done.pending) return { kind: "pending", done };
-  if (!done.ok) return { kind: "failed", done };
-  const to = done.after?.firmware_version ?? null;
-  if (!done.comparison || !to) return { kind: "deviates", done, why: "missing" };
-  if (done.comparison.verdict === "differs") return { kind: "deviates", done, why: "differs" };
-  if (done.comparison.verdict !== "same") return { kind: "deviates", done, why: "incomplete" };
-  // an unknown custom image has no version to compare with
-  if (image.kind !== "custom" && !fitsImage(to, image)) return { kind: "deviates", done, why: "version" };
-  return { kind: "flashed", to };
+  // the same rule as the result headline (`flashOutcome`)
+  const o = flashOutcome(done, image);
+  switch (o.kind) {
+    case "verified": return { kind: "flashed", to: done.after?.firmware_version ?? null };
+    case "pending": return { kind: "pending", done };
+    case "failed": return { kind: "failed", done };
+    case "differs": return { kind: "deviates", done, why: o.why === "version" ? "version" : "differs" };
+    case "unverified": return { kind: "deviates", done, why: o.why === "evidence" || o.why === "incomplete" ? o.why : "missing" };
+  }
 }
 
 /** How a series ended: every pack flashed, stopped at a pack (its row says why), cancelled between packs, the link

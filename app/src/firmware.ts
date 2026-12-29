@@ -15,6 +15,16 @@ export function imageLabel(image: FirmwareImage, t: T, known = false): string {
   return image.custom ? t("fw.customName") : image.release;
 }
 
+/** A custom image where it is confirmed: the local file name and a short digest, so two custom images are told apart.
+ *  null for a known image (its release names it). */
+export function customIdentity(image: FirmwareImage | null, path: string | null): { file: string; sha: string } | null {
+  if (!image?.custom || image.kind === "maintenance") return null;
+  return { file: path?.split(/[\\/]/).pop() || "?", sha: `${image.sha256.slice(0, 12)}…` };
+}
+
+/** The confirmation of a series counts for exactly what it was opened for: image, search, port and targets. */
+export const seriesAskKey = (sha: string | null, scan: number | null, port: string, order: number[]) => `${sha ?? ""}|${scan ?? ""}|${port}|${order.join(",")}`;
+
 /** The warning box under the image: the maintenance build is known, a custom image is not. */
 export function imageWarning(image: FirmwareImage): string | null {
   if (image.kind === "maintenance") return "fw.maintWarning";
@@ -62,11 +72,53 @@ export function resultVersions(done: Pick<FirmwareDone, "before" | "after">, che
   return { from, to: fits ? image.release : `${image.release} (${t("fw.reports", { v: after })})` };
 }
 
-/** One headline for a completed transfer. A contradictory identity wins even when the application restarted. */
-export function transferSummary(done: Pick<FirmwareDone, "before" | "after" | "mismatch" | "recovery" | "recovered_at">, image: FirmwareImage | null, checked: string | null, t: T) {
-  if (done.mismatch) return { warning: true, text: t("fw.mismatch", { image: image ? imageLabel(image, t) : "?", v: done.mismatch }) };
-  if (done.recovery) return { warning: false, text: done.recovered_at == null ? t("fw.rec.okUnchecked") : t("fw.rec.okFound", { address: done.recovered_at, version: done.after?.firmware_version ?? "?" }) };
-  return { warning: false, text: `${t("fw.okTitle")}: ${t("fw.okText", resultVersions(done, checked, image, t))}` };
+/** What one flash or recovery came to, the one rule for the result headline, the flash series (`judge`) and the
+ *  installation's log (backend `log_result`). `verified`: transfer, restart, board, identity and comparison all
+ *  checked and equal; `unverified`: the transfer finished but a check is outstanding (no answer after the restart, not
+ *  everything read, the proof not stored, a recovery without a comparison); `differs`: something checked does not fit. */
+export type FlashOutcome =
+  | { kind: "verified"; unknownImage: boolean }
+  | { kind: "unverified"; why: "evidence" | "missing" | "incomplete" | "recovery" | "noAddress" }
+  | { kind: "differs"; why: "mismatch" | "differs" | "version" }
+  | { kind: "pending" }
+  | { kind: "failed" };
+
+type DoneFacts = Pick<FirmwareDone, "ok" | "pending" | "after" | "comparison" | "evidence" | "mismatch" | "recovery" | "recovered_at">;
+
+export function flashOutcome(done: DoneFacts, image: FirmwareImage | null): FlashOutcome {
+  if (done.ok && done.evidence?.error) return { kind: "unverified", why: "evidence" };
+  if (done.pending) return { kind: "pending" };
+  if (!done.ok) return { kind: "failed" };
+  if (done.mismatch) return { kind: "differs", why: "mismatch" };
+  if (done.recovery) return { kind: "unverified", why: done.recovered_at == null ? "noAddress" : "recovery" };
+  if (!done.comparison || !done.after) return { kind: "unverified", why: "missing" };
+  if (done.comparison.verdict === "differs") return { kind: "differs", why: "differs" };
+  if (done.comparison.verdict !== "same") return { kind: "unverified", why: "incomplete" };
+  // an unknown custom image has no version to compare with
+  if (image && image.kind !== "custom" && !fitsImage(done.after.firmware_version, image)) return { kind: "differs", why: "version" };
+  return { kind: "verified", unknownImage: image?.kind === "custom" };
+}
+
+/** One headline for a completed transfer (`flashOutcome`): green only for what was verified, the open check and the
+ *  next read otherwise. A contradictory identity wins even when the application restarted. */
+export function transferSummary(done: DoneFacts & Pick<FirmwareDone, "before">, image: FirmwareImage | null, checked: string | null, t: T): { tone: "ok" | "warn" | "alarm"; text: string; detail?: string } {
+  const o = flashOutcome(done, image);
+  const label = image ? imageLabel(image, t) : "?";
+  switch (o.kind) {
+    case "verified":
+      return { tone: "ok", text: `${t("fw.okTitle")}: ${t("fw.okText", resultVersions(done, checked, image, t))}`, ...(o.unknownImage ? { detail: t("fw.outcome.customChecked") } : {}) };
+    case "differs":
+      if (o.why === "differs") return { tone: "alarm", text: t("fw.outcome.differs") };
+      return { tone: "alarm", text: t("fw.mismatch", { image: label, v: done.mismatch ?? done.after?.firmware_version ?? "?" }) };
+    case "unverified":
+      if (o.why === "noAddress") return { tone: "warn", text: t("fw.rec.okUnchecked") };
+      if (o.why === "recovery") return { tone: "warn", text: t("fw.rec.okFound", { address: done.recovered_at, version: done.after?.firmware_version ?? "?" }), detail: t("fw.outcome.next") };
+      return { tone: "warn", text: t("fw.outcome.unverified", { why: t(`fw.outcome.why.${o.why}`) }), detail: t("fw.outcome.next") };
+    case "pending":
+      return { tone: "alarm", text: t("fw.outcome.pending") };
+    case "failed":
+      return { tone: "alarm", text: t("fw.failTitle") };
+  }
 }
 
 /** Whether a 0x51 answer ("16.06", major.minor) fits the image flashed: "16.06" fits "16.06.13" but not "16.06.1x" of
@@ -131,6 +183,29 @@ export function compareLines(c: FlashComparison, image: FirmwareImage | null, t:
   }
   if (c.before.positive !== null && c.after.positive !== null && c.before.positive !== c.after.positive) out.push({ key: "fw.cmp.polarity", tone: "warn" });
   return out;
+}
+
+/** Recovery's two facts on the bench port: the bootloader probe ("probing", "ok" or its error text) and the operator's
+ *  „only this board“. A search, another port or the start of a recovery ends both; another image only the
+ *  acknowledgment. The tick counts only for a probe that answered. Never inferred from silence. */
+export interface RecoveryGate { probe: "probing" | "ok" | string | null; oneBoard: boolean }
+export type RecoveryEvent = { kind: "search" | "port" | "started" | "image" | "probing" } | { kind: "probed"; result: "ok" | string } | { kind: "oneBoard"; on: boolean };
+export const NO_RECOVERY: RecoveryGate = { probe: null, oneBoard: false };
+export function recoveryGate(g: RecoveryGate, e: RecoveryEvent): RecoveryGate {
+  switch (e.kind) {
+    case "search": case "port": case "started": return NO_RECOVERY;
+    case "probing": return { probe: "probing", oneBoard: false };
+    case "probed": return { probe: e.result, oneBoard: false };
+    case "image": return { ...g, oneBoard: false };
+    case "oneBoard": return { ...g, oneBoard: e.on && g.probe === "ok" };
+  }
+}
+
+/** The line under a result whose board may still hang in its bootloader. A recovery has no address until the restarted
+ *  application answered at one: never the placeholder 0 (the master). */
+export function pendingAfterText(done: Pick<FirmwareDone, "recovery" | "recovered_at">, flashed: { address: number; recovery?: boolean }, t: T): string {
+  if (done.recovery || flashed.recovery) return done.recovered_at == null ? t("fw.rec.pendingUnknown") : t("fw.pendingAfter", { pack: done.recovered_at });
+  return t("fw.pendingAfter", { pack: flashed.address });
 }
 
 /** The phrase a recovery is confirmed with (backend `recovery_confirmation_ok`): no pack address, the bootloader has none. */

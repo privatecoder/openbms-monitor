@@ -16,16 +16,17 @@ Die Anleitung nennt Reihenfolge, Entscheidung und erwartetes Ergebnis; Bedingung
    - **C – Bank mit Patch-Firmware auf dem Master (EMU1101-EXT ab Light 1.5.4 / Full 1.6.4)**
      1. „Master anhalten“ drücken. Erwartet: Der Master meldet 0 Slaves, die Statuszeile zeigt „Bus ruhig“.
      2. Lehnt der Master ab oder bietet die App „Master anhalten“ nicht an, nennt sie den Grund; dann den Bus wie in Fall B über DIP 5–8 ruhig machen und auch danach wie in Fall B weitermachen. → [Patch-Firmware: Freigabebits](#topic.patchGates)
-5. Über der Packliste einmal das Image wählen („.ehex-Datei wählen“). Freigegebene Original-Firmware und gelistete EMU1101-EXT-Builds (bekannte Prüfsumme) gehen direkt; nur ein Image, das die App nicht kennt, braucht „Eigene Firmware zulassen“; bei Patch-Firmware zeigt die App vorher, was die Freigabebits danach bedeuten. → [Firmware-Update](#topic.firmware)
+5. Über der Packliste das Image wählen („.ehex-Datei wählen“). Bei unbekannter Prüfsumme Quelle prüfen und „Eigene Firmware zulassen“; die App nennt dann Datei und Prüfsumme an jeder Bestätigung. → [Firmware-Update](#topic.firmware)
 6. Nur in Fall C, gleich nach der Wahl des Images entscheiden: Hat das neue Image für den Master keine Patch-Funktionen (Original oder eigene Firmware ohne Wartungsfunktion), gilt beim Abschluss C′: Den Master jetzt weder wählen noch flashen, erst die Slaves; er kommt nach „Master freigeben“ dran. Die App zeigt das an der Zeile des Masters und hält dort „Prüfen & flashen“ gesperrt. → [Wartung am RS485-1/2-Bus](#topic.maintenance)
 7. Die Packliste abwarten: Jedes Pack, das antwortet, steht mit Version und „Prüfen & flashen“ da; fehlt eins, „Neu suchen“. Meldet die App eine andere Bank am Anschluss, erst das klären. → [Wartung am RS485-1/2-Bus](#topic.maintenance)
 8. Flashen. Nur eine der beiden Arten: → [Wartung am RS485-1/2-Bus](#topic.maintenance)
    - **Ein Pack**
      1. In seiner Zeile „Prüfen & flashen“: Die App prüft Bus, Anlage und Ziel und spielt danach direkt auf, ohne weiteren Dialog. Während des Updates weder Strom noch Kabel trennen.
    - **Mehrere Packs als Serie**
-     1. Die Packs ankreuzen (oder „Alle“; bei C′ den Master wieder abwählen), dann „Ausgewählte flashen“, den angezeigten Bestätigungstext eintippen und „Serie starten“: `FLASH <n> PACKS` bei freigegebener Original-Firmware und gelisteten EMU1101-EXT-Builds, `FLASH CUSTOM <n> PACKS` bei einem Image, das die App nicht kennt. Erwartet: erst die Slaves nach Adresse, der Master zuletzt; jedes Pack wird davor geprüft und danach verglichen.
-9. Das Ergebnis lesen: Ein einzelnes Update zeigt „Update erfolgreich“ und den Vergleich vorher/nachher; eine Serie am Ende „Geflasht · gestoppt · nicht geflasht“ und je Pack eine Zeile. Erwartet: keine Abweichung. Stoppt etwas, weiter beim letzten Schritt. → [Firmware-Update](#topic.firmware)
-10. Den Bus dem Master zurückgeben, nur im Fall von oben (bei C entweder C oder C′): → [Wartung am RS485-1/2-Bus](#topic.maintenance)
+     1. Die Packs ankreuzen (oder „Alle“; bei C′ den Master wieder abwählen), dann „Ausgewählte flashen“. Ziele prüfen, den angezeigten Text eingeben und „Serie starten“. Erwartet: erst die Slaves nach Adresse, der Master zuletzt.
+9. Das Ergebnis lesen: Grün „Update erfolgreich“ nur, wenn alles geprüft ist; sonst nennt die App die offene Prüfung. Eine Serie zeigt am Ende „Geflasht · gestoppt · nicht geflasht“ und je Pack eine Zeile. Stoppt etwas, weiter beim letzten Schritt. → [Firmware-Update](#topic.firmware)
+10. Nachkontrolle, solange der Bus noch ruhig ist: Unter dem Ergebnis steht jede Adresse mit ihrem Ergebnis. „Alle lesen“ vergleicht Version, Name, Seriennummer, Identität und Parameter mit dem Stand vor dem Flash. Erwartet: keine Adresse „geändert“ oder „offen“; ein offener Bootloader-Eintrag wird zuerst geklärt. → [Firmware-Update](#topic.firmware)
+11. Den Bus dem Master zurückgeben, nur im Fall von oben (bei C entweder C oder C′): → [Wartung am RS485-1/2-Bus](#topic.maintenance)
     - **A**
       1. Nichts zu tun.
     - **B**
@@ -37,7 +38,8 @@ Die Anleitung nennt Reihenfolge, Entscheidung und erwartetes Ergebnis; Bedingung
       2. Unter „Fertig“ „DIP 5–8 am Master stehen auf OFF“ ankreuzen und „Master freigeben“, solange noch die Patch-Firmware läuft. Erwartet: „Marker beendet. Der Master arbeitet ohne Slaves“, Bus ruhig; erst dann wird „Prüfen & flashen“ am Master frei.
       3. Den Master flashen wie oben.
       4. Am Master DIP 5–8 zurückstellen. Erwartet: „Master fragt N Slaves ab“.
-11. Nur wenn etwas stoppt, den passenden Fall:
+12. In der Nachkontrolle „Wieder verbinden“. Erwartet: „Alle Packs antworten“; sonst nennt sie die fehlenden, die man je Adresse erneut liest. Danach unter Parameter Uhr, Wege und Hard-Stop prüfen. → [Firmware-Update](#topic.firmware)
+13. Nur wenn etwas stoppt, den passenden Fall:
     - **Serie gestoppt**
       1. Die Zeile des gestoppten Packs lesen: Sie nennt den Grund; nicht erreichte Packs stehen als „nicht geflasht“. Nichts blind wiederholen. → [Wartung am RS485-1/2-Bus](#topic.maintenance)
       2. Die Ursache klären, dann die übrigen Packs einzeln oder in einer neuen Serie flashen und danach den Bus zurückgeben wie oben.

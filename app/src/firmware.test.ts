@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { benchMarkerKey, benchPick, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
+import { benchMarkerKey, benchPick, customIdentity, flashOutcome, seriesAskKey, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
 import type { BenchPack, FirmwareImage, FlashComparison, FlashSide } from "./api";
 import i18n from "./i18n";
 
@@ -92,10 +92,36 @@ describe("flash result", () => {
   });
   it("reports a completed transfer with a different build for both a flash and a recovery", () => {
     for (const recovery of [false, true]) {
-      const result = { recovery, recovered_at: 0, mismatch: "EMU1101-EXT Full 1.6.7", before: null, after: info("16.06") };
+      const result = { ok: true, pending: false, comparison: null, recovery, recovered_at: 0, mismatch: "EMU1101-EXT Full 1.6.7", before: null, after: info("16.06") };
       const summary = transferSummary(result, image, null, tr("en"));
-      expect(summary).toEqual({ warning: true, text: tr("en")("fw.mismatch", { image: image.release, v: result.mismatch }) });
+      expect(summary).toEqual({ tone: "alarm", text: tr("en")("fw.mismatch", { image: image.release, v: result.mismatch }) });
     }
+  });
+  it("green only when everything was checked; an open check says what to read next", () => {
+    const cmp = (verdict: FlashComparison["verdict"]) => ({ verdict } as FlashComparison);
+    const base = { ok: true, pending: false, before: info("16.05"), after: info("16.06"), comparison: cmp("same"), mismatch: null };
+    expect(flashOutcome(base, image)).toEqual({ kind: "verified", unknownImage: false });
+    expect(transferSummary(base, image, null, tr("de")).tone).toBe("ok");
+    // the after-check not complete, missing, or the proof not stored: transferred, not verified
+    expect(flashOutcome({ ...base, comparison: cmp("incomplete") }, image)).toEqual({ kind: "unverified", why: "incomplete" });
+    expect(flashOutcome({ ...base, comparison: null }, image)).toEqual({ kind: "unverified", why: "missing" });
+    expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: "full" } }, image)).toEqual({ kind: "unverified", why: "evidence" });
+    for (const c of [cmp("incomplete"), null]) {
+      const s = transferSummary({ ...base, comparison: c }, image, null, tr("de"));
+      expect(s.tone).toBe("warn");
+      expect(s.detail).toBe(tr("de")("fw.outcome.next"));
+    }
+    expect(flashOutcome({ ...base, comparison: cmp("differs") }, image)).toEqual({ kind: "differs", why: "differs" });
+    expect(flashOutcome({ ...base, after: info("16.04") }, image)).toEqual({ kind: "differs", why: "version" });
+    // a recovery has no comparison: never green
+    expect(transferSummary({ ...base, comparison: null, recovery: true, recovered_at: 3 }, image, null, tr("de")).tone).toBe("warn");
+    expect(flashOutcome({ ...base, comparison: null, recovery: true, recovered_at: null }, image)).toEqual({ kind: "unverified", why: "noAddress" });
+    // an unknown image: verified as far as it goes, and says what was not
+    const custom = { ...image, kind: "custom" as const, custom: true };
+    expect(flashOutcome({ ...base, after: info("99.01") }, custom)).toEqual({ kind: "verified", unknownImage: true });
+    expect(transferSummary({ ...base, after: info("99.01") }, custom, null, tr("de")).detail).toBe(tr("de")("fw.outcome.customChecked"));
+    expect(flashOutcome({ ...base, ok: false }, image).kind).toBe("failed");
+    expect(flashOutcome({ ...base, ok: false, pending: true }, image).kind).toBe("pending");
   });
   it("without a 0x51 answer before the flash the pack check's version is used", () => {
     expect(resultVersions({ before: null, after: info("16.06") }, "16.05", image, tr("de")).from).toBe("16.05");
@@ -193,4 +219,43 @@ it("explains unchecked marker state without asserting a previous observation", (
     expect(unchecked).not.toContain(previous);
     expect(i18n.t("fw.markerUncheckedOn", { lng }).toLowerCase()).toContain(previous);
   }
+});
+
+describe("recovery on the bench port", () => {
+  const ok = recoveryGate(recoveryGate(NO_RECOVERY, { kind: "probing" }), { kind: "probed", result: "ok" });
+  const ticked = recoveryGate(ok, { kind: "oneBoard", on: true });
+  it("a search, another port or the start end the probe and „only this board“", () => {
+    expect(ticked).toEqual({ probe: "ok", oneBoard: true });
+    for (const kind of ["search", "port", "started"] as const) expect(recoveryGate(ticked, { kind })).toEqual(NO_RECOVERY);
+  });
+  it("another image asks for the board again; a probe that did not answer cannot be ticked", () => {
+    expect(recoveryGate(ticked, { kind: "image" })).toEqual({ probe: "ok", oneBoard: false });
+    const failed = recoveryGate(NO_RECOVERY, { kind: "probed", result: "no answer" });
+    expect(recoveryGate(failed, { kind: "oneBoard", on: true }).oneBoard).toBe(false);
+    expect(recoveryGate(NO_RECOVERY, { kind: "oneBoard", on: true }).oneBoard).toBe(false);
+  });
+  it("an unknown recovery address is never shown as pack 00", () => {
+    const t = (k: string, p?: Record<string, unknown>) => `${k}${p ? JSON.stringify(p) : ""}`;
+    expect(pendingAfterText({ recovery: true, recovered_at: null }, { address: 0, recovery: true }, t)).toBe("fw.rec.pendingUnknown");
+    expect(pendingAfterText({ recovery: true, recovered_at: 4 }, { address: 0, recovery: true }, t)).toBe('fw.pendingAfter{"pack":4}');
+    expect(pendingAfterText({ recovery: false, recovered_at: null }, { address: 0 }, t)).toBe('fw.pendingAfter{"pack":0}');
+  });
+});
+
+describe("consent to a custom image", () => {
+  it("names the file and a short digest; a known image stays short", () => {
+    const custom = { ...image, kind: "custom" as const, custom: true, sha256: "0123456789abcdef0123" };
+    expect(customIdentity(custom, "/some/where/build-a.ehex")).toEqual({ file: "build-a.ehex", sha: "0123456789ab…" });
+    expect(customIdentity(custom, "C:\\fw\\build-b.ehex")?.file).toBe("build-b.ehex");
+    expect(customIdentity(image, "/x/16.06.13.ehex")).toBeNull();
+    expect(customIdentity({ ...image, kind: "maintenance", custom: true }, "/x/ext.ehex")).toBeNull();
+  });
+  it("a series confirmation is bound to image, search, port and targets", () => {
+    const k = seriesAskKey("aa", 4, "serial:/dev/x", [1, 2, 0]);
+    expect(seriesAskKey("bb", 4, "serial:/dev/x", [1, 2, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 5, "serial:/dev/x", [1, 2, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 4, "serial:/dev/y", [1, 2, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 4, "serial:/dev/x", [1, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 4, "serial:/dev/x", [1, 2, 0])).toBe(k);
+  });
 });

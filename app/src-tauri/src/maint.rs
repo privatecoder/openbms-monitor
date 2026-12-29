@@ -719,7 +719,9 @@ pub async fn maint_clear_pending(state: State<'_, AppState>, id: i64) -> Result<
 
 #[derive(Serialize)]
 pub struct LiveStatus {
-    /// "quiet" | "polling" | "traffic" | "no-port" (not set or cannot be opened) | "error"
+    /// "quiet" | "polling" | "traffic" | "no-port" (not set) | "port-error" (set, cannot be opened: `bus_error`) |
+    /// "error" (opened, the listen failed) | "monitor" (the monitor holds this adapter or polls the pack bus; nothing
+    /// was opened, the panel asks before it takes the port)
     bus: &'static str,
     polled: Vec<u8>,
     bus_error: Option<String>,
@@ -728,21 +730,34 @@ pub struct LiveStatus {
     master_error: Option<MaintError>,
 }
 
+/// What the live status does with the port: not set, held by the monitor (left alone unless the user said to take
+/// it), or opened for a listen.
+pub fn live_port(port: &str, main: Option<&(String, Bus)>, take: bool) -> Option<&'static str> {
+    if port.trim().is_empty() {
+        return Some("no-port");
+    }
+    let key = pack_key(port).ok()?;
+    (!take && must_stop_monitor(main, &key)).then_some("monitor")
+}
+
 /// The panel's live status (every 2 s while it is open): a short listen on the pack bus (sends nothing) and,
-/// with a CAN socket endpoint, the master read. Refused (busy) while a flash or another operation runs.
+/// with a CAN socket endpoint, the master read. Refused (busy) while a flash or another operation runs. A monitor on
+/// this adapter or on the pack bus is never stopped by the loop: only `take` (the user's „Monitoring anhalten und Bus
+/// prüfen“) stops it.
 #[tauri::command]
-pub async fn maint_live(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, port: String) -> Result<LiveStatus, MaintError> {
+pub async fn maint_live(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, port: String, take: Option<bool>) -> Result<LiveStatus, MaintError> {
     if state.flashing.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(MaintError::Busy);
     }
     let _op = crate::control::reserve_bus(&state).ok_or(MaintError::Busy)?;
     let _a = begin_action(&state, "live");
     let inst = installation.as_deref().map(|id| self::installation(&state, id)).transpose()?;
-    let (bus, polled, bus_error) = if port.trim().is_empty() {
-        ("no-port", vec![], None)
+    let main = state.main.lock().map_err(|e| store_err(e.to_string()))?.clone();
+    let (bus, polled, bus_error) = if let Some(held) = live_port(&port, main.as_ref(), take.unwrap_or(false)) {
+        (held, vec![], None)
     } else {
         match open_pack_for(&state, &app, &port) {
-            Err(e) => ("no-port", vec![], Some(serde_json::to_string(&e).unwrap_or_default())),
+            Err(e) => ("port-error", vec![], Some(serde_json::to_string(&e).unwrap_or_default())),
             Ok(mut link) => match bus::listen(&mut link, &SystemClock::new(), LISTEN) {
                 Ok(t) => (bus_state(&t), t.polled.into_iter().collect(), None),
                 Err(e) => ("error", vec![], Some(e.to_string())),
@@ -787,6 +802,30 @@ pub struct PackScan {
     no_serial: Vec<u8>,
     /// Identifies the complete address and serial discovery kept by the backend for a series.
     series_scan: Option<u64>,
+    /// each found pack's String 2 as a series needs it (`serial_states`); empty when the serials were not read
+    serials: Vec<SerialRow>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct SerialRow {
+    pub address: u8,
+    /// "verified" (its own, unique among the found) | "blank" (none or a placeholder) | "duplicate" (shared with another
+    /// found pack) | "unread" (no answer, or the search stopped before it: a retry may read it)
+    pub state: &'static str,
+}
+
+/// The String 2 state of every found pack: a missed read is never taken for a blank one (it could hide a duplicate).
+pub fn serial_states(found: &[u8], read: &[(u8, Option<String>)], unread: &[u8]) -> Vec<SerialRow> {
+    found.iter().map(|&address| {
+        let state = match read.iter().find(|(a, _)| *a == address) {
+            _ if unread.contains(&address) => "unread",
+            None => "unread",
+            Some((_, None)) => "blank",
+            Some((_, Some(s))) if read.iter().filter(|(_, o)| o.as_deref() == Some(s.as_str())).count() > 1 => "duplicate",
+            Some(_) => "verified",
+        };
+        SerialRow { address, state }
+    }).collect()
 }
 
 /// Addresses 0–15 until `cancel` is set: checked before each address, so a cancelled search ends after the one
@@ -810,7 +849,7 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
     let _a = begin_action(&state, "scan");
     let scan_id = crate::firmware::start_series_scan();
     if state.scan_cancel.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        return Ok(PackScan { packs: vec![], bank: BankView { state: "none", serial: None }, cleared: vec![], cancelled: true, identities: vec![], no_serial: vec![], series_scan: None });
+        return Ok(PackScan { packs: vec![], bank: BankView { state: "none", serial: None }, cleared: vec![], cancelled: true, identities: vec![], no_serial: vec![], series_scan: None, serials: vec![] });
     }
     let inst = installation.as_deref().map(|id| self::installation(&state, id)).transpose()?;
     let mut link = open_pack_for(&state, &app, &key)?;
@@ -831,14 +870,18 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
     // a CAN version belongs to a pack only by its board: String 2 read fresh on the pack bus (canonical, unique among the
     // found) equals the one read fresh over the CAN socket; „Abbrechen“ is checked before every read
     let mut bus_read = vec![];
-    let mut serials_answered = true;
+    let mut unread: Vec<u8> = vec![];
     let mut stopped = inst.is_some() && !cancelled
         && probe_until_cancel::<_, ()>(&found, &state.scan_cancel, &mut bus_read, |a| {
             let (answered, serial) = discovered_serial(link.bms_serial_canonical(a).ok());
-            serials_answered &= answered;
+            if !answered {
+                unread.push(a);
+            }
             Ok(serial)
         }).unwrap_or(false);
-    let read_all = !cancelled && !stopped && serials_answered && bus_read.len() == found.len();
+    let read_all = !cancelled && !stopped && unread.is_empty() && bus_read.len() == found.len();
+    // per pack, for the panel's rows: which one to read again, which one stops a series after it
+    let serials = if inst.is_some() { serial_states(&found, &bus_read, &unread) } else { vec![] };
     let bus_serials = unique_serials(bus_read.clone());
     let no_serial: Vec<u8> = if read_all { found.iter().copied().filter(|a| !bus_serials.iter().any(|(b, _)| b == a)).collect() } else { vec![] };
     // each found pack's own 64/03 on this quiet pack bus (EMU1101-EXT answers at its address there, also right after a
@@ -869,7 +912,7 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
         crate::firmware::complete_series_scan(&i.id, &key, bus_read);
         scan_id
     });
-    Ok(PackScan { packs, bank, cleared, cancelled, identities, no_serial, series_scan })
+    Ok(PackScan { packs, bank, cleared, cancelled, identities, no_serial, series_scan, serials })
 }
 
 /// String 2 of a pack on the pack bus as a board identity (canonical raw bytes, a real value), or None.
@@ -1591,6 +1634,28 @@ mod tests {
         // a monitor on the same network gateway is stopped like one on the same USB port
         assert!(must_stop_monitor(Some(&can("tcp:192.0.2.5:4196")), "tcp:192.0.2.5:4196"));
         assert!(!must_stop_monitor(Some(&can("tcp:192.0.2.5:4196")), "tcp:192.0.2.6:4196"));
+    }
+
+    #[test]
+    fn each_found_pack_says_whether_its_serial_was_read_blank_shared_or_its_own() {
+        let read = vec![(0, Some("SYN-A".to_string())), (1, None), (2, Some("SYN-B".into())), (3, Some("SYN-B".into())), (4, None)];
+        let rows = serial_states(&[0, 1, 2, 3, 4, 5], &read, &[4]);
+        let states: Vec<_> = rows.iter().map(|r| (r.address, r.state)).collect();
+        // 4 did not answer (not blank), 5 was not reached (the search stopped)
+        assert_eq!(states, vec![(0, "verified"), (1, "blank"), (2, "duplicate"), (3, "duplicate"), (4, "unread"), (5, "unread")]);
+    }
+
+    #[test]
+    fn the_live_loop_never_takes_a_port_the_monitor_holds() {
+        let pack = ("serial:/dev/a".to_string(), Bus::PackBus);
+        let can = ("tcp:192.0.2.5:4196".to_string(), Bus::CanSocketBus);
+        assert_eq!(live_port("", None, false), Some("no-port"));
+        assert_eq!(live_port("serial:/dev/a", Some(&pack), false), Some("monitor"));
+        // the user's „Monitoring anhalten und Bus prüfen“
+        assert_eq!(live_port("serial:/dev/a", Some(&pack), true), None);
+        // a monitor on another adapter at the CAN socket stays and the panel listens
+        assert_eq!(live_port("serial:/dev/a", Some(&can), false), None);
+        assert_eq!(live_port("serial:/dev/a", None, false), None);
     }
 
     #[test]
