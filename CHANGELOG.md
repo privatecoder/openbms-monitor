@@ -4,141 +4,47 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 
 ## 0.4.7-beta — 2026-12-29
 
-- View only no longer offers or accepts setting or clearing the maintenance marker; reading stays.
-- A firmware run's result, progress and flash series survive leaving the Firmware view; every way to another view is locked while a flash holds the port.
-- The firmware result is green only when transfer, restart, board, identity and comparison were all checked; otherwise it names the open check. The series and the installation's flash log follow the same rule (verified, transferred but unconfirmed, differs).
+**New**
+
+- EMU1101-EXT Light 1.5.7 and Full 1.6.8 are recognised and accepted as flash images. On both, the pack view shows *Full detection (live)*: internal SOC, full flag, recharge waiting, the qualification counters and why the pack is not taken as full yet.
+- Full 1.6.8: a per-pack full detection under Parameters (OEM, Monitor or Active, with threshold and cell spread), checked against the firmware's own parameter rules before saving and saved one pack at a time with a read-back. New help pages for the full detection, its live view and Event6 bit 7.
+- Read-only MCP server (`openbms-monitor --mcp`): an AI program such as Claude Code or Claude Desktop can read an installation's stored data (recording, health report, cell analysis, alarms, parameter states, BMS archive, firmware logs, cell datasheets, help) and the running app's live values, without writing anything or causing a bus request.
+- About → AI access (MCP), off by default: share all or chosen installations, full serial numbers on request, an expert switch for numeric read-only SQL on the recording, the neutral labels the AI sees, the client entry with the app's path and a self-check. On Windows a failed update says to close AI programs first.
+- Post-flash check after flashing from the pack bus panel: every address against its state before the flash (identity and version for a known image, serial number, parameters, charge, stored firmware proof), a re-read on the quiet bus, „Connect again“ with the installation's port and pack selection (also over Home Assistant) and the packs that do not answer.
+- Recording per installation: all packs, a selection or none, and the master's values as their own switch. An earlier app-wide pack filter moves to the installations that recorded, by a database migration with a backup copy; a notice says so once.
+
+**Improved**
+
+- Parameters: the pack picker stays usable while the maintenance marker is read, and the toolbar says why reading is locked. The multi-pack confirmation shows what each pack actually gets and which Group0 bits it keeps; "Read target now" reads an unread pack without closing the edit; columns of an earlier connection are labelled "before" with their read time.
+- Parameters: a write whose read-back failed stays "Write unconfirmed" until a read of the same board confirms it (over the CAN socket: the same BMS serial). Until then the pack is not edited, copied or written again; an edit made for another board is discarded.
+- Parameter files are never overwritten (a second export gets a suffix), files of the same name open as separate columns, and broken TOML names its line.
+- Firmware: progress, result and flash series stay when leaving the view, and leaving is locked while a flash holds the port. The result is green only when transfer, restart, board, identity and comparison were all checked, otherwise it names the open check; the series and the installation's flash log follow the same rule.
+- Flash series: the confirmation names a custom image with file name, checksum and port and closes when image, search, port or targets change; a stopped series names the pack and why; the summary counts verified, stopped and not reached packs.
+- Maintenance: „Release master“ is locked (also in the backend) while a flash series of the installation is confirmed or running and needs a whole DIP slave count 0–15; flashing is locked while the port shows another installation's master.
+- Pack bus panel: never stops a running monitor by itself, and says per pack whether its serial number was read, is missing, blank or shared.
+- Sidebar: a gateway known for another installation is suggested with "Use it" instead of switching; "View only" keeps no address, port, bus, pack choice or broker; packs found outside a fixed selection join only after "Poll them too"; polled and answering addresses are shown, and "Search the whole bus" searches again while connected.
+- Dashboard: bank totals name their source (the master, the sum of the packs, or the master's own pack while halted); datasheet cell limits are compared with the master's only when the listed packs are exactly the ones it polls.
+- Diagnosis and pack details use only packs with current values and name the ones left out.
+- History: an export names its scope, takes the master's values as their own choice and never overwrites a file; master-only recordings are charted and exported.
+- BMS history over the CAN socket tells "asking", "not offered" and "no answer" apart; a pack that did not answer can be asked again.
+- Installations: a new or chosen card opens; the ZIP export names the rows and span it took; the import names every setting kept from the destination.
+- German screens show numbers, times and dates in German format whatever the system's locale; pack numbers are always two digits (the master is 00); firmware and flash errors are worded in the UI's language.
+- Shorter texts for the series rules, the bench recovery and the firmware guide; hints about a polling master and DIP 5–8 appear only for banks with slaves. Notification thresholds can be prepared while notifications are off.
+
+**Fixed**
+
+- After a failed reconnect the sidebar no longer shows the old connection, or a running Home Assistant feed, in the wrong state.
+- A search, poll or read started for one connection never reaches the connection that replaced it.
+- RS485: an answer counts only with the request's protocol header (VER, CID1); a frame with another header at the same address is ignored.
+- View only no longer offers setting or clearing the maintenance marker.
 - Bench recovery needs a fresh bootloader probe after a search, a port change or another image, and never shows an unknown recovery address as pack 00.
-- The pack bus panel no longer stops a running monitor on its own; it asks before taking the port. A port that cannot be opened or listened to shows its error instead of "no port", and the advice to quiet the bus appears only when traffic was heard.
-- Each pack in the pack bus panel says whether its serial number was read, is missing, blank or shared, and the series lock names the pack whose serial is missing.
-- A custom firmware image is shown with its file name, a short checksum and the port where a flash or series is confirmed; a series confirmation closes when image, search, port or targets change.
-- New post-flash check after flashing from the pack bus panel: per-address status against the state before the flash, re-reads on the quiet bus, reconnect and a list of packs not answering.
-- After a failed reconnect the sidebar no longer shows the old connection as connected.
-- Shorter texts for the series rules, the unknown image warning, the bench recovery and the firmware guide.
-- Parameter files are never overwritten: a second export of the same name gets a suffix, and the saved name is shown.
-- A loaded stored parameter state stays on its revision after a read or write; "Newer state available" takes the new one.
-- Two parameter files with the same name open as separate columns; broken TOML names the line, and other formats are refused with a short hint.
-- Writing to several packs offers "Read target now" for unread packs without closing the open edit.
-- The multi-pack confirmation shows what each pack actually gets and which Group0 bits it keeps; retries plan the same way and stop if they would change more.
-- A parameter write whose read-back failed keeps its column marked "Write unconfirmed", with "Read again and compare".
-- Columns from an earlier connection are labelled "before" with their read time; control warnings use only this connection's readings.
-- Name and serial number writes update the pack view's header; an unconfirmed result offers a targeted read.
-- Access paths and identity rechecks show a failed check instead of an empty list.
-- "Set all packs" for the clock is offered whenever one pack qualifies, with a preview and a reason for each pack that fails.
-- View only shows the hard stop setting and the CCL step read-only.
-- Reading the maintenance marker no longer blocks the pack picker.
-- The Parameters toolbar shows why reading is locked; reads no longer block saving or removing columns.
-- The browser preview marks actions as simulated and keeps written clocks and serial numbers for the session.
-- History: exporting with no pack shown no longer exports pack 00; the master's values are their own export choice and the export names its scope before saving.
-- History: a CSV export never overwrites an existing `…_master.csv`; both files get a fresh name instead.
-- History: a recording with only the master's values (CAN socket before any pack answered) is charted and exported; packs answering later and the end of "All" follow while connected.
-- BMS history over the CAN socket: "asking", "not offered" and "no answer" are told apart; a pack that did not answer can be asked again.
-- Notifications: thresholds can be prepared while notifications are off.
-- Recording: the pack choice belongs to each installation (all packs, a selection or the master only); deselecting the last pack no longer selects all; warnings when a selection matches no answering pack or nothing would be stored; the time of the last stored row is shown.
-- Dashboard: bank totals name their source (master, sum of the packs, "sum · 2 of 3 current") and show a dash without any sample; datasheet cell limits are compared with the master's only when the packs shown are its whole bank.
-- Diagnosis: rest detection, zeroing and measuring use only packs with a current answer; others keep their earlier offsets and are named; nothing empty is saved.
-- Pack details: the balancing cause is shown only with current cell values, with their time.
-- Sidebar: a gateway known for another installation is suggested with "Use it" instead of switching the installation by itself.
-- Sidebar: "View only" no longer remembers address, port, bus, pack choice or broker.
-- Sidebar: packs found outside a fixed selection are polled only after "Poll them too"; the polled and answering addresses are shown; "Search the whole bus" searches all addresses again while connected.
-- Sidebar: navigation and connection scroll as one region in a short window; connect and disconnect stay reachable; recording and maintenance have visible labels.
-- Installations: a new or chosen installation's card opens; a new installation with only an RS485-1/2 port fills the connection form with it.
-- Installations: a failed wiring save is shown with "Save again".
-- Installations: opening another installation (or its stored parameter states) while one is connected asks once to disconnect it.
-- Installations: the ZIP export re-checks the recording and names the rows and span it took; the import result names every setting kept from the destination and points to its ports.
-- Post-flash check: a pack is confirmed only when its image's identity and version, its stored values and the stored proof all check out; a re-read checks the identity again and never settles a row from an equal comparison alone.
-- Post-flash check: a pack that went silent stays listed, each row compares against its own flash and image, and an open bootloader record shows as its own state.
-- Post-flash check: reads never stop a running monitor, stop when the check ends or the monitor connects, and a failed bus listen is no longer shown as traffic.
-- Post-flash check: „Connect again“ shows the installation, port and pack selection it will use, asks before using another port than last time, and shows why it cannot connect.
-- Post-flash check: clock, access ways, hard stop and CCL step are listed as not checked, and the recording shows its first new row after reconnecting.
-- Firmware: after a bench flash or a recovery the result points to a new search instead of the post-flash check; the result stays after leaving the view.
-- Firmware: a recovery with a custom image names its file, digest and port at the confirmation.
-- Firmware: progress and results always belong to the run that was started, also when its end arrives before the start's answer.
-- Pack bus panel: a pack search never stops the monitor, and „Stop monitoring and check the bus“ applies only to the monitor that was running when it was clicked.
-- Connection: a fixed pack selection polls only its packs, also over the CAN socket; packs found elsewhere are only offered.
-- Connection: „Poll them too“ keeps the values of the polled packs and stays in the current view; it changes nothing when the connection ended meanwhile.
-- Connection: a failed reconnect to a broker no longer shows the running Home Assistant feed as disconnected.
-- Connection: a failed firmware profile check shows the error and marks the line as the last known state.
-- BMS history: original firmware on the CAN socket shows the history read as not offered instead of asking again forever.
-- Parameters: the clock buttons and the sidebar's bus search say why they are locked.
-- Recording: the links to History and storage say why they wait while a flash holds the port.
-- A parameter write whose read-back failed stays marked "Write unconfirmed" through failed and full reads. Only a read of the same board confirms it, and until then the pack is not edited, copied or written again.
-- "Read target now" in the multi-pack picker only reads; tick the pack yourself. Writing waits while a read runs.
-- The multi-pack confirmation lists each pack's own changes and shows kept Group0 bits with that pack's value.
-- Parameter columns of an earlier connection keep their "before" label and read time, also in "Take values from".
-- Retrying a serial number or name read after a write without read-back confirms the write and updates the pack view.
-- Recording: the master values are chosen per installation, and "Master only" is not offered on a connection without master values.
-- Recording: the earlier pack filter for all installations now applies to each installation that has recorded. New installations record every pack. A notice in the recording says so once.
-- Recording shows the last save and the saved packs of the current connection's installation only, and names chosen packs that are polled but not yet stored.
-- Diagnosis compares only packs with current values. Pairs left out are named, and a pack left out of a zeroing shows its older zero time. Zero and measure say why they wait.
-- The installation export names the rows and span it actually exported.
-- "View only" no longer offers a broker that an earlier version kept for it, and that broker and its password are removed.
-- The dashboard compares the bank's cell limits when all packs the master polls are listed (from its slave count). Without that count it falls back to the capacity check.
-- The prompt to disconnect and open another installation names "View only" when no installation is connected.
-- Firmware: EMU1101-EXT Light 1.5.7 and Full 1.6.8 are recognised and accepted as flash images; an identity whose capability bits do not fit together is treated as unknown.
-- Parameters: per pack, "EXT — full detection" (Full 1.6.8): stored and effective mode (a suspended Active and a Monitor the parameters do not allow are named), OEM / Monitor / Active with threshold and cell spread, the firmware's parameter checks before saving, an explicit save with read-back; packs without it get one line. The CCL decrease step stays master-only.
-- Pack view: "Full detection (live)" (Light 1.5.7, Full 1.6.8): internal SOC, full flag, waiting, the qualification counters and why the pack is not taken as full yet, including the raw Event6 bit 7.
-- Access matrix and help: firmware needs are named per line ("from Light 1.5.4 / Full 1.6.4"); new help pages for the full detection, its live diagnosis and Event6 bit 7.
-- Home Assistant (MQTT): the full detection and its live diagnosis are shown as not available over feed v1.
-- RS485: an ASCII answer counts only with the request's protocol header (VER, CID1); a frame of another header at the same address is neither a confirmation nor a refusal.
-- Full detection: the section reads again after any parameter, switch or board change of the pack and after every finished write; a save is shown only from a fresh read. The live panel drops a setting of another build, re-reads it when the evaluation disagrees or it is older than 5 minutes, never overlaps its reads, and states the last evaluation's blocker apart from the values measured now; the validity counter is labelled as its raw low byte.
-- Full detection: no answer, a refused or an unknown identity and a missing capability are told apart; a missing answer is no longer presented as proof of a polling master.
-- Full detection: a save's outcome (also a refused or open one) stays visible through the parameter reads that follow, a draft survives unrelated writes, a parameter read and a save no longer run at the same time, and a confirmation names the pack only when the reply and the read after it come from the same board, build and connection; read errors no longer claim that nothing was written.
-- Full detection (live): switching packs or reconnecting never shows the previous pack's values, a pack that no longer reports the snapshot drops them, statements about the values now are left out of an outdated sample, and the validity counter reads "low byte, raw".
-- Post-flash check: a pack is confirmed only when its flash stored the firmware proof the image owes. A re-read never stores a missing proof, and the row names how to store it.
-- Post-flash check: a re-read that gets only part of the answer no longer clears a difference found before, and an answer for an earlier flash of the address is ignored.
-- Post-flash check: with an unknown custom image, a confirmed pack says that only the restart, the board and the values were checked, not the version.
-- Post-flash check: „Read all“ also works while the monitor is connected through another adapter, and stops when the connection changes.
-- Post-flash check: „Connect again“ over Home Assistant shows the whole broker route and the feed's packs, asks again after any change, and connects only with the route confirmed.
-- Post-flash check: the recording line shows the first row since connecting, also after leaving the view, and says when it is loading, records nothing here, or runs for another installation.
-- Post-flash check: a check whose installation now uses another RS485-1/2 port says so.
-- Firmware: a late start answer of one series pack can no longer block the next pack's result or the app-wide lock.
-- Connection: a failed reconnect no longer hides a running Home Assistant feed after the add-on restarted.
-- Connection: a cancelled wait for a busy port keeps the bus search and „Poll them too“ working on the running connection.
-- Connection: a search or poll begun for one connection never sends to the connection that replaced it.
-- Recording: „Master only“ and the master values follow the active source, including a Home Assistant feed's bus. Saved packs that have gone silent and a master without a row yet are named separately.
-- A parameter write without read-back is confirmed only by a read of the same board. Over the CAN socket that means the same BMS serial number; a read without it confirms nothing and keeps the pack held.
-- An open parameter edit, and a multi-pack confirmation with its capacity check, are discarded when a read shows another board at that address. Their writes go only to the board they were made for.
-- A multi-pack retry stops a pack, writing nothing, when its fresh read shows another board or cannot name the board.
-- An unconfirmed write to a replaced board stays noted beside a new write at the same address. A write's open state is also kept when the view changed before its answer came.
-- After a serial number write, a later read confirms the value on the pack. The warning that the installation's stored master serial (or the board's battery serial) was not updated stays until the installation holds the new value.
-- Diagnosis names pairs whose pack never answered, shows no current for packs without current values, and shows a stored outer finding with its measurement time next to the live status.
-- The dashboard compares the bank's cell limits only when the listed packs are exactly the ones the master polls.
-- Recording: the earlier pack filter moves to the installations that recorded by a database migration with a backup copy. The notice now says that installations that have not recorded yet record every pack.
-- Full detection discards edits when the board or firmware changes, keeps save warnings visible after read failures and shows each stored limit violation once.
-- Switching packs avoids an extra full-detection read. Parameter checks wait for a full-detection save to finish.
-- Previous parameter settings stay with the correct board. Earlier unresolved writes can be dismissed individually. A missing serial number now comes with instructions for releasing the write hold.
-- Serial-number adoption warnings survive leaving Parameters and clear when the installation confirms the change.
-- Post-flash checks and the installation log report conflicting firmware or board data even when another check is unavailable.
-- Scans and polling stay on the connection where they started. MQTT reconnects ask for confirmation when the previous route is unknown and show TLS and topic separately.
-- After reconnecting or restarting the MQTT feed, recording indicators wait for the current session.
-- German screens show numbers, times and dates in German format (decimal comma, 24-hour clock), whatever the system's locale.
-- Pack numbers are always two-digit, also in the firmware view, the maintenance banner and the post-flash check.
-- Firmware errors (image check, bootloader, flash) are shown in the UI's language.
-- The banner's „Release master“ asks for the master's DIP slave count when none was kept by the halt.
-- Flashing is locked with a reason when the port shows another installation's master, and „Release master“ is locked while a flash series is confirmed or running.
-- A stopped flash series names the pack it stopped at and what its flash came to; the summary counts verified and not reached packs.
-- The result of an EMU1101-EXT update names the build it came from; the post-flash check shows the EXT build and says when a verified pack no longer answers.
-- A firmware proof that could not be stored no longer suggests reading again.
-- Hints about a polling master, DIP 5–8 and the inverter seeing only the master appear only for banks with slaves.
-- The parameter draft of an unconfirmed write can no longer be edited or overwritten until it is read back.
-- Diagnosis calls a pack „inconspicuous“ only after a measurement with another pack to compare with.
-- Connection errors in the sidebar are shown in full.
-- Wording fixes: latent maintenance marker banner, „1 pack“ instead of „1 packs“.
-- „Release master“ is locked in the banner too while a flash series of that installation is confirmed or running, and the backend refuses it then.
-- The pack bus panel accepts only a whole DIP slave count 0–15 for a release, like the banner.
-- With a halted master the dashboard labels the totals as the master's own pack instead of the whole bank.
-- Flash timeouts and failures after the transfer are worded in the UI's language with an ending that fits the step; a failed flash log is named.
-- The post-flash check shows only what the latest read saw, and a port that could not be opened is not reported as a silent pack.
-- Parameter differences after a flash use the UI's number format; the master's address is shown as 00 everywhere.
-- After flashing a single pack the post-flash check only asks to connect again.
-- Added a read-only MCP server (`openbms-monitor --mcp`): an AI program such as Claude Code or Claude Desktop can read an installation's stored data (recording, health report, cell analysis, alarms, parameter states, the packs' archive, firmware logs, cell datasheets, help) and the running app's live values, without writing anything or causing a bus request.
-- About → AI access (MCP): switch access on, share all or chosen installations, full serial numbers (otherwise the last 4 characters), an expert switch for numeric read-only SQL on the recording, the neutral labels the AI sees, the client entry with the app's path, and a self-check.
-- The health report, cell analysis and charts are computed by a shared read-only module, the same one the MCP server uses.
-- AI access rejects stale edits from another window and clears old grants when an installation is restored. The live view keeps its bank check during polling and refreshes installation labels after an interrupted import.
-- MCP clients use installation-specific snapshot references for parameter comparisons. Archive entries no longer show database row numbers. The Windows live connection retries busy pipes and Check can restart a stopped listener.
-- After a failed update on Windows the app says to close AI programs with MCP access and try again.
-- The dashboard names the master's values as its own pack while its marker is on, also with a fixed pack address, and claims no pack count when the coverage is unknown.
-- A release refused because a flash series is still open explains why in its own words.
+- Access paths and identity rechecks show a failed check instead of an empty list; "Set all packs" for the clock is offered when one pack qualifies, with a reason for each pack that does not.
+
+**For contributors**
+
+- Development simulator: `npm run dev` with `/?sim=` runs the app against simulated banks (dev server only; `tools/check_sim_bundle.sh` keeps it out of the production bundle).
+- Bilingual Playwright walkthroughs (`npm run e2e`) with screenshots and a contact sheet, also run in CI.
+- New release flow: `tools/release_macos.sh` builds, signs and uploads macOS locally; the workflow builds Windows and writes `latest.json` once all three update packages are on the release.
 
 ## 0.4.6-beta — 2026-11-28
 

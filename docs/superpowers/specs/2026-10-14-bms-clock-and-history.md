@@ -1,6 +1,6 @@
 # BMS clock and internal history
 
-Status: approved r2, 2026-10-14 (r1 reviewed: `.orch/reviewer-codex-6-sol-bms-clock-history-r1.md` in the knowledge base: no path from 0x4E/0x4B to flash, EEPROM data or history head).
+Status: implemented, approved r2, 2026-10-14 (r1 reviewed, notes kept outside the repo: no path from 0x4E/0x4B to flash, EEPROM data or history head).
 
 ## Why
 

@@ -1,6 +1,6 @@
 # Frame capture under Diagnosis
 
-Status: r2, 2026-10-16 (r1 reviewed: `.orch/reviewer-codex-6-sol-frame-capture-r1.md` in the knowledge base).
+Status: implemented, r2, 2026-10-16 (r1 reviewed, notes kept outside the repo).
 
 ## Why
 

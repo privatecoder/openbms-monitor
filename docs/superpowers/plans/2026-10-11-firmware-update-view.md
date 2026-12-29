@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+Status: implemented; checkboxes are not maintained.
+
 **Goal:** A guided "Firmware" view in the desktop app that flashes an allowlisted vendor image to one pack over the serial pack bus, with progress, log file and the same safety checks as the CLI.
 
 **Architecture:** `openbms-flash` gains a progress callback (`flash_with_progress`) and returns the post-flash device info. A new Tauri module `firmware.rs` wraps the library (image check, pack inspection, flash on its own thread, events) and guards the rest of the app with a `flashing` flag. The React view `Firmware.tsx` drives the steps; gating and progress math live in a pure module `firmware.ts`. The view is reachable only when the sidebar's maintenance switch is on.

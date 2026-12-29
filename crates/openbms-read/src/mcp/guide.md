@@ -11,8 +11,8 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - A pack is addressed 0..15 (DIP switch). Pack 0 is the master on the CAN socket bus.
 
 ## Recording: raw and minute rows
-- The recording keeps every answer ("raw rows") for some days, then merges them into one row per minute ("minute rows"), and deletes minute rows after a further period (`installation_overview` gives the retention). Where recording was off, there is no data: a gap is not a fault.
-- A raw row is one answer. A minute row carries means (current, SOC, voltage, remaining capacity) and extremes: its cell minimum and maximum can come from different moments; `spread_hi_mv` is the largest simultaneous cell spread seen in that minute. Balancing in a minute row is the OR of its answers.
+- The recording stores samples ("raw rows": every poll, once a minute or every five minutes, as set) of the packs chosen for it and, if switched on, the master's values. It keeps them for some days (default 30), then merges them into one row per minute ("minute rows"); minute rows are kept indefinitely by default or deleted after a set period (`installation_overview` gives the retention). Where recording was off or a pack was not chosen, there is no data: a gap is not a fault.
+- A raw row is one stored sample. A minute row carries means (current, SOC, voltage, remaining capacity) and extremes: its cell minimum and maximum can come from different moments; `spread_hi_mv` is the largest simultaneous cell spread seen in that minute. Balancing in a minute row is the OR of its answers.
 - Rows from before the range columns existed are marked `resolution: "uncertain"`.
 
 ## Units and signs

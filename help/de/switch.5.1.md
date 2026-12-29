@@ -1,6 +1,6 @@
 ---
 title: Intermittierende Nachladung
-short: Nach 100 % wird erst wieder geladen, wenn der SOC unter den eingestellten Wert fällt. Sind alle Packs so weit, meldet der Master Ladegrenze 0.
+short: Nach einer Volladung wartet der Pack, bis der SOC auf die Nachladeschwelle (P80) fällt; solange zählt er nicht zur Ladegrenze. Warten alle Packs, kann die Ladegrenze des Masters auf 0 sinken.
 related: topic.switches
 ---
 

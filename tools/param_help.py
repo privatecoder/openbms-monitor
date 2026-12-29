@@ -134,8 +134,8 @@ PARAMS.update({
  "SOC warning below", "Warning when the SOC falls below this value."),
 "param.remaining_capacity_protection": ("SOC-Schutz unter", "Unter diesem SOC öffnet der Entlade-MOSFET; Laden bleibt erlaubt. Der SOC hält beim Entladen 1 % darüber, bis eine Zelle die Unterspannungs-Warnung erreicht.",
  "SOC protection below", "Below this SOC the discharge MOSFET opens; charging stays allowed. While discharging, the SOC holds 1 % above it until a cell reaches the low-voltage warning."),
-"param.intermittent_recharge_below": ("Nachladen erst wieder unter", "Nach 100 % ist Laden gesperrt, bis der SOC auf diesen Wert fällt. Sind alle Packs so weit, meldet der Master Ladegrenze 0. Nur mit Funktionsschalter 5, Bit 1.",
- "Recharge only below", "After 100 % charging is blocked until the SOC falls to this value. When all packs are there, the master reports a charge limit of 0. Only with function switch 5, bit 1."),
+"param.intermittent_recharge_below": ("Nachladeschwelle (P80)", "Nach einer Volladung wartet der Pack aufs Nachladen, bis der SOC auf diesen Wert fällt; solange zählt er nicht zur Ladegrenze. Warten alle Packs, kann die Ladegrenze des Masters auf 0 sinken. Nur mit Funktionsschalter 5, Bit 1.",
+ "Recharge threshold (P80)", "After a full detection the pack waits for recharge until the SOC falls to this value; meanwhile it does not count towards the charge limit. When all packs wait, the master's charge limit can drop to 0. Only with function switch 5, bit 1."),
 "param.cycle_cumulative_capacity": ("Zyklus nach Entladung von", "Ein Zyklus zählt, sobald die Summe der SOC-Rückgänge diesen Wert erreicht.",
  "Cycle after discharge of", "A cycle counts once the sum of SOC decreases reaches this value."),
 # balancing and cell difference
@@ -230,8 +230,8 @@ SWITCHES.update({
  "Lock after transient over-currents", "After several transient over-current events the discharge MOSFET stays off until the pack detects charging."),
 "switch.4.7": ("Sperre nach Kurzschlüssen", "Nach mehreren Kurzschluss-Ereignissen bleibt der Entlade-MOSFET aus, bis der Pack Laden erkennt.",
  "Lock after short circuits", "After several short-circuit events the discharge MOSFET stays off until the pack detects charging."),
-"switch.5.1": ("Intermittierende Nachladung", "Nach 100 % wird erst wieder geladen, wenn der SOC unter den eingestellten Wert fällt. Sind alle Packs so weit, meldet der Master Ladegrenze 0.",
- "Intermittent recharge", "After 100 %, charging resumes only when the SOC falls below the set value. When all packs are there, the master reports a charge limit of 0."),
+"switch.5.1": ("Intermittierende Nachladung", "Nach einer Volladung wartet der Pack, bis der SOC auf die Nachladeschwelle (P80) fällt; solange zählt er nicht zur Ladegrenze. Warten alle Packs, kann die Ladegrenze des Masters auf 0 sinken.",
+ "Intermittent recharge", "After a full detection the pack waits until the SOC falls to the recharge threshold (P80); meanwhile it does not count towards the charge limit. When all packs wait, the master's charge limit can drop to 0."),
 "switch.5.4": ("Laden verboten bei tiefer Zelle", "Ladesperre unter der eingestellten Zellspannung; wirkt nur, wenn die automatische Ladeaktivierung aus ist.",
  "No charging with a deep cell", "Charge block below the set cell voltage; only effective while automatic charge activation is off."),
 "switch.5.6": ("Ausgangs-Verbindungsfehler", "Hardware-Eingang: Ist er 5 s aktiv, schaltet der Entlade-MOSFET aus.",
@@ -395,8 +395,8 @@ PARAM_DETAILS = {
  "Meldung: Event 6 Bit 3 (Freigabe Funktionsschalter 5, Bit 3). Verglichen wird mit dem auf ganze Prozent gerundeten SOC. Die Ladeaktivierung hebt den Schutz periodisch kurz auf.",
  "Message: event 6 bit 3 (enable: function switch 5, bit 3). The comparison uses the SOC rounded to whole percent. Charge activation briefly lifts the protection at intervals."),
 "param.intermittent_recharge_below": (
- "Meldung: Event 6 Bit 1 (Freigabe Funktionsschalter 5, Bit 1). Fordert ein Pack Heizung an, hebt das die Ladegrenze 0 auf den Heizungs-Mindeststrom. Über diesem Wert driftet der SOC im Standby zusätzlich um 0,2 A.\nOriginal-Firmware: Der wartende Pack selbst sperrt seinen Lade-MOSFET nicht, nur der Master senkt die Ladegrenze. Patch-Firmware mit Hard-Stop öffnet den Lade-MOSFET des wartenden Packs (bei EMU1101-EXT Full per Funktionsschalter 0, Bit 6/7 wählbar).",
- "Message: event 6 bit 1 (enable: function switch 5, bit 1). If a pack requests heating, the charge limit 0 is raised to the heating minimum. Above this value the SOC additionally drifts by 0.2 A in standby.\nOriginal firmware: the waiting pack itself does not lock its charge MOSFET, only the master lowers the charge limit. Patched firmware with hard stop opens the waiting pack's charge MOSFET (selectable with function switch 0, bits 6/7 on EMU1101-EXT Full)."),
+ "Meldung: Event 6 Bit 1 (Freigabe Funktionsschalter 5, Bit 1). Fordert ein Pack Heizung an, hebt das die Ladegrenze 0 auf den Heizungs-Mindeststrom. Über diesem Wert driftet der SOC im Standby zusätzlich um 0,2 A.\nEMU1101-EXT Full 1.6.8 mit Active kann dieses Warten auch ohne 100 % beginnen (siehe Vollerkennung); es hält nur, solange der gerundete SOC über P80 und die höchste Zelle über P3 liegt, Gleichheit beendet es.\nOriginal-Firmware: Der wartende Pack selbst sperrt seinen Lade-MOSFET nicht, nur der Master senkt die Ladegrenze. Patch-Firmware mit Hard-Stop öffnet den Lade-MOSFET des wartenden Packs (bei EMU1101-EXT Full per Funktionsschalter 0, Bit 6/7 wählbar).",
+ "Message: event 6 bit 1 (enable: function switch 5, bit 1). If a pack requests heating, the charge limit 0 is raised to the heating minimum. Above this value the SOC additionally drifts by 0.2 A in standby.\nEMU1101-EXT Full 1.6.8 in Active can start this waiting without reaching 100 % (see Full detection); it holds only while the rounded SOC is above P80 and the highest cell above P3, equality ends it.\nOriginal firmware: the waiting pack itself does not lock its charge MOSFET, only the master lowers the charge limit. Patched firmware with hard stop opens the waiting pack's charge MOSFET (selectable with function switch 0, bits 6/7 on EMU1101-EXT Full)."),
 "param.cycle_cumulative_capacity": (
  "Gezählt werden nur SOC-Rückgänge beim Entladen.",
  "Only SOC decreases while discharging count."),

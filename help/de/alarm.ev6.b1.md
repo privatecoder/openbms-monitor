@@ -1,6 +1,6 @@
 ---
 title: Warten auf Nachladung
-short: Nach 100 % ist der Pack ladegesperrt, bis der SOC auf P80 fällt. Alle Packs gesperrt → Ladegrenze 0.
+short: Nach einer Volladung zählt der Pack nicht zur Ladegrenze, bis der SOC auf P80 fällt; selbst sperrt er das Laden nur mit Hard-Stop. Warten alle Packs, kann die Ladegrenze des Masters auf 0 sinken.
 related: topic.alarms
 ---
 

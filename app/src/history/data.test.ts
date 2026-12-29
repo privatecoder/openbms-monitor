@@ -17,7 +17,7 @@ describe("shares", () => {
 describe("exportName", () => {
   it("keeps the installation readable and the name safe", () => {
     const d = new Date(2026, 9, 10, 18, 5);
-    expect(exportName("192.168.1.10:4196", "csv", d)).toBe("openbms_192.168.1.10-4196_2026-10-10_18-05.csv");
+    expect(exportName("192.0.2.10:4196", "csv", d)).toBe("openbms_192.0.2.10-4196_2026-10-10_18-05.csv");
     expect(exportName("/dev/cu.usbserial-0001", "jsonl", d)).toBe("openbms_cu.usbserial-0001_2026-10-10_18-05.jsonl");
   });
 });

@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+Status: implemented; checkboxes are not maintained.
+
 **Goal:** OpenBMS Monitor gets a third, read-only connection type, "Home Assistant (MQTT)". It reads the add-on's OpenBMS feed and feeds overview, pair check, balancing line, recording, health report and events, without touching the RS485 bus.
 
 **Architecture:**

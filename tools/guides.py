@@ -79,11 +79,11 @@ GUIDES = {
         "Tick the packs (or “All”; with C′ untick the master again), then “Flash selected”. Check the targets, type the text shown and “Start series”. Expected: the slaves by address first, the master last."),
     ]),
   ]),
-  S("Das Ergebnis lesen: Grün „Update erfolgreich“ nur, wenn alles geprüft ist; sonst nennt die App die offene Prüfung. Eine Serie zeigt am Ende „Geflasht · gestoppt · nicht geflasht“ und je Pack eine Zeile. Stoppt etwas, weiter beim letzten Schritt.",
-    "Read the result: green “Update complete” only once everything was checked; otherwise the app names the open check. A series shows “Flashed · stopped · not flashed” at its end and one line per pack. If something stops, go on with the last step.",
+  S("Das Ergebnis lesen: Grün „Update erfolgreich“ nur, wenn alles geprüft ist; sonst nennt die App die offene Prüfung. Eine Serie zeigt am Ende „Bestätigt · gestoppt · nicht erreicht“ und je Pack eine Zeile. Stoppt etwas, weiter beim letzten Schritt.",
+    "Read the result: green “Update complete” only once everything was checked; otherwise the app names the open check. A series shows “Verified · stopped · not reached” at its end and one line per pack. If something stops, go on with the last step.",
     "topic.firmware"),
-  S("Nachkontrolle, solange der Bus noch ruhig ist: Unter dem Ergebnis steht jede Adresse mit ihrem Ergebnis. „Alle lesen“ prüft je Adresse Kennung und Version ihres Images erneut und vergleicht Seriennummer, Parameter und Ladezustand mit dem Stand vor ihrem Flash. „Bestätigt“ erst, wenn alles geprüft und der Nachweis gespeichert ist. Erwartet: keine Adresse „geändert“ oder „offen“; ein offener Bootloader-Eintrag wird zuerst geklärt.",
-    "Post-flash check while the bus is still quiet: below the result every address stands with its result. “Read all” checks each address's identity and version against its image again and compares serial number, parameters and charge with the state before its flash. “Verified” only once everything is checked and the proof is stored. Expected: no address “changed” or “open”; an open bootloader record is settled first.",
+  S("Nachkontrolle, solange der Bus noch ruhig ist: Unter dem Ergebnis steht jede Adresse mit ihrem Ergebnis. „Alle lesen“ prüft je Adresse bei einem bekannten Image Kennung und Version erneut und vergleicht Seriennummer, Parameter und Ladezustand mit dem Stand vor ihrem Flash. „Bestätigt“ erst, wenn alles geprüft und ein geschuldeter Nachweis beim Flash gespeichert ist; bei einem unbekannten eigenen Image heißt es nur Neustart, Platine und Werte. Erwartet: keine Adresse „geändert“ oder „offen“; ein offener Bootloader-Eintrag wird zuerst geklärt.",
+    "Post-flash check while the bus is still quiet: below the result every address stands with its result. “Read all” checks each address's identity and version again for a known image and compares serial number, parameters and charge with the state before its flash. “Verified” only once everything is checked and any proof the image owes was stored with the flash; for an unknown custom image it means only restart, board and values. Expected: no address “changed” or “open”; an open bootloader record is settled first.",
     "topic.firmware"),
   S("Den Bus dem Master zurückgeben, nur im Fall von oben (bei C entweder C oder C′):",
     "Give the bus back to the master, only in the case from above (with C either C or C′):",
@@ -222,8 +222,8 @@ GUIDES = {
     "Confirm the bank, depending on the line in the sidebar:",
     "topic.installations", [
     C("„Diese Anlage kennt die Platinen … noch nicht“", "“This installation does not know … the boards … yet”", [
-      S("Sind es die Packs dieser Bank, „Ja, übernehmen“. Erwartet: Die Aufzeichnung beginnt, in Anlagen stehen die Platinen je Adresse.",
-        "If they are this bank's packs, “Yes, take over”. Expected: recording starts, Installations lists the boards per address."),
+      S("Sind es die Packs dieser Bank, „Ja, übernehmen“. Erwartet: In Anlagen stehen die Platinen je Adresse. Die Aufzeichnung ist standardmäßig aus; eingeschaltet zeichnet sie die gewählten Daten auf.",
+        "If they are this bank's packs, “Yes, take over”. Expected: Installations lists the boards per address. Recording is off by default; if enabled, it records the chosen data."),
     ]),
     C("Rote Zeile: „… gehört zur Anlage „B““", "Red line: “… belongs to installation “B””", [
       S("Hängt hier eine andere Bank, „Trennen“ oder „Mit „B“ verbinden“; nur für eine wirklich umgezogene Platine „Trotzdem … übernehmen“.",

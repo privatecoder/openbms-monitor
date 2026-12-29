@@ -12,7 +12,7 @@ Everything the app stores about a bank belongs to an installation. The steps lea
 5. Connect: in the sidebar under “Connection” the installation is chosen; choose the bus (the app fills in the stored port), then “Connect”. Expected: “Connected” and the packs found. If nothing answers, the app says what it heard. → [Connection](#topic.connection)
 6. Confirm the bank, depending on the line in the sidebar: → [Installations](#topic.installations)
    - **“This installation does not know … the boards … yet”**
-     1. If they are this bank's packs, “Yes, take over”. Expected: recording starts, Installations lists the boards per address.
+     1. If they are this bank's packs, “Yes, take over”. Expected: Installations lists the boards per address. Recording is off by default; if enabled, it records the chosen data.
    - **Red line: “… belongs to installation “B””**
      1. If another bank is connected here, “Disconnect” or “Connect with “B””; only for a board that really moved “Take over into … anyway”.
    - **“Pack(s) without a serial number”**

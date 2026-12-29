@@ -2,7 +2,8 @@ name: Release
 
 # A pushed tag v* builds the two Windows installers and publishes them to the prerelease of that tag; the macOS build
 # is made and uploaded locally by `tools/release_macos.sh` (it also pushes the tag). latest.json is written once all
-# three signed update packages are on the release. A manual run builds the Windows installers as artifacts only.
+# three signed update packages are on the release. A manual run from a branch builds the Windows installers as
+# artifacts only; a manual run on a tag publishes like a tag push (every guard tests the ref, not the event).
 on:
   push:
     tags: ["v*"]
@@ -81,7 +82,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # signs the update packages (.app.tar.gz, setup.exe) for the app's updater; public key in tauri.conf.json
+          # signs the Windows update packages (setup.exe) for the app's updater; macOS is signed locally by
+          # tools/release_macos.sh; public key in tauri.conf.json
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:

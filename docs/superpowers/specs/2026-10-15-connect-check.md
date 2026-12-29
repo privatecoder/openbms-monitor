@@ -1,6 +1,6 @@
 # Check the connection when connecting
 
-Status: r2, 2026-10-15 (r1 reviewed: `.orch/reviewer-codex-6-sol-connect-check-r1.md` in the knowledge base).
+Status: implemented, r2, 2026-10-15 (r1 reviewed, notes kept outside the repo).
 
 ## Why
 
@@ -26,7 +26,7 @@ The port is closed again, the status stays „Nicht verbunden“, the message is
 - **USB port:** the app reopens the same port with the other bus's baud rate and asks the same way (CAN socket: Modbus + 0x51 of 0..15; RS485-1/2: 0x51 of 0..15; stop at first answer, port closed afterwards).
   - Answer there: „Keine Antwort über RS485-1/2 (19200 Baud). An der CAN-Buchse (9600 Baud) antwortet Pack 00.“ + button **„Mit CAN-Buchse verbinden“** (switches the bus and connects).
   - No answer either: „An /dev/cu.… antwortet kein Pack, weder über RS485-1/2 noch über die CAN-Buchse. Richtiger Port? Kabel an A/B? Pack eingeschaltet?“ With `noise`: „Es kommen Daten an, aber nicht lesbar“ instead of the first sentence.
-- **Gateway (TCP):** the baud rate is set in the gateway, the app cannot try the other one. „Über 192.168.1.10:4196 antwortet kein Pack auf RS485-1/2 (19200 Baud). Prüfen: Port des Gateways, dort eingestellte Baudrate, Kabel.“ With `noise`: „Es kommen Daten an, aber nicht lesbar: die Baudrate des Gateways passt nicht zum Bus (CAN-Buchse 9600, RS485-1/2 19200).“
+- **Gateway (TCP):** the baud rate is set in the gateway, the app cannot try the other one. „Über 192.0.2.10:4196 antwortet kein Pack auf RS485-1/2 (19200 Baud). Prüfen: Port des Gateways, dort eingestellte Baudrate, Kabel.“ With `noise`: „Es kommen Daten an, aber nicht lesbar: die Baudrate des Gateways passt nicht zum Bus (CAN-Buchse 9600, RS485-1/2 19200).“
 
 ### 3. Unchanged
 

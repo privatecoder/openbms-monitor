@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+Status: implemented; checkboxes are not maintained.
+
 **Goal:** A "Data & storage" section in the About view. It shows what the data folder holds. It can clear the
 recording (one installation or all), delete migration backups, and empty the data folder (installations kept). Each
 delete can first back up the data as installation ZIPs.
@@ -255,7 +257,7 @@ delete can first back up the data as installation ZIPs.
 
 ### Task 5: Codex review and fixes
 
-- [ ] Write the brief `.orch/brief-storage-review.md`: the base commit before Task 1, the spec, the plan, and the
-  Review Focus list. The report goes to `.orch/review-storage.md`.
+- [ ] Write the review brief (kept outside the repo): the base commit before Task 1, the spec, the plan, and the
+  Review Focus list.
 - [ ] Submit it to the Codex pane, then wait for the report file.
 - [ ] Fix the confirmed findings, rerun the full test suites, commit and push.

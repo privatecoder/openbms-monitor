@@ -1,6 +1,6 @@
 # Cell analysis per pack, external active balancers
 
-Status: r2, 2026-10-17 (r1 reviewed: `.orch/reviewer-codex-6-sol-cell-analysis-balancers-r1.md` in the knowledge base; rulings below win over the text above them).
+Status: implemented, r2, 2026-10-17 (r1 reviewed, notes kept outside the repo; rulings below win over the text above them).
 
 Two features that depend on each other: the cell analysis must know when a balancer moves the cells, and the balancer timeline is shown next to the cells. One document, one review; shipped in two steps (B needs the activity rule of A only for marking).
 

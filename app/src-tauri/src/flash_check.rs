@@ -1,8 +1,9 @@
 //! The comparison before/after a flash or a restart: what the target showed before and what it shows once it is back,
-//! side by side. A report, not a check: nothing is refused, repeated or written back because of it. Measured values
-//! move between two reads; only the stored ones (parameters, switches, identity) are expected to stay, the charge is
-//! shown with its difference. The cause of a difference is not told: the reads cannot show it (a restart may load an
-//! older stored SOC, both copies invalid fall back to P59/P58).
+//! side by side. Nothing is written back or repeated because of it; a difference marks the pack "changed" and stops a
+//! flash series. Measured values move between two reads; only the stored ones (parameters, switches, identity) are
+//! expected to stay, the charge counts as different only from a step (`charge_differs`). The
+//! cause of a difference is not told: the reads cannot show it (a restart may load an older stored SOC, both copies
+//! invalid fall back to P59/P58).
 
 use crate::marker::Found;
 use openbms_flash::session::PackState;

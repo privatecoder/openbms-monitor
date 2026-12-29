@@ -1,6 +1,6 @@
 # Ports of an installation: one place, used by the sidebar, RS485-1/2 over the network
 
-Status: r2, 2026-10-16 (r1 reviewed: `.orch/reviewer-codex-6-sol-installation-ports-r1.md` in the knowledge base; findings marked „review n“).
+Status: implemented, r2, 2026-10-16 (r1 reviewed, notes kept outside the repo; findings marked „review n“).
 
 ## Why
 

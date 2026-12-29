@@ -1,6 +1,8 @@
 # Installation export / import as ZIP (phase 4) — plan
 
-Spec: `docs/superpowers/specs/2026-10-14-installations-own-the-data.md` §7 (approved r3). Branch `feat/zip-export`.
+Status: implemented; checkboxes are not maintained.
+
+Spec: `docs/superpowers/specs/2026-10-14-installations-own-the-data.md` §7 (approved r3).
 
 ## Decisions (beyond the spec)
 
@@ -39,7 +41,7 @@ Spec: `docs/superpowers/specs/2026-10-14-installations-own-the-data.md` §7 (app
 5. UI: buttons and dialogs in `Installations.tsx`, API bindings, i18n DE/EN, help topic `topic.installations` (export/import paragraph), `python3 tools/gen_help.py`.
 6. README/CLAUDE.md lines; full test run; review.
 
-## Review r1 (`.orch/reviewer-codex-6-sol-zip-r1.md`), taken over
+## Review r1 (notes kept outside the repo), taken over
 
 1. **Log names fixed before the maint commit.** For every log of the bundle the maint step picks the target name: the bundle name if neither the index nor `firmware-logs/` has it; skipped (no copy, no new row) if the index row with that name belongs to the target installation and the file on disk has the same hash; else `<stem>-imp-<8 hex of the export id's hash>[-n].<ext>`. The mapping is stored in `import_status.state.logs` and the index rows carry the target names, in the same transaction; the logs step copies exactly by this mapping. Log names inside `installation.json` must be `safe_name` and either a manifest entry `logs/<name>` or `missing: true`, else the bundle is refused. `reveal` of a log accepts only a `safe_name`.
 2. **An unfinished import is open work.** `may_delete` and `merge` refuse an installation that is the target of an import without `completed` (`installation-busy`). A resume checks that the stored target still exists.
@@ -49,7 +51,7 @@ Spec: `docs/superpowers/specs/2026-10-14-installations-own-the-data.md` §7 (app
 6. **Events go along.** The recording option writes `recording.jsonl` (values, as the existing export) and `events.jsonl` (pack, key, severity, start, end); the history import inserts events deduplicated by `(site, pack, key, start)` in the same transaction as the values and the marker key. The option is labelled „Aufzeichnung (Messwerte und Meldungen)“.
 7. **Unpack limits:** `manifest.json` and `installation.json` ≤ 64 MiB each, at most 10 000 entries, duplicate names refused (done), and a reused `imports/<id>` folder or a `.part` target is refused if it is a symlink (checked with `symlink_metadata`).
 
-## Review r2 (`.orch/reviewer-codex-6-sol-zip-r2.md`), taken over
+## Review r2 (notes kept outside the repo), taken over
 
 - **Point 5 replaced:** `boards.current_at` (migration 3), this computer's time when a board became current: set by every live read here (`board_seen`), and by an import only at a place without a board. Current = `current_at DESC NULLS LAST, id DESC`. Imported rows at a place with a board get NULL, so another computer's clock never decides. A live read of a board known at the place (earlier or imported) makes that row current again instead of adding a row. Existing rows: `current_at = last_seen`.
 - **Events:** on a known `(site, pack, key, start)` the import fills in a missing `end` (or takes the later confirmed one). Test with an open, later closed event.

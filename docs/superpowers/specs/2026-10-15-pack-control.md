@@ -1,6 +1,6 @@
 # Pack control: restart, on/off, heater, clear history, remaining capacity
 
-Status: r2, 2026-10-15 (r1 reviewed: `.orch/reviewer-codex-6-sol-pack-control-r1.md` in the knowledge base).
+Status: implemented, r2, 2026-10-15 (r1 reviewed, notes kept outside the repo).
 
 ## Why
 
