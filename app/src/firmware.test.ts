@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { benchMarkerKey, benchPick, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
+import { benchMarkerKey, benchPick, flashOutcome, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
 import type { BenchPack, FirmwareImage, FlashComparison, FlashSide } from "./api";
 import i18n from "./i18n";
 
@@ -92,10 +92,36 @@ describe("flash result", () => {
   });
   it("reports a completed transfer with a different build for both a flash and a recovery", () => {
     for (const recovery of [false, true]) {
-      const result = { recovery, recovered_at: 0, mismatch: "EMU1101-EXT Full 1.6.7", before: null, after: info("16.06") };
+      const result = { ok: true, pending: false, comparison: null, recovery, recovered_at: 0, mismatch: "EMU1101-EXT Full 1.6.7", before: null, after: info("16.06") };
       const summary = transferSummary(result, image, null, tr("en"));
-      expect(summary).toEqual({ warning: true, text: tr("en")("fw.mismatch", { image: image.release, v: result.mismatch }) });
+      expect(summary).toEqual({ tone: "alarm", text: tr("en")("fw.mismatch", { image: image.release, v: result.mismatch }) });
     }
+  });
+  it("green only when everything was checked; an open check says what to read next", () => {
+    const cmp = (verdict: FlashComparison["verdict"]) => ({ verdict } as FlashComparison);
+    const base = { ok: true, pending: false, before: info("16.05"), after: info("16.06"), comparison: cmp("same"), mismatch: null };
+    expect(flashOutcome(base, image)).toEqual({ kind: "verified", unknownImage: false });
+    expect(transferSummary(base, image, null, tr("de")).tone).toBe("ok");
+    // the after-check not complete, missing, or the proof not stored: transferred, not verified
+    expect(flashOutcome({ ...base, comparison: cmp("incomplete") }, image)).toEqual({ kind: "unverified", why: "incomplete" });
+    expect(flashOutcome({ ...base, comparison: null }, image)).toEqual({ kind: "unverified", why: "missing" });
+    expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: "full" } }, image)).toEqual({ kind: "unverified", why: "evidence" });
+    for (const c of [cmp("incomplete"), null]) {
+      const s = transferSummary({ ...base, comparison: c }, image, null, tr("de"));
+      expect(s.tone).toBe("warn");
+      expect(s.detail).toBe(tr("de")("fw.outcome.next"));
+    }
+    expect(flashOutcome({ ...base, comparison: cmp("differs") }, image)).toEqual({ kind: "differs", why: "differs" });
+    expect(flashOutcome({ ...base, after: info("16.04") }, image)).toEqual({ kind: "differs", why: "version" });
+    // a recovery has no comparison: never green
+    expect(transferSummary({ ...base, comparison: null, recovery: true, recovered_at: 3 }, image, null, tr("de")).tone).toBe("warn");
+    expect(flashOutcome({ ...base, comparison: null, recovery: true, recovered_at: null }, image)).toEqual({ kind: "unverified", why: "noAddress" });
+    // an unknown image: verified as far as it goes, and says what was not
+    const custom = { ...image, kind: "custom" as const, custom: true };
+    expect(flashOutcome({ ...base, after: info("99.01") }, custom)).toEqual({ kind: "verified", unknownImage: true });
+    expect(transferSummary({ ...base, after: info("99.01") }, custom, null, tr("de")).detail).toBe(tr("de")("fw.outcome.customChecked"));
+    expect(flashOutcome({ ...base, ok: false }, image).kind).toBe("failed");
+    expect(flashOutcome({ ...base, ok: false, pending: true }, image).kind).toBe("pending");
   });
   it("without a 0x51 answer before the flash the pack check's version is used", () => {
     expect(resultVersions({ before: null, after: info("16.06") }, "16.05", image, tr("de")).from).toBe("16.05");

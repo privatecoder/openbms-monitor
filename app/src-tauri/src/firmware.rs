@@ -434,6 +434,33 @@ pub fn series_clean(ok: bool, pending: bool, verdict: Option<&str>, after: Optio
     ok && !pending && verdict == Some("same") && after.is_some_and(|v| info.kind == "custom" || version_fits(v, info))
 }
 
+/// The installation log's result of a finished run, by the UI's rule (`flashOutcome`): "ok" only when everything was
+/// checked and fits; "unverified" (transferred, a check outstanding: no full answer after the restart, the proof not
+/// stored, a recovery without a comparison), "differs", "pending", "failed".
+fn log_result(done: &FirmwareDone, info: &ImageInfo) -> &'static str {
+    if done.ok && done.evidence.error.is_some() {
+        return "unverified";
+    }
+    if done.pending {
+        return "pending";
+    }
+    if !done.ok {
+        return "failed";
+    }
+    if done.mismatch.is_some() {
+        return "differs";
+    }
+    if done.recovery {
+        return "unverified";
+    }
+    match (done.comparison.as_ref().map(|c| c.verdict), done.after.as_ref()) {
+        (Some("differs"), _) => "differs",
+        (Some("same"), Some(a)) if info.kind == "custom" || version_fits(&a.firmware_version, info) => "ok",
+        (Some("same"), Some(_)) => "differs",
+        _ => "unverified",
+    }
+}
+
 /// 0x51 reports major.minor ("16.06"): it fits "16.06.13", not "16.06.1x" of another minor. An EMU1101-EXT name carries
 /// no OEM base: the listed build's base stands for it.
 fn version_fits(reported: &str, info: &ImageInfo) -> bool {
@@ -905,7 +932,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         let state = app.state::<AppState>();
         maint::event(&state, installation.as_deref(), &format!("flash done address={address} ok={} stage={:?} error={:?} log_error={:?} compare={} mismatch={:?} evidence={:?}", done.ok, done.stage, done.error, done.log_error, done.comparison.as_ref().map_or("-", |c| c.verdict), done.mismatch, done.evidence));
         if let Some(id) = log_id {
-            let result = if done.ok { "ok" } else if done.pending { "pending" } else { "failed" };
+            let result = log_result(&done, &info);
             let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, result));
         }
         if let Some((run, info)) = &in_series {
@@ -1027,7 +1054,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
         let state = app.state::<AppState>();
         maint::event(&state, None, &format!("recovery done ok={} found={:?} stage={:?} error={:?} mismatch={:?} evidence={:?}", done.ok, done.recovered_at, done.stage, done.error, done.mismatch, done.evidence));
         if let Some(id) = log_id {
-            let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, if done.ok { "ok" } else { "failed" }));
+            let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, log_result(&done, &info)));
         }
         drop(single);
         drop(slot);
@@ -1431,6 +1458,25 @@ mod tests {
         assert_eq!(image_result(&orig, "16.06", &found), ImageResult::Mismatch(format!("{} ({})", full.name, full.build_id)));
         assert_eq!(image_result(&orig, "16.05", &silent), ImageResult::Mismatch("16.05".into()));
         assert_eq!(image_result(&orig, "16.06", &silent), ImageResult::Match);
+    }
+
+    #[test]
+    fn the_log_says_ok_only_for_a_verified_run() {
+        let orig = ImageInfo { release: "16.06.13".into(), device: "EMU1101".into(), bytes: 0, blocks: 0, sha256: String::new(), kind: "original", custom: false, power_rtc: false, pack_cutoff: false, positive: false, base: None };
+        let dev = |v: &str| DeviceInfo { device_name: "SYN".into(), firmware_version: v.into(), can_protocol: String::new() };
+        let cmp = |verdict: &'static str| flash_check::Comparison { before: Default::default(), after: Default::default(), identity: "same", params: Some(vec![]), switches: Some(vec![]), charge: Some(false), verdict };
+        let done = |verdict: Option<&'static str>, after: &str| FirmwareDone { ok: true, error: None, stage: None, written: true, before: None, after: Some(dev(after)), log: String::new(), pending: false, log_error: None,
+            comparison: verdict.map(cmp), recovered_at: None, recovery: false, mismatch: None, evidence: ImageEvidence::default() };
+        assert_eq!(log_result(&done(Some("same"), "16.06"), &orig), "ok");
+        assert_eq!(log_result(&done(Some("incomplete"), "16.06"), &orig), "unverified");
+        assert_eq!(log_result(&done(None, "16.06"), &orig), "unverified");
+        assert_eq!(log_result(&done(Some("differs"), "16.06"), &orig), "differs");
+        assert_eq!(log_result(&done(Some("same"), "16.05"), &orig), "differs");
+        assert_eq!(log_result(&FirmwareDone { mismatch: Some("?".into()), ..done(Some("same"), "16.06") }, &orig), "differs");
+        assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { ambiguous: false, error: Some("x".into()) }, ..done(Some("same"), "16.06") }, &orig), "unverified");
+        assert_eq!(log_result(&FirmwareDone { recovery: true, recovered_at: Some(2), ..done(None, "16.06") }, &orig), "unverified");
+        assert_eq!(log_result(&FirmwareDone { ok: false, pending: true, ..done(None, "16.06") }, &orig), "pending");
+        assert_eq!(log_result(&FirmwareDone { ok: false, ..done(None, "16.06") }, &orig), "failed");
     }
 
     #[test]

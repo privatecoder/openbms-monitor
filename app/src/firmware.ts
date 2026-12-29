@@ -62,11 +62,53 @@ export function resultVersions(done: Pick<FirmwareDone, "before" | "after">, che
   return { from, to: fits ? image.release : `${image.release} (${t("fw.reports", { v: after })})` };
 }
 
-/** One headline for a completed transfer. A contradictory identity wins even when the application restarted. */
-export function transferSummary(done: Pick<FirmwareDone, "before" | "after" | "mismatch" | "recovery" | "recovered_at">, image: FirmwareImage | null, checked: string | null, t: T) {
-  if (done.mismatch) return { warning: true, text: t("fw.mismatch", { image: image ? imageLabel(image, t) : "?", v: done.mismatch }) };
-  if (done.recovery) return { warning: false, text: done.recovered_at == null ? t("fw.rec.okUnchecked") : t("fw.rec.okFound", { address: done.recovered_at, version: done.after?.firmware_version ?? "?" }) };
-  return { warning: false, text: `${t("fw.okTitle")}: ${t("fw.okText", resultVersions(done, checked, image, t))}` };
+/** What one flash or recovery came to, the one rule for the result headline, the flash series (`judge`) and the
+ *  installation's log (backend `log_result`). `verified`: transfer, restart, board, identity and comparison all
+ *  checked and equal; `unverified`: the transfer finished but a check is outstanding (no answer after the restart, not
+ *  everything read, the proof not stored, a recovery without a comparison); `differs`: something checked does not fit. */
+export type FlashOutcome =
+  | { kind: "verified"; unknownImage: boolean }
+  | { kind: "unverified"; why: "evidence" | "missing" | "incomplete" | "recovery" | "noAddress" }
+  | { kind: "differs"; why: "mismatch" | "differs" | "version" }
+  | { kind: "pending" }
+  | { kind: "failed" };
+
+type DoneFacts = Pick<FirmwareDone, "ok" | "pending" | "after" | "comparison" | "evidence" | "mismatch" | "recovery" | "recovered_at">;
+
+export function flashOutcome(done: DoneFacts, image: FirmwareImage | null): FlashOutcome {
+  if (done.ok && done.evidence?.error) return { kind: "unverified", why: "evidence" };
+  if (done.pending) return { kind: "pending" };
+  if (!done.ok) return { kind: "failed" };
+  if (done.mismatch) return { kind: "differs", why: "mismatch" };
+  if (done.recovery) return { kind: "unverified", why: done.recovered_at == null ? "noAddress" : "recovery" };
+  if (!done.comparison || !done.after) return { kind: "unverified", why: "missing" };
+  if (done.comparison.verdict === "differs") return { kind: "differs", why: "differs" };
+  if (done.comparison.verdict !== "same") return { kind: "unverified", why: "incomplete" };
+  // an unknown custom image has no version to compare with
+  if (image && image.kind !== "custom" && !fitsImage(done.after.firmware_version, image)) return { kind: "differs", why: "version" };
+  return { kind: "verified", unknownImage: image?.kind === "custom" };
+}
+
+/** One headline for a completed transfer (`flashOutcome`): green only for what was verified, the open check and the
+ *  next read otherwise. A contradictory identity wins even when the application restarted. */
+export function transferSummary(done: DoneFacts & Pick<FirmwareDone, "before">, image: FirmwareImage | null, checked: string | null, t: T): { tone: "ok" | "warn" | "alarm"; text: string; detail?: string } {
+  const o = flashOutcome(done, image);
+  const label = image ? imageLabel(image, t) : "?";
+  switch (o.kind) {
+    case "verified":
+      return { tone: "ok", text: `${t("fw.okTitle")}: ${t("fw.okText", resultVersions(done, checked, image, t))}`, ...(o.unknownImage ? { detail: t("fw.outcome.customChecked") } : {}) };
+    case "differs":
+      if (o.why === "differs") return { tone: "alarm", text: t("fw.outcome.differs") };
+      return { tone: "alarm", text: t("fw.mismatch", { image: label, v: done.mismatch ?? done.after?.firmware_version ?? "?" }) };
+    case "unverified":
+      if (o.why === "noAddress") return { tone: "warn", text: t("fw.rec.okUnchecked") };
+      if (o.why === "recovery") return { tone: "warn", text: t("fw.rec.okFound", { address: done.recovered_at, version: done.after?.firmware_version ?? "?" }), detail: t("fw.outcome.next") };
+      return { tone: "warn", text: t("fw.outcome.unverified", { why: t(`fw.outcome.why.${o.why}`) }), detail: t("fw.outcome.next") };
+    case "pending":
+      return { tone: "alarm", text: t("fw.outcome.pending") };
+    case "failed":
+      return { tone: "alarm", text: t("fw.failTitle") };
+  }
 }
 
 /** Whether a 0x51 answer ("16.06", major.minor) fits the image flashed: "16.06" fits "16.06.13" but not "16.06.1x" of

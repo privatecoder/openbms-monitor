@@ -363,8 +363,11 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
           {done && (
             <div className="space-y-2">
               {summary ? (
-                <p className={cn("flex items-center gap-2 font-medium", summary.warning ? "text-alarm" : "text-ok")}>
-                  {summary.warning ? <TriangleAlert className="h-5 w-5" /> : <CircleCheck className="h-5 w-5" />}{summary.text}</p>
+                <>
+                  <p className={cn("flex items-center gap-2 font-medium", toneClass[summary.tone])}>
+                    {summary.tone === "ok" ? <CircleCheck className="h-5 w-5" /> : <TriangleAlert className="h-5 w-5" />}{summary.text}</p>
+                  {summary.detail && <p className="text-sm text-muted">{summary.detail}</p>}
+                </>
               ) : (
                 <>
                   <p className="flex items-center gap-2 font-medium text-alarm"><TriangleAlert className="h-5 w-5" />{t("fw.failTitle")}</p>
