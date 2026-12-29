@@ -442,3 +442,130 @@ fn the_newest_block_is_the_newest_by_time() {
     assert_eq!(detail["snapshot"]["t_ms"], p1["newest_parameter_snapshot"]["t_ms"]);
     assert_ne!(detail["snapshot"]["t_ms"], 1);
 }
+
+mod firmware_state {
+    use super::*;
+    use crate::mcp::tools::firmware;
+
+    fn run(dir: &std::path::Path) -> Value {
+        firmware::firmware_state(&ctx(dir, 10), &json!({ "installation": "inst-a" })).unwrap().value
+    }
+
+    fn fixture(name: &str) -> (std::path::PathBuf, Connection) {
+        let dir = crate::fixture::temp_dir(name);
+        crate::fixture::rich(&dir, POLICY);
+        let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+        (dir, m)
+    }
+
+    #[test]
+    fn evidence_of_a_board_with_the_same_suffix_is_another_boards() {
+        let (dir, m) = fixture("fw-suffix");
+        // the proof names a board whose serial ends like the current one's
+        m.execute("UPDATE patch_proof SET bms_serial = 'OTHER0006789' WHERE address = 0", []).unwrap();
+        m.execute("UPDATE firmware_seen SET ext_state = NULL, oem_major = NULL WHERE address = 0", []).unwrap();
+        m.execute("UPDATE param_snapshots SET patch = NULL", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["proof"]["board"].as_str(), p["summary"]["basis"].as_str()), (Some("previous"), Some("none")));
+        assert_eq!(p["proof"]["release"], "EMU1101-EXT Full 1.6.8");
+    }
+
+    #[test]
+    fn a_mismatched_tuple_is_not_listed() {
+        let (dir, m) = fixture("fw-tuple");
+        // the listed ID with another base
+        m.execute("UPDATE firmware_seen SET base_minor = 5 WHERE address = 0", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["observed"]["ext"]["release"].is_null(), p["observed"]["ext"]["build_id"].is_null(), p["observed"]["ext"]["build_ref"].as_str()), (true, true, Some("unlisted-1")));
+        assert_eq!(p["summary"]["release"], Value::Null);
+        assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "observed_vs_proof"));
+    }
+
+    #[test]
+    fn a_changed_board_moves_its_evidence_to_the_earlier_ones() {
+        let (dir, m) = fixture("fw-changed");
+        let fw = run(&dir);
+        let p = &fw["places"][1];
+        assert_eq!(p["earlier_boards"].as_array().unwrap().len(), 1);
+        assert_eq!((p["earlier_boards"][0]["board"].as_str(), p["earlier_boards"][0]["oem"]["version"].as_str()), (Some("unclear"), Some("16.05")));
+        assert_eq!(p["earlier_boards_more"], false);
+        for i in 0..6 {
+            m.execute("INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at) VALUES ('inst-a', 1, ?1, 16, 6, ?2)", params![100 + i, i]).unwrap();
+        }
+        let p = &run(&dir)["places"][1];
+        assert_eq!((p["earlier_boards"].as_array().unwrap().len(), p["earlier_boards_more"].as_bool()), (4, Some(true)));
+    }
+
+    #[test]
+    fn a_log_never_becomes_the_running_firmware() {
+        let (dir, m) = fixture("fw-log");
+        m.execute_batch(
+            "DELETE FROM firmware_seen WHERE address = 0; DELETE FROM patch_proof; UPDATE param_snapshots SET patch = NULL;
+             INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', 0, 9999999999999, 'flash', 'failed', 'x.log', 'EMU1101-EXT Full 1.6.8'),
+               ('inst-a', 2, 9999999999999, 'flash', 'ok', 'y.log', 'EMU1101-EXT Full 1.6.8');",
+        )
+        .unwrap();
+        let fw = run(&dir);
+        let p = &fw["places"][0];
+        assert_eq!((p["flash_logs"]["last_result"].as_str(), p["summary"]["release"].is_null(), p["summary"]["basis"].as_str()), (Some("failed"), true, Some("none")));
+        // a successful transfer is no running firmware either
+        assert_eq!(fw["places"][2]["summary"]["basis"], "none");
+    }
+
+    #[test]
+    fn a_later_flash_without_an_ext_read_back_and_a_negative_without_numbers() {
+        let (dir, m) = fixture("fw-negative");
+        // after a flash only the OEM half came back: the old EXT is gone; the stored proof stands until something else
+        m.execute("UPDATE firmware_seen SET ext_state = NULL, ext_format = NULL WHERE address = 0", []).unwrap();
+        m.execute("UPDATE param_snapshots SET patch = NULL", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["observed"]["ext"].is_null(), p["summary"]["basis"].as_str(), p["summary"]["oem_version"].as_str()), (true, Some("proof"), Some("16.06")));
+        // a negative without numbers overrides the proof
+        m.execute("UPDATE firmware_seen SET ext_state = 'negative', ext_at = 5 WHERE address = 0", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!(p["observed"]["ext"]["state"], "negative");
+        assert!(p["observed"]["ext"].get("patch_major").is_none());
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].is_null()), (Some("observed"), true));
+        assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "observed_vs_proof"));
+    }
+
+    #[test]
+    fn the_result_names_its_installation_for_the_check_before_publishing() {
+        let (dir, _m) = fixture("fw-scope");
+        let out = firmware::firmware_state(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap();
+        assert_eq!(out.insts, vec!["inst-a".to_string()]);
+        let mut c = ctx(&dir, 10);
+        c.policy.scope = crate::policy::Scope::Only { installations: ["inst-b".to_string()].into() };
+        assert_eq!(firmware::firmware_state(&c, &json!({ "installation": "inst-a" })).err().unwrap().code, Code::UnknownInstallation);
+    }
+
+    /// 16 places, each with every kind of evidence and four earlier boards of unlisted builds.
+    #[test]
+    fn the_worst_case_fits() {
+        let (dir, m) = fixture("fw-size");
+        let tx = m.unchecked_transaction().unwrap();
+        tx.execute_batch("DELETE FROM boards; DELETE FROM firmware_seen; DELETE FROM patch_proof; DELETE FROM bootloader_pending; DELETE FROM hard_stop_seen;").unwrap();
+        for a in 0..16i64 {
+            let serial = format!("SYN-WORST-{a:02}-0000");
+            tx.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES (?1, 'inst-a', ?2, ?3, 1, 2, 1)", params![1000 + a, a, serial]).unwrap();
+            tx.execute("INSERT INTO patch_proof VALUES('inst-a', ?1, ?2, 'EMU1101-EXT Full 1.6.8', 'flash', 3)", params![a, serial]).unwrap();
+            tx.execute("INSERT INTO hard_stop_seen VALUES('inst-a', ?1, ?2, ?3, 1, 4)", params![a, 1000 + a, serial]).unwrap();
+            tx.execute("INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES('x', ?1, 'EMU1101-EXT Full 1.6.8', 5, ?2, 'inst-a')", params![a, serial]).unwrap();
+            tx.execute("INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', ?1, 6, 'flash', 'ok', ?2, 'EMU1101-EXT Full 1.6.8')", params![a, format!("w{a}.log")]).unwrap();
+            for (k, board) in [1000 + a, 2000 + a, 3000 + a, 4000 + a, 5000 + a, 6000 + a].into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at, oem_source, can_code, can_at, ext_state, ext_format, base_major, base_minor,
+                       base_rev, patch_major, patch_minor, patch_rev, build_id, image_flags, read_caps, ext_at, ext_source)
+                     VALUES ('inst-a', ?1, ?2, 255, 99, ?3, 'master_profile', 1, ?3, 'proven', 5, 255, 255, 254, 255, 255, 255, ?4, 255, 127, ?3, 'master_profile')",
+                    params![a, board, 9_999_999_999_999i64 - k as i64, format!("{:016x}", board * 7919)],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let v = run(&dir);
+        assert_eq!(v["places"].as_array().unwrap().len(), 16);
+        assert_eq!(v["places"][15]["earlier_boards"].as_array().unwrap().len(), 4);
+        crate::mcp::size::assert_fits("firmware_state", &v);
+    }
+}

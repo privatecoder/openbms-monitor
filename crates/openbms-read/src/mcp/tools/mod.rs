@@ -1,6 +1,7 @@
 //! The tool table: name, description, input schema, deadline class, whether it is an expert tool, and its function.
 
 pub mod analysis;
+pub mod firmware;
 pub mod inst;
 pub mod live;
 pub mod meta;
@@ -108,6 +109,7 @@ pub fn all() -> Vec<Tool> {
         Tool { name: "parameter_snapshot", description: "One parameter block decoded (values with units and raw, function switches by group and bit); with compare_to, before and after.", input: json!({ "installation": inst(), "id": { "type": "string", "description": "Opaque snapshot reference from parameter_snapshots or installation_overview in this server process and scope" }, "compare_to": { "type": "string", "description": "Another snapshot reference" }, "compare_installation": { "type": "string", "description": "Its installation (default: the same)" } }), required: &["installation", "id"], class: Class::Small, expert: false, run: inst::parameter_snapshot },
         Tool { name: "bms_history", description: "The pack's own history archive as read by the app: records with the board's clock fields, events and values.", input: json!({ "installation": inst(), "pack": pack(), "limit": limit(100, 500), "cursor": cursor() }), required: &["installation", "pack"], class: Class::Small, expert: false, run: inst::bms_history },
         Tool { name: "firmware_logs", description: "Firmware updates of the installation: place, time, kind, release, result.", input: json!({ "installation": inst(), "limit": limit(20, 100), "cursor": cursor() }), required: &["installation"], class: Class::Small, expert: false, run: inst::firmware_logs },
+        Tool { name: "firmware_state", description: "Per place what is known of its current board's firmware, each with its own time: what the app saw it run, CAN protocol, the patch a parameter read was taken under, version proof, hard stop seen, open bootloader record, last flash log; a summary, conflicts, earlier boards; the master's last read.", input: json!({ "installation": inst() }), required: &["installation"], class: Class::Small, expert: false, run: firmware::firmware_state },
         Tool { name: "cell_datasheet", description: "Cell models: the bundled database and the user's own (numbers only), capacity, voltage limits, rates, charge derating.", input: json!({ "id": { "type": "string" }, "query": { "type": "string" } }), required: &[], class: Class::Small, expert: false, run: meta::cell_datasheet },
         Tool { name: "help_topic", description: "One help page of the app (ids from help_id fields, e.g. topic.healthReport, alarm.ev1.b0).", input: json!({ "id": { "type": "string" }, "lang": lang() }), required: &["id"], class: Class::Small, expert: false, run: meta::help_topic },
         Tool { name: "sql_schema", description: "Expert: the read-only SQL views of the recording (numeric columns, scaling, helper functions, enum tables).", input: json!({}), required: &[], class: Class::Small, expert: true, run: crate::sql::schema_tool },

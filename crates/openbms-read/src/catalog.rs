@@ -158,7 +158,10 @@ impl ExtSeen {
 /// Neutral references of unlisted builds, numbered by first appearance within one result (`unlisted-<n>`): the build
 /// ID of an unknown image never leaves.
 #[derive(Default)]
-pub struct BuildRefs(Vec<(u8, [u8; 3], [u8; 2], u8, [u8; 8])>);
+pub struct BuildRefs(Vec<BuildKey>);
+
+/// format, base, patch, patch revision, build ID
+type BuildKey = (u8, [u8; 3], [u8; 2], u8, [u8; 8]);
 
 impl BuildRefs {
     pub fn of(&mut self, i: &openbms_proto::ExtInfo) -> String {

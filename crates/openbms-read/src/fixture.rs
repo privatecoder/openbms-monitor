@@ -132,6 +132,7 @@ pub const PRIVATE: &[&str] = &[
     "S03",
     "broker.example",
     "someone",
+    "1122334455667788",
 ];
 
 /// The rich fixture's installation ids and its masked serials as they must appear.
@@ -227,6 +228,21 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
         )
         .unwrap();
     }
+    // firmware evidence: the master read (with private text the parser drops), a proof, a hard stop, what the boards were
+    // seen running (one unlisted build), an owned pending record and an unowned one on the same gateway
+    m.execute_batch(&format!(
+        "INSERT INTO master_read VALUES('inst-a', '{{\"kind\":\"patched\",\"version\":\"Private Name\",\"patch\":\"1.6.8\",\"base\":\"16.06.13\",\"build_id\":\"dfec541bb319d039\",\"listed\":\"Private release\",\"marker\":\"off\",\"slaves\":2}}', 0, {base});
+         INSERT INTO patch_proof VALUES('inst-a', 0, 'SYN123456789', 'EMU1101-EXT Full 1.6.8', 'flash', {base});
+         INSERT INTO hard_stop_seen VALUES('inst-a', 0, 1, 'SYN123456789', 1, {base});
+         INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at, oem_seq, oem_source, can_code, can_at, ext_state, ext_format, base_major, base_minor,
+           base_rev, patch_major, patch_minor, patch_rev, build_id, image_flags, read_caps, ext_at, ext_seq, ext_source) VALUES
+           ('inst-a', 0, 1, 16, 6, {base}, 1, 'scan', 3, {base}, 'proven', 5, 16, 6, 13, 1, 6, 8, 'dfec541bb319d039', 254, 127, {base}, 2, 'pack_probe'),
+           ('inst-a', 1, 2, 16, 6, {base}, 1, 'scan', NULL, NULL, 'proven', 5, 16, 6, 13, 1, 6, 9, '1122334455667788', 254, 127, {base}, 2, 'Private source'),
+           ('inst-a', 1, 77, 16, 5, 1, 1, 'scan', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+         INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES
+           ('tcp:gw.example:4196', 2, '16.06.13', {base}, 'S03', 'inst-a'), ('tcp:gw.example:4196', 3, 'Private release', {base}, NULL, NULL);"
+    ))
+    .unwrap();
     for (clock, at) in [(Some((2026u16, 3u8, 9u8)), base), (None, base + 1)] {
         m.execute("INSERT INTO bms_records(installation, address, bms_serial, record, read_at) VALUES('inst-a', 0, 'SYN123456789', ?1, ?2)", rusqlite::params![archive_record(clock), at]).unwrap();
     }

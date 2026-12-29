@@ -654,6 +654,32 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "Per place what is known of its current board's firmware, each with its own time: what the app saw it run, CAN protocol, the patch a parameter read was taken under, version proof, hard stop seen, open bootloader record, last flash log; a summary, conflicts, earlier boards; the master's last read.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "firmware_state",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Cell models: the bundled database and the user's own (numbers only), capacity, voltage limits, rates, charge derating.",
       "inputSchema": {
         "additionalProperties": false,

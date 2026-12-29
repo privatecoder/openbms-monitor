@@ -269,6 +269,11 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert!(arch["records"][1].get("t").is_none());
 
     assert_eq!(m.ok("firmware_logs", json!({ "installation": "inst-a" }))["logs"].as_array().unwrap().len(), 2);
+    let fw = m.ok("firmware_state", json!({ "installation": "inst-a" }));
+    assert_eq!(fw["places"][0]["summary"]["release"], "EMU1101-EXT Full 1.6.8");
+    assert_eq!(fw["places"][1]["observed"]["ext"]["build_ref"], "unlisted-1", "an unlisted build only by reference");
+    assert_eq!(fw["places"][2]["bootloader_pending"]["board"], "current");
+    assert_eq!(fw["master"]["release"], "EMU1101-EXT Full 1.6.8");
     let ds = m.ok("cell_datasheet", json!({}));
     assert!(ds["models"].as_array().unwrap().iter().any(|x| x["id"] == "User model 1" && x["capacity"]["nominal_ah"] == 100));
     assert!(m.ok("help_topic", json!({ "id": "topic.healthReport", "lang": "de" }))["page"].is_string());
