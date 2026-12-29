@@ -4,9 +4,12 @@
 //! code (allowed dependencies are checked by `tests/deps.rs`). The app crate uses the query modules for its own
 //! commands, so the UI and the MCP server give the same numbers.
 
+pub mod catalog;
 pub mod db;
 pub mod error;
+pub mod policy;
 pub mod query;
+pub mod sanitize;
 pub mod schema;
 pub mod store;
 

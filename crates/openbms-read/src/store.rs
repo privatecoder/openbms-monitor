@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Every SQL text of this module, for the column allow-list test.
 pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIASES, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
 
-const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, id";
+const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid";
 const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone FROM boards WHERE installation = ?1
   ORDER BY address, current_at IS NULL, current_at DESC, id DESC";
 const Q_ALIASES: &str = "SELECT serial FROM serial_alias WHERE board = ?1 AND board IN (SELECT id FROM boards WHERE installation = ?2) ORDER BY id";

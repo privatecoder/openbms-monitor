@@ -273,6 +273,8 @@ pub async fn installation_merge(state: State<'_, AppState>, source: String, targ
     let done = with_store(&state, |s| s.merge(&source, &target, serde_json::to_value(&merged).unwrap_or_default(), history::now_ms())).map_err(maint::store_refusal)?;
     // the target may be connected and have taken the source's notification settings
     crate::notifications::reload(&state, &target);
+    // the source is gone; its AI access grant is never carried over to the target
+    crate::ai_access::revoke_in(state.app.get(), &source);
     Ok(done)
 }
 
@@ -318,6 +320,8 @@ pub async fn installation_delete(state: State<'_, AppState>, installation: Strin
     if let Some(app) = state.app.get() {
         crate::mqtt_source::forget(app, &installation);
     }
+    // and its AI access grant: a later import of the same id is not granted
+    crate::ai_access::revoke_in(state.app.get(), &installation);
     Ok(())
 }
 
