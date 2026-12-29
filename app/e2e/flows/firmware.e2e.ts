@@ -12,7 +12,7 @@ async function openFirmware(page: Page, sim: Sim, id: string, o: { fault?: strin
   await go(page, sim, "firmware");
 }
 async function flashRow(page: Page, sim: Sim, address: number) {
-  const name = address === 0 ? await sim.t("maint.packs.master") : await sim.t("maint.packs.pack", { address });
+  const name = address === 0 ? await sim.t("maint.packs.master") : await sim.t("maint.packs.pack", { address: String(address).padStart(2, "0") });
   const row = page.locator("li").filter({ hasText: name }).first();
   await (await button(row, sim, "maint.packs.flash")).click();
 }
@@ -38,7 +38,7 @@ test("F1 bench flash single: search, choose image, flash, new search shows the n
   await shot("searched");
   await chooseImage(page, sim, "EMU1101-EXT Full 1.6.8.ehex");
   await shot("image-chosen");
-  await page.getByRole("button", { name: await sim.key("fw.bench.flash", { address: 0 }) }).first().click();
+  await page.getByRole("button", { name: await sim.key("fw.bench.flash", { address: "00" }) }).first().click();
   await page.waitForTimeout(400);
   await shot("progress");
   await waitDone(page, sim);
@@ -175,9 +175,11 @@ test("F6 refusal: other bank → adopt master serial", async ({ page, sim, shot 
   await panelReady(page, sim);
   await shot("bank-mismatch");
   await chooseImage(page, sim, "EMU1101-EXT Full 1.6.8.ehex");
-  await flashRow(page, sim, 2);
-  await page.waitForTimeout(1200);
-  await shot("refused-other-bank");
+  // the search found another bank: every flash row is locked (maint.packs.why.otherBank) until it is resolved
+  const row = page.locator("li").filter({ hasText: await sim.t("maint.packs.pack", { address: "02" }) }).first();
+  await expect(await button(row, sim, "maint.packs.flash")).toBeDisabled();
+  await shot("locked-other-bank");
+  expect(await lastStart(sim)).toBe(0);
   expect((await sim.state()).store.pending).toEqual([]);
 });
 
@@ -215,8 +217,21 @@ test("F7 series: four Full 1.6.7 after halt → Full 1.6.8, master last", async 
   expect(s.series).toBeNull();
 });
 
-test("F7 series stops at a failure: rest not reached", async ({ page, sim, shot }) => {
-  await openFirmware(page, sim, "bank4-serials", { fault: "flash:block@30:02" });
+/** halt the master of `bank4-full167`, choose Full 1.6.8 and all four packs, confirm and start the series */
+async function haltAndStartSeries(page: Page, sim: Sim, shot: (s: string) => Promise<void>) {
+  await expect(page.getByText(await sim.key("maint.quiet.title")).first()).toBeVisible({ timeout: 20_000 });
+  await (await button(page, sim, "maint.halt")).click();
+  await panelReady(page, sim);
+  await chooseImage(page, sim, "EMU1101-EXT Full 1.6.8.ehex");
+  await (await button(page, sim, "maint.series.all")).click();
+  await page.getByRole("button", { name: await sim.key("maint.series.open", { count: 4 }) }).first().click();
+  await shot("confirmation");
+  await page.getByLabel(await sim.t("maint.series.type", { phrase: "FLASH 4 PACKS" })).fill("FLASH 4 PACKS");
+  await page.getByRole("button", { name: await sim.key("maint.series.start", { count: 4 }) }).first().click();
+}
+
+test("F7 series stops after a pack without its own String 2 (identity not confirmed): rest not reached", async ({ page, sim, shot }) => {
+  await openFirmware(page, sim, "bank4-serials");
   await panelReady(page, sim);
   await shot("panel-serial-notes");
   await chooseImage(page, sim, "EMU1101-EXT Full 1.6.8.ehex");
@@ -225,8 +240,30 @@ test("F7 series stops at a failure: rest not reached", async ({ page, sim, shot 
   await shot("confirmation-no-serial");
   await page.getByLabel(await sim.t("maint.series.type", { phrase: "FLASH 4 PACKS" })).fill("FLASH 4 PACKS");
   await page.getByRole("button", { name: await sim.key("maint.series.start", { count: 4 }) }).first().click();
-  await expect(page.getByText(await sim.key("maint.series.end.stopped")).first()).toBeVisible({ timeout: 80_000 });
+  await expect(page.getByText(await sim.key("maint.series.end.stoppedAt")).first()).toBeVisible({ timeout: 80_000 });
   await shot("stopped");
+  const s = await sim.state();
+  // 01 (blank String 2) is flashed but cannot be confirmed as the same board: the series ends after it
+  expect(s.calls.filter((c) => c === "firmware_start")).toHaveLength(1);
+  expect(s.packs[1]).toMatchObject({ firmware: "ext-full-1.6.8", state: "app" });
+  expect(s.store.pending).toEqual([]);
+  expect(s.series).toBeNull();
+});
+
+test("F7 series stops at a block failure: 01 upgraded, 02 pending at block 30, 03 and 00 untouched", async ({ page, sim, shot }) => {
+  await openFirmware(page, sim, "bank4-full167", { fault: "flash:block@30:02" });
+  await haltAndStartSeries(page, sim, shot);
+  await expect(page.getByText(await sim.key("maint.series.end.stoppedAt")).first()).toBeVisible({ timeout: 80_000 });
+  await shot("stopped");
+  const s = await sim.state();
+  expect(s.calls.filter((c) => c === "firmware_start")).toHaveLength(2);
+  expect(s.packs.map((p) => [p.address, p.firmware, p.state])).toEqual([
+    [0, "ext-full-1.6.7", "app"], [1, "ext-full-1.6.8", "app"], [2, "ext-full-1.6.7", "bootloader"], [3, "ext-full-1.6.7", "app"],
+  ]);
+  expect(s.store.pending).toHaveLength(1);
+  expect(s.store.pending[0]).toMatchObject({ pack: 2, release: "EMU1101-EXT Full 1.6.8" });
+  // the series grant is given back
+  expect(s.series).toBeNull();
 });
 
 test("F8 recovery: probe, only this board, RECOVER, result", async ({ page, sim, shot }) => {
