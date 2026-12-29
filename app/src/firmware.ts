@@ -1,6 +1,7 @@
 import type { BenchPack, BenchScan, FirmwareDone, FirmwareImage, FirmwareProgress, FlashComparison, FlashSide } from "./api";
 import { G0 } from "./access";
-import { packNo } from "./format";
+import { num, packNo } from "./format";
+import { decimals } from "./params";
 
 /** Custom images get their own phrase, so consent to one kind never covers the other. */
 export const confirmationPhrase = (address: number, custom = false) => custom ? `FLASH CUSTOM ${address}` : `FLASH ${address}`;
@@ -175,7 +176,7 @@ export function compareLines(c: FlashComparison, image: FirmwareImage | null, t:
   else if (c.params.length === 0) out.push({ key: "fw.cmp.params.same", tone: "muted" });
   else {
     out.push({ key: "fw.cmp.params.changed", vars: { n: c.params.length }, tone: "warn" });
-    for (const p of c.params) out.push({ key: "fw.cmp.params.line", vars: { a: p.before, b: p.after, unit: p.unit }, tone: "warn", param: p.index });
+    for (const p of c.params) out.push({ key: "fw.cmp.params.line", vars: { a: num(p.before, decimals(p.index)), b: num(p.after, decimals(p.index)), unit: p.unit }, tone: "warn", param: p.index });
   }
   if (c.switches) {
     if (c.switches.length === 0) out.push({ key: "fw.cmp.switches.same", tone: "muted" });

@@ -70,6 +70,9 @@ test("X4 single-pack EXT upgrade: build named, no DIP block, two-digit pack", as
   await page.waitForTimeout(5000);
   await shot("after-rescan");
   await expect(page.getByText(await sim.key("maint.done.dip"))).toHaveCount(0);
+  // the post-flash check of a single pack: only connect again, no master to release
+  await seeKey(page, sim, "fw.post.step2Single");
+  await expect(page.getByText(await sim.key("fw.post.step2"))).toHaveCount(0);
 });
 
 test("X5 series confirmation: „Master freigeben“ locked while it is open", async ({ page, sim, shot }) => {

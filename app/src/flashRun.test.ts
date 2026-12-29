@@ -130,8 +130,15 @@ describe("the post-flash check", () => {
     const id = getRun().post!.id;
     postReread(id, 1, 1, { ...read(), version: null, name: null, identity: null, comparison: null });
     expect(postRows(getRun().post!)[0]).toMatchObject({ state: "verified", silentNow: true });
+    // the answer slot shows only this read: no build of an earlier comparison
+    expect(postRows(getRun().post!)[0].row?.reread?.build).toBeNull();
+    // a port that could not be opened is no silence of the pack: said by the read, not as „keine Antwort“
+    postReread(id, 1, 1, { error: "port busy" });
+    expect(postRows(getRun().post!)[0]).toMatchObject({ state: "verified", notNow: true });
+    expect(postRows(getRun().post!)[0].silentNow).toBeUndefined();
     postReread(id, 1, 1, read());
     expect(postRows(getRun().post!)[0].silentNow).toBeUndefined();
+    expect(postRows(getRun().post!)[0].notNow).toBeUndefined();
   });
   it("a re-read's „same“ alone never verifies: the identity, the image's version and the stored proof count apart", () => {
     // no identity where one was expected

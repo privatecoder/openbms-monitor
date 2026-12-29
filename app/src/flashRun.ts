@@ -42,7 +42,7 @@ export interface PostRow {
   mismatch: string | null;
   comparison: FlashComparison | null;
   /** the latest re-read: what the pack reports now, or why it could not be read */
-  reread?: { bus: Recheck["bus"]; version: string | null; name: string | null; error?: string; at: number };
+  reread?: { bus: Recheck["bus"]; version: string | null; name: string | null; error?: string; at: number; /** the EXT build this read saw (its own comparison), never an earlier one */ build?: string | null };
 }
 /** The post-flash check of one installation and port. `roster`: every address seen there since the check began (the
  *  search before its first flash and every one after it); an address that went silent stays listed. */
@@ -173,7 +173,7 @@ export function postReread(id: number, address: number, attempt: number | null, 
   if ((old.flash?.attempt ?? null) !== attempt) return;
   const at = Date.now();
   const reread: NonNullable<PostRow["reread"]> = r.bus === undefined ? { bus: "error", version: null, name: null, error: r.error, at }
-    : { bus: r.bus, version: r.version, name: r.name, ...(r.error ? { error: r.error } : {}), at };
+    : { bus: r.bus, version: r.version, name: r.name, ...(r.error ? { error: r.error } : {}), at, build: r.bus === "quiet" ? r.comparison?.after?.build?.version ?? null : null };
   const read = r.bus === "quiet" ? r : null;
   const knows = read?.identity === "match" || read?.identity === "mismatch";
   const decided = (c: FlashComparison | null | undefined) => c?.verdict === "same" || c?.verdict === "differs";
@@ -222,7 +222,7 @@ export function listenRun(api: { onFirmwareProgress: (f: (p: FirmwareProgress) =
 export type PostState = "verified" | "changed" | "failed" | "pending" | "unconfirmed" | "untouched";
 export type PostWhy = "identity" | "data" | "evidence";
 
-export function postState(row: PostRow | null, pending: boolean): { state: PostState; why: PostWhy[]; custom?: boolean; silentNow?: boolean } {
+export function postState(row: PostRow | null, pending: boolean): { state: PostState; why: PostWhy[]; custom?: boolean; silentNow?: boolean; notNow?: boolean } {
   if (!row?.flash) return { state: pending ? "pending" : "untouched", why: [] };
   // an open bootloader record first: the board is not operational until it is settled
   if (pending) return { state: "pending", why: [] };
@@ -235,13 +235,16 @@ export function postState(row: PostRow | null, pending: boolean): { state: PostS
   // the proof is the flash's own: a read never stores a missing one
   if (row.flash.evidenceError || row.flash.proof === "absent" || row.flash.proof === "failed") why.push("evidence");
   // the latest read got no answer: what was verified stays, but it says when, and the silence shows on its own
-  const silentNow = !!row.reread && (row.reread.bus === "error" || (row.reread.bus === "quiet" && !row.reread.version));
-  return { state: why.length ? "unconfirmed" : "verified", why, ...(row.flash.image.kind === "custom" ? { custom: true } : {}), ...(silentNow ? { silentNow } : {}) };
+  // the latest read did not confirm it: what was verified stays, said as „beim Flash“; a quiet read without an answer
+  // is the pack's silence (address and wiring), anything else (port, bus, monitor) is said by the read itself
+  const silentNow = !!row.reread && row.reread.bus === "quiet" && !row.reread.version;
+  const notNow = !!row.reread && (silentNow || row.reread.bus !== "quiet");
+  return { state: why.length ? "unconfirmed" : "verified", why, ...(row.flash.image.kind === "custom" ? { custom: true } : {}), ...(silentNow ? { silentNow } : {}), ...(notNow ? { notNow } : {}) };
 }
 
 /** Every address of the check: the flashed ones and the rest of its roster, with their state. `pendingAt`: an open
  *  bootloader record at that address on the check's port. */
-export function postRows(p: PostCheck, pendingAt: (address: number) => boolean = () => false): { address: number; state: PostState; why: PostWhy[]; custom?: boolean; silentNow?: boolean; row: PostRow | null }[] {
+export function postRows(p: PostCheck, pendingAt: (address: number) => boolean = () => false): { address: number; state: PostState; why: PostWhy[]; custom?: boolean; silentNow?: boolean; notNow?: boolean; row: PostRow | null }[] {
   const addresses = union(p.roster, p.rows.map((r) => r.address));
   return addresses.map((address) => {
     const row = p.rows.find((r) => r.address === address) ?? null;
