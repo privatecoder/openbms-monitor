@@ -213,6 +213,8 @@ export interface UiFacts {
   /** maintenance: the packs picked for a flash series */
   picked?: number[];
   serialDiscoveryIncomplete?: boolean;
+  /** maintenance: the first found pack whose String 2 did not answer (the series' reason names it) */
+  serialMissing?: number | null;
   /** Parameters: the writes running now */
   writes?: Partial<Record<WriteKind, boolean>>;
   /** Parameters: a read of the parameters runs */
@@ -286,6 +288,11 @@ const inputsLock = (f: UiFacts): UiDecision | null =>
 const otherWrite = (f: UiFacts, ...own: WriteKind[]) => Object.entries(f.writes ?? {}).some(([k, on]) => on && !own.includes(k as WriteKind));
 const paramsWrite = (f: UiFacts) => !!f.writes?.params || !!f.writes?.multi;
 
+// a series needs every found pack's String 2: the pack that did not answer is named, else the search is asked for
+const seriesScanLock = (f: UiFacts): UiDecision => f.serialMissing != null
+  ? { visible: true, locked: true, reason: { key: "maint.packs.serial.unread", params: { pack: String(f.serialMissing).padStart(2, "0") } } }
+  : lock("maint.err.refused.series-needs-scan");
+
 export function decideUi(action: UiAction, f: UiFacts): UiDecision {
   const own = f.subject != null && f.subject === f.chosen;
   // the subject's connection is open (either source): its answers are recorded under it
@@ -341,14 +348,14 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     }
     case "maintenance.seriesPick":
       if (!f.available) return hide;
-      if (f.serialDiscoveryIncomplete) return lock("maint.err.refused.series-needs-scan");
+      if (f.serialDiscoveryIncomplete) return seriesScanLock(f);
       return inputsLock(f) ?? show();
     case "maintenance.seriesEndIdle":
       if (!f.available) return hide;
       return inputsLock(f) ?? show();
     case "maintenance.flashSeries":
     case "maintenance.seriesStart": {
-      if (f.serialDiscoveryIncomplete) return lock("maint.err.refused.series-needs-scan");
+      if (f.serialDiscoveryIncomplete) return seriesScanLock(f);
       if (!f.flash) return lock("lock.loading");
       if (f.flashRunning || f.flash.running) return lock("maint.packs.why.running");
       if (f.busy || f.flash.busy) return lock("maint.packs.why.busy");

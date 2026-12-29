@@ -15,6 +15,16 @@ export function imageLabel(image: FirmwareImage, t: T, known = false): string {
   return image.custom ? t("fw.customName") : image.release;
 }
 
+/** A custom image where it is confirmed: the local file name and a short digest, so two custom images are told apart.
+ *  null for a known image (its release names it). */
+export function customIdentity(image: FirmwareImage | null, path: string | null): { file: string; sha: string } | null {
+  if (!image?.custom || image.kind === "maintenance") return null;
+  return { file: path?.split(/[\\/]/).pop() || "?", sha: `${image.sha256.slice(0, 12)}…` };
+}
+
+/** The confirmation of a series counts for exactly what it was opened for: image, search, port and targets. */
+export const seriesAskKey = (sha: string | null, scan: number | null, port: string, order: number[]) => `${sha ?? ""}|${scan ?? ""}|${port}|${order.join(",")}`;
+
 /** The warning box under the image: the maintenance build is known, a custom image is not. */
 export function imageWarning(image: FirmwareImage): string | null {
   if (image.kind === "maintenance") return "fw.maintWarning";

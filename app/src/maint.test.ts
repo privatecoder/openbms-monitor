@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dipOffTick, keyParts, portKey, refusalParams, saveOffer, storedPort, withPort, packIsCanAdapter, busLine, needsQuiet, busyMessage, busyWaitStep, defaultName, endpointKey, mergeSuggestion, pickable, preselect, errorKey, flashBlocked, latestOnly, masterLine, nameCheck, notOnBus, otherBank, packPortOf, packVersion, pendingBlock, portBusy, releaseFirst, setupEndpoints, setupFields, showDone } from "./maint";
+import { dipOffTick, keyParts, portKey, refusalParams, saveOffer, storedPort, withPort, packIsCanAdapter, busLine, needsQuiet, serialMissing, serialNote, busyMessage, busyWaitStep, defaultName, endpointKey, mergeSuggestion, pickable, preselect, errorKey, flashBlocked, latestOnly, masterLine, nameCheck, notOnBus, otherBank, packPortOf, packVersion, pendingBlock, portBusy, releaseFirst, setupEndpoints, setupFields, showDone } from "./maint";
 import type { FirmwareImage, Installation, LiveStatus, MasterView, Pending } from "./api";
 
 const inst: Installation = { id: "i", name: "Bank", endpoints: [], control: { kind: "serial", path: "/dev/a" } };
@@ -159,6 +159,16 @@ describe("live status", () => {
     expect((["quiet", "no-port", "port-error", "error", "monitor"] as const).some((b) => needsQuiet(live(b)))).toBe(false);
     // a flash runs: the status line gives way to its progress
     expect(busLine(live("polling", [1]), true, tr).text).toBe("maint.live.running");
+  });
+  it("each pack row says what its serial means for a series: read again, or the series stops after it", () => {
+    const rows = [{ address: 0, state: "verified" as const }, { address: 1, state: "unread" as const }, { address: 2, state: "blank" as const }, { address: 3, state: "duplicate" as const }];
+    expect(serialNote(rows, 0)).toBeNull();
+    expect(serialNote(rows, 1)).toEqual({ key: "maint.packs.serial.unread", tone: "warn", retry: true });
+    expect(serialNote(rows, 2)?.key).toBe("maint.packs.serial.blank");
+    expect(serialNote(rows, 3)?.key).toBe("maint.packs.serial.duplicate");
+    expect(serialNote(undefined, 1)).toBeNull();
+    expect(serialMissing(rows)).toBe(1);
+    expect(serialMissing(rows.filter((r) => r.state !== "unread"))).toBeNull();
   });
   it("a quiet port while the master polls its slaves is not on the pack bus", () => {
     expect(notOnBus("quiet", master({}))).toBe(true);

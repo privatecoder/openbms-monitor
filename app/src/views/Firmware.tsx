@@ -12,7 +12,7 @@ import { InfoIcon } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
-import { benchMarkerKey, benchPick, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, flashGateKeys, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, transferSummary } from "../firmware";
+import { benchMarkerKey, benchPick, customIdentity, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, flashGateKeys, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, transferSummary } from "../firmware";
 import { chargeLine } from "../control";
 import { useWriteTexts } from "../components/ParamEdit";
 import { errorKey, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
@@ -298,6 +298,8 @@ export function Firmware({ connected, maint, onBack, onUserAction, onEditPorts, 
         )}
         {markerKey && <p className={cn("text-sm", markerKey === "fw.bench.markerOn" ? "text-ink" : "text-muted")}>{t(markerKey)}</p>}
         {chosen && image && <p className="font-medium">{t("fw.summary", { address: chosen.address, from: chosen.info.firmware_version, to: imageLabel(image, t) })}</p>}
+        {/* a custom image at the action: its file, a short digest and the port */}
+        {chosen && customIdentity(image, path) && <p className="text-sm text-alarm">{t("fw.consent", { ...customIdentity(image, path)!, port: benchPort.target })}</p>}
         <p className="text-sm text-alarm">{t("fw.risks")}</p>
         {benchPort.kind === "tcp" && <p className="text-sm text-discharge">{t("fw.tcpUntested")}</p>}
         <Button variant="primary" disabled={decideUi("firmware.benchFlash", { ...fw, target: !!chosen }).locked} title={phrase} onClick={() => void benchFlash()}>{chosen ? t("fw.bench.flash", { address: chosen.address }) : t("fw.bench.flashPick")}</Button>

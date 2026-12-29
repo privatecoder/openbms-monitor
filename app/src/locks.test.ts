@@ -150,6 +150,9 @@ describe("firmware and maintenance", () => {
     expect(s("maintenance.seriesPick", { available: true })).toBe("open");
     expect(s("maintenance.seriesPick", { available: true, serialDiscoveryIncomplete: true })).toBe("locked:maint.err.refused.series-needs-scan");
     expect(s("maintenance.seriesStart", { ready: true, serialDiscoveryIncomplete: true })).toBe("locked:maint.err.refused.series-needs-scan");
+    // a pack whose serial did not answer is named, with its address
+    const named = decideUi("maintenance.flashSeries", { source: null, chosen: "A", serialDiscoveryIncomplete: true, serialMissing: 3 });
+    expect(named.reason).toEqual({ key: "maint.packs.serial.unread", params: { pack: "03" } });
     expect(s("maintenance.seriesPick", { available: true, busy: true })).toBe("locked:lock.busy");
     expect(s("maintenance.seriesPick", { available: true, flashRunning: true })).toBe("locked:lock.flashRunning");
   });

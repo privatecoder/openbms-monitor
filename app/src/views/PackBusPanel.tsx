@@ -2,11 +2,11 @@ import { useEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { LoaderCircle, TriangleAlert } from "lucide-react";
 import { api, type DeviceInfo, type FirmwareDone, type FirmwareImage, type LiveStatus, type MasterView, type PackScan } from "../api";
-import { flashOutcome, imageLabel, seriesPhrase } from "../firmware";
+import { customIdentity, flashOutcome, imageLabel, seriesAskKey, seriesPhrase } from "../firmware";
 import { judge, seriesOrder, seriesRowText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
 import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
-import { seriesOpen, busLine, needsQuiet, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, storedPort, type Tone } from "../maint";
+import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, storedPort, type Tone } from "../maint";
 import type { Maint } from "../maintStore";
 import { Button } from "../components/ui/button";
 import { InfoIcon } from "../help";
@@ -217,7 +217,13 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const chosen = picked.filter((a) => answering.some(([x]) => x === a));
   const order = seriesOrder(chosen);
   const phrase = seriesPhrase(order.length, image?.custom);
-  const seriesFacts: UiFacts = { ...facts, picked: chosen, available: answering.length >= 2, serialDiscoveryIncomplete: scan?.series_scan == null, flash: { image, quiet, busy, running, address: 0, master: flashMaster, pending: maint.alerts.pending, port } };
+  // the confirmation counts for the image, search, port and targets it was opened for: any change closes it
+  const askKey = seriesAskKey(image?.sha256 ?? null, scan?.series_scan ?? null, port, order);
+  const askedFor = useRef(askKey);
+  useEffect(() => { if (askedFor.current !== askKey) { setAsk(false); setTyped(""); } }, [askKey]);
+  const consent = customIdentity(image, imagePath);
+  const portLabel = port ? keyParts(port)?.target ?? port : "";
+  const seriesFacts: UiFacts = { ...facts, picked: chosen, available: answering.length >= 2, serialDiscoveryIncomplete: scan?.series_scan == null, serialMissing: serialMissing(scan?.serials), flash: { image, quiet, busy, running, address: 0, master: flashMaster, pending: maint.alerts.pending, port } };
   const pick = decideUi("maintenance.seriesPick", seriesFacts);
   const packName = (a: number) => (a === 0 ? t("maint.packs.master") : t("maint.packs.pack", { address: a }));
   const toggle = (a: number) => { setAsk(false); setPicked((p) => (p.includes(a) ? p.filter((x) => x !== a) : [...p, a])); };
@@ -320,6 +326,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
           <p className="text-muted">{t("maint.packs.inverter")}</p>
           {keyParts(port)?.kind === "tcp" && <p className="text-discharge">{t("fw.tcpUntested")}</p>}
           {imagePicker}
+          {/* a custom image is named where it is confirmed: its file, a short digest and the port */}
+          {consent && <p className="text-alarm">{t("fw.consent", { ...consent, port: portLabel })}</p>}
           {bank && bank.state !== "none" && (
             bank.state === "mismatch" ? (
               <div className="space-y-1 text-alarm">
@@ -354,6 +362,13 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
                   </div>
                   {d && image && <RowSocNote port={port} address={a} disabled={decideUi("firmware.readTarget", { ...facts, port: !!port }).locked} />}
                   {pending && <p className="text-alarm">{t("maint.packs.pending", { pack: a })}</p>}
+                  {(() => {
+                    const sn = d ? serialNote(scan?.serials, a) : null;
+                    return sn && (
+                      <p className={cn("flex flex-wrap items-center gap-2", toneClass[sn.tone])}>{t(sn.key, { pack: String(a).padStart(2, "0") })}
+                        {sn.retry && <Button variant="ghost" size="sm" {...may("maintenance.rescan")} onClick={() => { onUserAction(); void doScan(inst?.id ?? null, port); }}>{t("maint.packs.serial.retry")}</Button>}</p>
+                    );
+                  })()}
                   {a === 0 && cPrime && <p className="text-discharge">{t("maint.packs.cPrime")}</p>}
                 </li>
               );
@@ -364,7 +379,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="ghost" size="sm" {...lockProps(pick, t)} onClick={() => { setAsk(false); setPicked(answering.map(([a]) => a)); }}>{t("maint.series.all")}</Button>
               <Button variant="ghost" size="sm" {...lockProps(pick, t)} onClick={() => { setAsk(false); setPicked([]); }}>{t("maint.series.none")}</Button>
-              <Button variant="secondary" size="sm" {...lockProps(decideUi("maintenance.flashSeries", seriesFacts), t)} onClick={() => { setAsk(true); setTyped(""); }}>{t("maint.series.open", { count: chosen.length })}</Button>
+              <Button variant="secondary" size="sm" {...lockProps(decideUi("maintenance.flashSeries", seriesFacts), t)} onClick={() => { askedFor.current = askKey; setAsk(true); setTyped(""); }}>{t("maint.series.open", { count: chosen.length })}</Button>
               <InfoIcon id="topic.maintenance" />
             </div>
           )}
@@ -378,6 +393,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
                   return <li key={a}>{t("maint.series.line", { name: packName(a), from: v ?? "?", to: imageLabel(image, t) })}</li>;
                 })}
               </ol>
+              {consent && <p className="text-alarm">{t("fw.consent", { ...consent, port: portLabel })}</p>}
               <p className="text-muted">{t("maint.series.rules")}</p>
               {/* a board without a String 2 of its own cannot be confirmed after its flash: the series stops after it */}
               {(() => { const ns = order.filter((a) => scan?.no_serial?.includes(a)); return ns.length > 0 && <p className="text-discharge">{t("maint.series.noSerial", { list: ns.map(packName).join(", ") })}</p>; })()}

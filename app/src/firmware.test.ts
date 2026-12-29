@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { benchMarkerKey, benchPick, flashOutcome, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
+import { benchMarkerKey, benchPick, customIdentity, flashOutcome, seriesAskKey, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
 import type { BenchPack, FirmwareImage, FlashComparison, FlashSide } from "./api";
 import i18n from "./i18n";
 
@@ -239,5 +239,23 @@ describe("recovery on the bench port", () => {
     expect(pendingAfterText({ recovery: true, recovered_at: null }, { address: 0, recovery: true }, t)).toBe("fw.rec.pendingUnknown");
     expect(pendingAfterText({ recovery: true, recovered_at: 4 }, { address: 0, recovery: true }, t)).toBe('fw.pendingAfter{"pack":4}');
     expect(pendingAfterText({ recovery: false, recovered_at: null }, { address: 0 }, t)).toBe('fw.pendingAfter{"pack":0}');
+  });
+});
+
+describe("consent to a custom image", () => {
+  it("names the file and a short digest; a known image stays short", () => {
+    const custom = { ...image, kind: "custom" as const, custom: true, sha256: "0123456789abcdef0123" };
+    expect(customIdentity(custom, "/some/where/build-a.ehex")).toEqual({ file: "build-a.ehex", sha: "0123456789ab…" });
+    expect(customIdentity(custom, "C:\\fw\\build-b.ehex")?.file).toBe("build-b.ehex");
+    expect(customIdentity(image, "/x/16.06.13.ehex")).toBeNull();
+    expect(customIdentity({ ...image, kind: "maintenance", custom: true }, "/x/ext.ehex")).toBeNull();
+  });
+  it("a series confirmation is bound to image, search, port and targets", () => {
+    const k = seriesAskKey("aa", 4, "serial:/dev/x", [1, 2, 0]);
+    expect(seriesAskKey("bb", 4, "serial:/dev/x", [1, 2, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 5, "serial:/dev/x", [1, 2, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 4, "serial:/dev/y", [1, 2, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 4, "serial:/dev/x", [1, 0])).not.toBe(k);
+    expect(seriesAskKey("aa", 4, "serial:/dev/x", [1, 2, 0])).toBe(k);
   });
 });

@@ -802,6 +802,30 @@ pub struct PackScan {
     no_serial: Vec<u8>,
     /// Identifies the complete address and serial discovery kept by the backend for a series.
     series_scan: Option<u64>,
+    /// each found pack's String 2 as a series needs it (`serial_states`); empty when the serials were not read
+    serials: Vec<SerialRow>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct SerialRow {
+    pub address: u8,
+    /// "verified" (its own, unique among the found) | "blank" (none or a placeholder) | "duplicate" (shared with another
+    /// found pack) | "unread" (no answer, or the search stopped before it: a retry may read it)
+    pub state: &'static str,
+}
+
+/// The String 2 state of every found pack: a missed read is never taken for a blank one (it could hide a duplicate).
+pub fn serial_states(found: &[u8], read: &[(u8, Option<String>)], unread: &[u8]) -> Vec<SerialRow> {
+    found.iter().map(|&address| {
+        let state = match read.iter().find(|(a, _)| *a == address) {
+            _ if unread.contains(&address) => "unread",
+            None => "unread",
+            Some((_, None)) => "blank",
+            Some((_, Some(s))) if read.iter().filter(|(_, o)| o.as_deref() == Some(s.as_str())).count() > 1 => "duplicate",
+            Some(_) => "verified",
+        };
+        SerialRow { address, state }
+    }).collect()
 }
 
 /// Addresses 0–15 until `cancel` is set: checked before each address, so a cancelled search ends after the one
@@ -825,7 +849,7 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
     let _a = begin_action(&state, "scan");
     let scan_id = crate::firmware::start_series_scan();
     if state.scan_cancel.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        return Ok(PackScan { packs: vec![], bank: BankView { state: "none", serial: None }, cleared: vec![], cancelled: true, identities: vec![], no_serial: vec![], series_scan: None });
+        return Ok(PackScan { packs: vec![], bank: BankView { state: "none", serial: None }, cleared: vec![], cancelled: true, identities: vec![], no_serial: vec![], series_scan: None, serials: vec![] });
     }
     let inst = installation.as_deref().map(|id| self::installation(&state, id)).transpose()?;
     let mut link = open_pack_for(&state, &app, &key)?;
@@ -846,14 +870,18 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
     // a CAN version belongs to a pack only by its board: String 2 read fresh on the pack bus (canonical, unique among the
     // found) equals the one read fresh over the CAN socket; „Abbrechen“ is checked before every read
     let mut bus_read = vec![];
-    let mut serials_answered = true;
+    let mut unread: Vec<u8> = vec![];
     let mut stopped = inst.is_some() && !cancelled
         && probe_until_cancel::<_, ()>(&found, &state.scan_cancel, &mut bus_read, |a| {
             let (answered, serial) = discovered_serial(link.bms_serial_canonical(a).ok());
-            serials_answered &= answered;
+            if !answered {
+                unread.push(a);
+            }
             Ok(serial)
         }).unwrap_or(false);
-    let read_all = !cancelled && !stopped && serials_answered && bus_read.len() == found.len();
+    let read_all = !cancelled && !stopped && unread.is_empty() && bus_read.len() == found.len();
+    // per pack, for the panel's rows: which one to read again, which one stops a series after it
+    let serials = if inst.is_some() { serial_states(&found, &bus_read, &unread) } else { vec![] };
     let bus_serials = unique_serials(bus_read.clone());
     let no_serial: Vec<u8> = if read_all { found.iter().copied().filter(|a| !bus_serials.iter().any(|(b, _)| b == a)).collect() } else { vec![] };
     // each found pack's own 64/03 on this quiet pack bus (EMU1101-EXT answers at its address there, also right after a
@@ -884,7 +912,7 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
         crate::firmware::complete_series_scan(&i.id, &key, bus_read);
         scan_id
     });
-    Ok(PackScan { packs, bank, cleared, cancelled, identities, no_serial, series_scan })
+    Ok(PackScan { packs, bank, cleared, cancelled, identities, no_serial, series_scan, serials })
 }
 
 /// String 2 of a pack on the pack bus as a board identity (canonical raw bytes, a real value), or None.
@@ -1606,6 +1634,15 @@ mod tests {
         // a monitor on the same network gateway is stopped like one on the same USB port
         assert!(must_stop_monitor(Some(&can("tcp:192.0.2.5:4196")), "tcp:192.0.2.5:4196"));
         assert!(!must_stop_monitor(Some(&can("tcp:192.0.2.5:4196")), "tcp:192.0.2.6:4196"));
+    }
+
+    #[test]
+    fn each_found_pack_says_whether_its_serial_was_read_blank_shared_or_its_own() {
+        let read = vec![(0, Some("SYN-A".to_string())), (1, None), (2, Some("SYN-B".into())), (3, Some("SYN-B".into())), (4, None)];
+        let rows = serial_states(&[0, 1, 2, 3, 4, 5], &read, &[4]);
+        let states: Vec<_> = rows.iter().map(|r| (r.address, r.state)).collect();
+        // 4 did not answer (not blank), 5 was not reached (the search stopped)
+        assert_eq!(states, vec![(0, "verified"), (1, "blank"), (2, "duplicate"), (3, "duplicate"), (4, "unread"), (5, "unread")]);
     }
 
     #[test]

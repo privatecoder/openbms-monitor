@@ -275,6 +275,12 @@ const resources = {
           flash: "Prüfen & flashen",
           pending: "Pack {{pack}} hängt eventuell im Bootloader. Ein normales Update braucht eine Antwort der Anwendung; ohne sie hilft „Platine flashen“ → „Bootloader-Wiederherstellung“ (genau eine Platine am Bus).",
           cPrime: "Das gewählte Image hat keine Wartungsfunktion: erst am Master DIP 5–8 auf OFF stellen, dann unten „Master freigeben“, dann „Prüfen & flashen“. Danach DIP 5–8 zurückstellen.",
+          serial: {
+            unread: "Pack {{pack}} · Seriennummer fehlt. Erneut abfragen oder einzeln flashen.",
+            blank: "Keine eigene Seriennummer · eine Serie stoppt nach diesem Pack.",
+            duplicate: "Seriennummer doppelt · eine Serie stoppt nach diesem Pack.",
+            retry: "Erneut abfragen",
+          },
           why: {
             running: "Ein Update läuft.", image: "Zuerst eine .ehex-Datei wählen.", busy: "Eine andere Aktion läuft.",
             quiet: "Der Bus ist nicht ruhig.", releaseFirst: "Erst „Master freigeben“ (DIP 5–8 vorher auf OFF).",
@@ -285,7 +291,7 @@ const resources = {
           open_one: "Ausgewählte flashen ({{count}} Pack)", open_other: "Ausgewählte flashen ({{count}} Packs)",
           confirm: "{{count}} Packs nacheinander mit {{image}} flashen:",
           line: "{{name}}: {{from}} → {{to}}",
-          rules: "Erst die Slaves nach Adresse, der Master zuletzt. Jedes Pack wird direkt davor wie beim einzelnen Flashen geprüft (ruhiger Bus, richtige Anlage, gespeicherte Platine, Marker) und danach verglichen. Das nächste Pack kommt erst, wenn das vorige sauber mit der neuen Firmware antwortet; jeder Fehler stoppt die Serie, ohne Wiederholung. „Abbrechen“ wirkt vor dem nächsten Pack, nie während eines Updates.",
+          rules: "Slaves zuerst, Master zuletzt. Jedes Pack wird vor und nach dem Flash geprüft. Bei Fehler stoppt die Serie. Abbrechen wirkt vor dem nächsten Pack.",
         noSerial: "Ohne eigene BMS-Seriennummer (leer, Platzhalter oder doppelt): {{list}}. Nach dem Flash eines solchen Packs lässt sich nicht bestätigen, dass dieselbe Platine zurück ist; die Serie hält danach an. Erst unter Parameter → Seriennummern eindeutige Nummern setzen oder diese Packs einzeln flashen.",
           type: "Zur Bestätigung eintippen: {{phrase}}",
           start: "Serie starten ({{count}} Packs)", back: "Zurück",
@@ -444,7 +450,8 @@ const resources = {
         needsCustom: "Diese Datei ist keine freigegebene Original-Firmware ({{release}}). Zum Verwenden „Eigene Firmware zulassen“ einschalten; die gewählte Datei wird dann übernommen.",
         allowCustom: "Eigene Firmware zulassen", customName: "eigene Firmware", maintName: "{{release}}", maintKnown: "{{release}} (bekannte Prüfsumme)",
         maintWarning: "Gepatchte Firmware dieses Projekts (bekannte Prüfsumme), keine Original-Firmware des Herstellers.",
-        customWarning: "Dieser App-Version unbekannte Firmware: Diese Prüfsumme gehört weder zu einer bekannten Original-Version noch zu einem EMU1101-EXT-Build, den diese App-Version kennt; ein neuerer Build braucht womöglich eine neuere App-Version. Die App prüft nur Format und Kopfdaten, nicht den Inhalt. Antwortet die neue Firmware am RS485-1/2-Bus nicht mit 19200 Baud, schlägt die Kontrolle danach fehl.",
+        customWarning: "Unbekannte Prüfsumme. Nur Format und Kopfdaten geprüft. Quelle und Datei prüfen. Nachkontrolle erfordert RS485-1/2 mit 19200 Baud.",
+        consent: "Eigene Firmware: {{file}} · {{sha}} an {{port}}",
         mismatch: "Übertragung abgeschlossen. Das Pack meldet {{v}}. Gewählt war {{image}}. Bitte Image und Pack prüfen.",
         outcome: {
           differs: "Übertragung abgeschlossen, aber das Pack weicht ab (Vergleich unten). Erst prüfen, dann weiter.",
@@ -493,7 +500,7 @@ const resources = {
         tab: { bus: "RS485-1/2-Bus", bench: "Platine flashen" },
         rec: {
           title: "Bootloader-Wiederherstellung",
-          hint: "Für eine Platine ohne lauffähige Firmware, deren Bootloader schon wartet (etwa nach einem abgebrochenen Update): Sie antwortet auf keine Suche. Der Bootloader kennt keine Pack-Adresse, deshalb darf nur diese eine Platine am Anschluss hängen. Die App sendet keinen Neustart und liest vorher nichts; Parameter und Ladezustand von vorher sind nicht prüfbar.",
+          hint: "Nur eine Platine anschließen. Der Bootloader kennt keine Adresse. Nur bei wartendem Bootloader starten. Kein Neustart, kein Vorher-Vergleich von Parametern oder Ladezustand.",
           probe: "Bootloader prüfen", probing: "Prüfe …",
           found: "Bootloader antwortet · 256 Byte. Identität und Werte von vorher sind nicht lesbar.",
           oneBoard: "Genau diese eine Platine hängt am Anschluss (sonst würden alle wartenden Platinen gelöscht).",
@@ -1649,6 +1656,12 @@ const resources = {
           flash: "Check & flash",
           pending: "Pack {{pack}} may hang in its bootloader. A normal update needs an answer of the application; without one, use “Flash a board” → “Bootloader recovery” (exactly one board on the bus).",
           cPrime: "The chosen image has no maintenance functions: first set DIP 5–8 of the master OFF, then “Release master” below, then “Check & flash”. Afterwards set DIP 5–8 back.",
+          serial: {
+            unread: "Pack {{pack}} · serial number missing. Ask again or flash it alone.",
+            blank: "No serial number of its own · a series stops after this pack.",
+            duplicate: "Serial number shared · a series stops after this pack.",
+            retry: "Ask again",
+          },
           why: {
             running: "An update is running.", image: "Choose a .ehex file first.", busy: "Another action is running.",
             quiet: "The bus is not quiet.", releaseFirst: "First “Release master” (DIP 5–8 OFF before).",
@@ -1659,7 +1672,7 @@ const resources = {
           open_one: "Flash selected ({{count}} pack)", open_other: "Flash selected ({{count}} packs)",
           confirm: "Flash {{count}} packs one after another with {{image}}:",
           line: "{{name}}: {{from}} → {{to}}",
-          rules: "The slaves by address first, the master last. Each pack is checked right before like a single flash (quiet bus, right installation, stored board, marker) and compared afterwards. The next pack starts only once the previous one answers cleanly with the new firmware; any failure stops the series, without a retry. “Cancel” acts before the next pack, never during an update.",
+          rules: "Slaves first, master last. Each pack is checked before and after its flash. A failure stops the series. Cancel acts before the next pack.",
         noSerial: "Without a BMS serial of its own (empty, placeholder or shared): {{list}}. After such a pack's flash the app cannot confirm the same board is back; the series stops after it. Set unique numbers under Parameters → Serial numbers first, or flash these packs one by one.",
           type: "Type to confirm: {{phrase}}",
           start: "Start series ({{count}} packs)", back: "Back",
@@ -1818,7 +1831,8 @@ const resources = {
         needsCustom: "This file is not an allowlisted original firmware ({{release}}). To use it, switch on “Allow custom firmware”; the chosen file is then taken over.",
         allowCustom: "Allow custom firmware", customName: "custom firmware", maintName: "{{release}}", maintKnown: "{{release}} (known checksum)",
         maintWarning: "The project's patched firmware (known checksum), not the vendor's original firmware.",
-        customWarning: "Firmware not known to this app version: this checksum belongs neither to a known original version nor to an EMU1101-EXT build this app version knows; a newer build may need a newer app version. The app checks only format and header, not the content. If the new firmware does not answer on the RS485-1/2 bus at 19200 baud, the check afterwards fails.",
+        customWarning: "Unknown checksum. Only format and header checked. Check the source and the file. The post-flash check needs RS485-1/2 at 19200 baud.",
+        consent: "Custom firmware: {{file}} · {{sha}} on {{port}}",
         mismatch: "Transfer complete. The pack reports {{v}}. The selected image was {{image}}. Check the image and the pack.",
         outcome: {
           differs: "Transfer complete, but the pack differs (comparison below). Check before going on.",
@@ -1867,7 +1881,7 @@ const resources = {
         tab: { bus: "RS485-1/2 bus", bench: "Flash a board" },
         rec: {
           title: "Bootloader recovery",
-          hint: "For a board without a working firmware whose bootloader already waits (after an interrupted update, for example): it answers no search. The bootloader has no pack address, so only this one board may be on the port. The app sends no restart and reads nothing first; the parameters and charge of before cannot be checked.",
+          hint: "Connect only one board. The bootloader has no address. Start only while the bootloader waits. No restart, no before comparison of parameters or charge.",
           probe: "Check bootloader", probing: "Checking …",
           found: "Bootloader answers · 256 bytes. Identity and values of before cannot be read.",
           oneBoard: "Exactly this one board is on the port (otherwise every waiting board would be erased).",
