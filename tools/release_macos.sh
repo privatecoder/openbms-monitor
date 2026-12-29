@@ -30,7 +30,8 @@ inputs="app crates data help tools Cargo.toml Cargo.lock"
 # nothing changed, staged or untracked among the build inputs: the signed app is exactly the commit
 clean() {
   local changes
-  git diff --quiet && git diff --cached --quiet || fail "uncommitted or staged changes in tracked files"
+  # shellcheck disable=SC2086
+  git diff --quiet -- $inputs && git diff --cached --quiet -- $inputs || fail "uncommitted or staged changes among the build inputs"
   # shellcheck disable=SC2086
   changes="$(git status --porcelain --untracked-files=all -- $inputs)" || fail "cannot check build inputs"
   [ -z "$changes" ] || fail "untracked files among the build inputs"
