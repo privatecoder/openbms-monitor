@@ -129,6 +129,14 @@ export class World {
   delay(p: SimPack | undefined, base = 60): number {
     return p && (p.answers === "slow" || this.faults.has("pack:slow", p.address)) ? 1400 : base;
   }
+  /** a master polling its slaves never answers on RS485-1/2 (`topic.buses`, the catalog's „reliable only without a
+   *  polling master“): parameter requests to it there go unanswered */
+  pollingMaster(key: string, p: SimPack): boolean {
+    return this.port(key)?.bus === "pack" && p.address === 0 && this.masterPolls(this.packsOn(key)).length > 0;
+  }
+  /** the board's binary service on the CAN socket (`uart1_id`): an image with an identity (EXT, MAINT 1.6, an unlisted
+   *  patch); an original image never answers it */
+  binaryService(p: SimPack): boolean { return p.state === "app" && identity(p.firmware).info !== null; }
   /** a pack that answers only at 9600 on RS485-1/2 */
   only9600(p: SimPack) { return p.firmware === "oem-9600"; }
 

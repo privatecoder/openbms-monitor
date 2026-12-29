@@ -5,7 +5,7 @@ import { check, effectiveFor } from "../../fullDetect";
 import { CAP } from "../../access";
 import { CAN_PROTOCOLS } from "../../calibration";
 import type { SimPack } from "../pack";
-import { bound, checkTarget, writeName, writeParameters } from "../params";
+import { bound, setSerial, uart1Refusal, writeName, writeParameters } from "../params";
 import { busVoltage, currents, statusOf, telemetryOf } from "../telemetry";
 import type { World } from "../world";
 import { sameLink } from "./connection";
@@ -19,7 +19,8 @@ async function packAt(w: World, address: number, ms = 150): Promise<SimPack> {
   if (!l) throw "not connected";
   const p = w.packsOn(l.key).get(address);
   await w.clock.sleep(w.delay(p, ms));
-  if (!w.answers(p) || (l.bus === "pack" && w.only9600(p))) throw timeout(w);
+  // a master polling its slaves stays silent on RS485-1/2
+  if (!w.answers(p) || (l.bus === "pack" && (w.only9600(p) || w.pollingMaster(l.key, p)))) throw timeout(w);
   return p;
 }
 const uart1 = (error: string, more: Record<string, unknown> = {}) => JSON.stringify({ kind: "uart1", error, ...more });
@@ -51,7 +52,11 @@ async function fdPack(w: World, address: number, gen: number, cap = CAP.full_det
 
 export const params: Handlers = {
   parameters: async (w, a) => {
-    const p = await packAt(w, a.address, 250);
+    const can = w.link?.bus === "can";
+    // the CAN socket reads parameters only over the binary service (`uart1_id::read`); an original image never
+    // answers it, its telemetry still comes
+    const p = await packAt(w, a.address, 250).catch((e) => { throw can ? uart1("no-answer") : e; });
+    if (can && !w.binaryService(p)) throw uart1("no-answer");
     const l = w.link!;
     const read = p.parameters();
     const inst = w.store.find(l.installation);
@@ -66,14 +71,7 @@ export const params: Handlers = {
     return { last_written: h?.at ?? null, previous: h?.previous ?? null };
   },
   write_name: (w, a) => writeName(w, { address: a.address, installation: a.installation, expected: a.expected, name: a.name }),
-  set_serial: async (w, a) => {
-    bound(w, a.installation);
-    const { pack } = checkTarget(w, a.address);
-    await w.clock.sleep(250);
-    const text = String(a.text).trim();
-    if (a.which === "bms") pack.bms = text; else pack.battery = text;
-    return written({ value: { kind: "set", value: text, truncated: false }, read_error: null, master_updated: [], master_unchecked: false, board_unchecked: false });
-  },
+  set_serial: async (w, a) => setSerial(w, a.address, a.installation, a.which, String(a.text)),
   bank_mark_gone: () => true,
   save_parameters: (_w, a) => `/sim/parameters/${a.name}`,
   reveal_parameters: () => {},
@@ -174,9 +172,15 @@ export const params: Handlers = {
       serial: p.bms, limits, group0: p.group0, violations: check(p.fd, limits) };
   },
   full_detect_write: async (w, a): Promise<FdSaved> => {
-    bound(w, a.installation);
+    // `write_command`: a value read on an earlier connection is never written
+    if (!w.link || w.link.gen !== a.gen) throw uart1("fd-stale");
+    const l = bound(w, a.installation);
     const p = await fdPack(w, a.address, a.gen);
-    if (p.bms !== a.expected) throw uart1("fd-stale");
+    // `expected_board`: the installation's current board here is the one the value was read from; the pack's fresh
+    // String 2 must be that board (`Expected::Board`, `write_session_uart0`)
+    const stored = w.store.current(w.store.get(l.installation!), a.address);
+    if (!stored) throw uart1Refusal("no-board");
+    if (stored.bms_serial !== a.expected || p.bms !== a.expected) throw uart1Refusal("board-changed");
     if (p.build!.build_id !== a.buildId) throw uart1("fd-build-changed");
     const limits = limitsOf(p);
     const v = check(a.setting, limits);
