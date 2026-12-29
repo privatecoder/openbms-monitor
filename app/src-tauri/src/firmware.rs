@@ -1297,7 +1297,7 @@ pub(crate) mod sim_rules {
     }
 
     /// The key and, for a mismatch, what the board reports.
-    pub fn image_result(info: &ImageInfo, reported: &str, found: &crate::marker::Found) -> (&'static str, Option<String>) {
+    pub fn image_result(info: &ImageInfo, reported: Option<&str>, found: &crate::marker::Found) -> (&'static str, Option<String>) {
         match super::image_result(info, reported, found) {
             ImageResult::Mismatch(s) => ("mismatch", Some(s)),
             r => (r.key(), None),

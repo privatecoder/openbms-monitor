@@ -347,7 +347,7 @@ fn rules(infos: &[(String, Option<firmware::ImageInfo>)]) -> Value {
     };
     let mut cases = vec![];
     for (file, info) in &usable {
-        for rep in ["16.06", "16.07"] {
+        for rep in [Some("16.06"), Some("16.07"), None] {
             for (after, kind) in [(Some("ext-full-1.6.8"), "patched"), (Some("ext-light-1.5.7"), "patched"), (Some("maint-1.6"), "no-uart0"), (Some("ext-unlisted"), "patched"), (None, "unknown"), (None, "unknown-patch")] {
                 let (key, mismatch) = sim_rules::image_result(info, rep, &found_of(after, kind));
                 cases.push((json!([file, rep, after, kind]), json!({ "result": key, "mismatch": mismatch })));
