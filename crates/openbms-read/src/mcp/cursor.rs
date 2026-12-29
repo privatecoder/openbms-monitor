@@ -1,10 +1,44 @@
-//! Keyset cursors: opaque hex of a small JSON object that binds the tool, the installation, the scope fingerprint, a
-//! hash of the filters and order, the last key and a high-water mark. A continuation re-checks all of them; rows beyond
-//! the high-water mark are not returned (a new query sees them).
+//! Keyset cursors bind the tool, the installation, the scope fingerprint, a hash of the filters and order, the last key
+//! and a high-water mark. A continuation re-checks all of them; rows beyond the high-water mark are not returned (a new
+//! query sees them).
+//!
+//! A cursor is sealed with this process's secret keys: its JSON is masked with a keyed keystream and tagged, so the row
+//! ids inside (shared by all installations) cannot be read, and a forged or edited cursor is refused. A cursor of an
+//! earlier server process is refused too (start the query again).
 
 use crate::error::{Fail, Res};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
+
+/// Two independent keyed hashers (random keys per process): one for the keystream, one for the tag.
+fn keys() -> &'static (std::collections::hash_map::RandomState, std::collections::hash_map::RandomState) {
+    static K: OnceLock<(std::collections::hash_map::RandomState, std::collections::hash_map::RandomState)> = OnceLock::new();
+    K.get_or_init(|| (Default::default(), Default::default()))
+}
+
+fn prf(k: &std::collections::hash_map::RandomState, parts: &[&[u8]]) -> u64 {
+    let mut h = k.build_hasher();
+    for p in parts {
+        h.write_usize(p.len());
+        h.write(p);
+    }
+    h.finish()
+}
+
+fn mask(nonce: &[u8], data: &mut [u8]) {
+    for (i, chunk) in data.chunks_mut(8).enumerate() {
+        let ks = prf(&keys().0, &[nonce, &(i as u64).to_le_bytes()]).to_le_bytes();
+        for (b, k) in chunk.iter_mut().zip(ks) {
+            *b ^= k;
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Cursor {
@@ -18,17 +52,31 @@ pub struct Cursor {
 }
 
 impl Cursor {
+    /// nonce (8) ‖ masked JSON ‖ tag (8), as hex.
     pub fn encode(&self) -> String {
-        serde_json::to_vec(self).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect()
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = prf(&keys().1, &[b"nonce", &n.to_le_bytes()]).to_le_bytes();
+        let mut body = serde_json::to_vec(self).unwrap_or_default();
+        mask(&nonce, &mut body);
+        let tag = prf(&keys().1, &[&nonce, &body]).to_le_bytes();
+        hex(&[&nonce[..], &body, &tag].concat())
     }
 
     pub fn decode(s: &str) -> Res<Cursor> {
         let bad = || Fail::arg("cursor");
-        if !s.is_ascii() || !s.len().is_multiple_of(2) || s.len() > 2048 {
+        if !s.is_ascii() || !s.len().is_multiple_of(2) || s.len() > 2048 || s.len() < 34 {
             return Err(bad());
         }
-        let bytes: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect();
-        serde_json::from_slice(&bytes.ok_or_else(bad)?).map_err(|_| bad())
+        let bytes: Vec<u8> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect::<Option<_>>().ok_or_else(bad)?;
+        let (nonce, rest) = bytes.split_at(8);
+        let (body, tag) = rest.split_at(rest.len() - 8);
+        if prf(&keys().1, &[nonce, body]).to_le_bytes() != tag {
+            return Err(bad());
+        }
+        let mut body = body.to_vec();
+        mask(nonce, &mut body);
+        serde_json::from_slice(&body).map_err(|_| bad())
     }
 
     /// The cursor of a continued call, checked against this call: same tool, installation, scope and filters, and a key
@@ -100,11 +148,18 @@ mod tests {
     fn a_cursor_is_bound_to_its_call() {
         let c = Cursor { tool: "events".into(), inst: "a".into(), scope: 7, filter: 9, key: vec![1, 2], hwm: 3 };
         let s = c.encode();
-        assert_eq!(Cursor::resume(Some(&s), "events", "a", 7, 9, 2..=2).unwrap(), Some(c));
+        assert_eq!(Cursor::resume(Some(&s), "events", "a", 7, 9, 2..=2).unwrap(), Some(c.clone()));
         assert_eq!(Cursor::resume(Some(&s), "events", "b", 7, 9, 2..=2).unwrap_err().code, Code::InvalidArgument);
         assert_eq!(Cursor::resume(Some(&s), "events", "a", 7, 1, 2..=2).unwrap_err().code, Code::InvalidArgument);
         assert_eq!(Cursor::resume(Some(&s), "events", "a", 8, 9, 2..=2).unwrap_err().code, Code::UnknownInstallation, "scope narrowed");
         assert_eq!(Cursor::resume(Some("zz"), "events", "a", 7, 9, 2..=2).unwrap_err().code, Code::InvalidArgument);
+        // sealed: the ids inside are not readable and one changed byte is refused
+        assert!(!s.contains(&hex(b"events")));
+        let mut flipped = s.clone().into_bytes();
+        flipped[20] = if flipped[20] == b'0' { b'1' } else { b'0' };
+        assert_eq!(Cursor::decode(std::str::from_utf8(&flipped).unwrap()).unwrap_err().field, Some("cursor"));
+        let plain = hex(&serde_json::to_vec(&c).unwrap());
+        assert!(Cursor::decode(&plain).is_err(), "an unsealed cursor is refused");
         assert_eq!(Cursor::resume(None, "events", "a", 7, 9, 2..=2).unwrap(), None);
         // a key of the wrong shape is a field error, never a panic later
         assert_eq!(Cursor::resume(Some(&s), "events", "a", 7, 9, 1..=1).unwrap_err().field, Some("cursor"));
