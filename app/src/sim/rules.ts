@@ -31,13 +31,15 @@ export function imageAnswered(kind: string, build: [string, boolean] | null, aft
 }
 
 export type ImageResult = { kind: "match" } | { kind: "unchecked" } | { kind: "mismatch"; reported: string };
-/** `firmware::image_result`: `after` the identity reported after the flash (version name and build id) */
-export function imageResult(image: Pick<FirmwareImage, "kind" | "release" | "base">, build: [string, boolean] | null, reported: string, after: { version: string; build_id: string } | null, other: boolean): ImageResult {
+/** `firmware::image_result`: `reported` the 0x51 version after the flash (null: no answer), `after` the identity
+ *  reported (version name and build id); a missing 0x51 leaves the version open but keeps a 64/03 contradiction */
+export function imageResult(image: Pick<FirmwareImage, "kind" | "release" | "base">, build: [string, boolean] | null, reported: string | null, after: { version: string; build_id: string } | null, other: boolean): ImageResult {
   const answered = imageAnswered(image.kind, build, after?.build_id ?? null, other);
   if (!answered) {
     if (after) return { kind: "mismatch", reported: `${after.version} (${after.build_id})` };
     if (other) return { kind: "mismatch", reported: "?" };
   }
+  if (reported === null) return { kind: "unchecked" };
   if (image.kind !== "custom" && !versionFits(reported, image)) return { kind: "mismatch", reported };
   return answered ? { kind: "match" } : { kind: "unchecked" };
 }

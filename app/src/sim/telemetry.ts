@@ -55,7 +55,8 @@ export function systemOf(packs: PackModel[], total: number, bus: number): System
   const soc = packs.length ? packs.reduce((s, p) => s + p.soc, 0) / packs.length : 0;
   const cell = bus / (packs[0]?.cells ?? 16);
   return {
-    state: total > 0.5 ? 2 : total < -0.5 ? 1 : 0, charge_allowed: true, discharge_allowed: true, pack_communication_fault: false,
+    // the master's state word carries the pack status bits (0x02 charging, 0x01 discharging, 0x10 standby)
+    state: total > 0.5 ? 0x02 : total < -0.5 ? 0x01 : 0x10, charge_allowed: true, discharge_allowed: true, pack_communication_fault: false,
     voltage: round(bus, 1), current: round(total, 1), soc: Math.round(soc), highest_cell_voltage: round(cell + 0.003, 3), highest_cell_voltage_pack: 0,
     lowest_cell_voltage: round(cell - 0.003, 3), lowest_cell_voltage_pack: packs[packs.length - 1]?.address ?? 0,
     highest_cell_temperature: 23.2, highest_cell_temperature_pack: 0, lowest_cell_temperature: 21.6, lowest_cell_temperature_pack: 0,

@@ -134,3 +134,18 @@ describe("boot seeding", () => {
     expect(st.getItem("maint.installation")).toBeNull();
   });
 });
+
+describe("boot isolation", () => {
+  it("keeps the simulation's storage apart and survives a restart through its backing", async () => {
+    const { simStorage, copy } = await import("./boot");
+    const backing = memStorage();
+    simStorage("sim.storage.x", backing).setItem("maint.enabled", "1");
+    expect(simStorage("sim.storage.x", backing).getItem("maint.enabled")).toBe("1");
+    expect(simStorage("sim.storage.y", backing).getItem("maint.enabled")).toBeNull();
+    // an answer handed to the UI never changes with the world afterwards
+    const block = { raws: [1, 2] };
+    const given = copy(block);
+    block.raws[0] = 9;
+    expect(given.raws[0]).toBe(1);
+  });
+});

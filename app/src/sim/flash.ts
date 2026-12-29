@@ -78,23 +78,32 @@ async function runJob(w: World, j: Job) {
     if (j.seriesRun !== null && series?.run === j.seriesRun) series.running = null;
     send("firmware-done", { attempt: j.attempt, ok: false, error: null, stage: null, written: false, before: deviceBefore, after: null, log: `/sim/logs/flash-${j.attempt}.log`, pending: false, identity: "unchecked", recovery: j.recovery, evidence: { ambiguous: false, error: null, proof: "none" }, ...d });
   };
+  // `maint::after_flash`: a preflight failure changed nothing; after the reset the record goes only when the
+  // application answers again as the board flashed (its String 2), else it stays (the pack may hang in its bootloader)
   const fail = (stage: FirmwareStage, written: boolean, error: string) => {
-    if (!written && j.pendingId !== null) w.store.clearPending(j.pendingId);
+    const back = stage === "preflight" || (!!pack && pack.state === "app" && w.answers(pack) && (!stored || pack.bms === stored));
+    if (back && j.pendingId !== null) w.store.clearPending(j.pendingId);
     if (j.seriesRun !== null && series?.run === j.seriesRun) series.stopped = true;
-    done({ ok: false, stage, written, error, pending: written, before: null });
+    done({ ok: false, stage, written, error, pending: !back, before: null });
   };
-  progress("preflight");
-  await w.clock.sleep(400);
-  if (w.faults.take("flash:reset-rtn08", address)) return fail("preflight", false, flashText("reset_refused_rtn08", lang));
+  const stored = pack?.bms ?? null;
+  // a recovery starts at the bootloader: there is no application to restart
+  if (!j.recovery) {
+    progress("preflight");
+    await w.clock.sleep(400);
+    if (w.faults.take("flash:reset-rtn08", address)) return fail("preflight", false, flashText("reset_refused_rtn08", lang));
+  }
   progress("bootloader");
-  await w.clock.sleep(timing("RESTART_ANSWER_MS", 1200));
+  await w.clock.sleep(timing("restart_answer_ms", 1500));
+  // the bootloader did not answer: nothing written, the application runs on (its answer clears the record)
   if (w.faults.take("flash:bootloader", address)) return fail("bootloader", false, flashText("bootloader_timeout", lang));
   if (pack) pack.state = "bootloader";
   progress("erase");
   await w.clock.sleep(800);
   const broken = w.faults.take("flash:block", address);
   for (let b = 0; b < total; b++) {
-    if (b % 8 === 0 || b === total - 1) progress("block", b);
+    // zero-based, sent before each block (also the one that fails)
+    progress("block", b);
     if (broken && b + 1 >= (broken.n ?? 0)) return fail("block", true, flashText("block_rejected", lang));
     await w.clock.sleep(30);
   }
@@ -106,8 +115,7 @@ async function runJob(w: World, j: Job) {
     if (j.seriesRun !== null && series?.run === j.seriesRun) series.stopped = true;
     return done({ ok: false, stage: "app_restart", written: true, pending: true, error: text(w, "Die Anwendung meldet sich nach dem Neustart nicht", "the application did not answer after the restart"), before: null });
   }
-  progress("post_check");
-  await w.clock.sleep(400);
+  if (!j.recovery) { progress("post_check"); await w.clock.sleep(400); }
   if (!pack) return fail("post_check", true, "no board");
   // the board runs the image now
   pack.state = "app";
@@ -123,7 +131,7 @@ async function runJob(w: World, j: Job) {
   const wrongBuild = w.faults.take("flash:wrongbuild", address);
   const b = pack.build;
   const shown = noIdentity || !b || !b.uart0 ? null : { version: b.name, build_id: wrongBuild ? "00000000deadbeef" : b.build_id };
-  const r = imageResult(image, buildOf(image), pack.device()?.firmware_version ?? "", shown, false);
+  const r = imageResult(image, buildOf(image), pack.device()?.firmware_version ?? null, shown, false);
   const c = compare(before!, after, paramsBefore, pack.raws);
   if (r.kind !== "match" && c.verdict !== "differs") c.verdict = r.kind === "mismatch" ? "differs" : "incomplete";
   const evidenceError = w.faults.take("flash:evidence", address) ? text(w, "Speicher voll (simuliert)", "store full (simulated)") : null;
@@ -203,6 +211,8 @@ export async function firmwareStart(w: World, a: { port: string; address: number
           // the master's own trusted RS485-1/2 status decides first
           // a clear lets the master poll its DIP slaves again one cycle later
           const step = markerStep(own, true, true, kindOf(image), m ? m.dip_slaves : 0);
+          // `bench-dip-on`: cleared, but the master polls its slaves again: marker off and the kept count used up
+          if ("err" in step && step.err === "bench-dip-on" && m) { m.marker = "off"; m.slaves = m.dip_slaves; inst.marker_last_on = false; inst.expected_slaves = null; }
           if ("err" in step) throw refused(step.err);
           if (step.ok === "released" && m) { m.marker = "off"; m.slaves = 0; inst.marker_last_on = false; inst.expected_slaves = null; }
           marker = step.ok;
@@ -224,6 +234,8 @@ export async function firmwareStart(w: World, a: { port: string; address: number
       if (ps) throw maintErr(ps);
       const own = target?.build?.uart0 ? target.marker : null;
       const step = markerStep(own, own !== null, own !== null, kindOf(image), target && own === "on" ? target.dip_slaves : 0);
+      // `bench-dip-on`: the marker was cleared, the board polls its slaves again; the flash is refused
+      if ("err" in step && step.err === "bench-dip-on" && target) { target.marker = "off"; target.slaves = target.dip_slaves; }
       if ("err" in step) throw refused(step.err);
       if (step.ok === "released" && target) { target.marker = "off"; target.slaves = target.dip_slaves; }
       marker = step.ok;
@@ -302,7 +314,7 @@ export function recheck(w: World, a: { installation: string; port: string; addre
   if (!pin || (a.attempt !== null && pin.attempt !== a.attempt)) return { ...none, info: p.device(), name: p.name };
   const c = compare(pin.side, side(p), pin.params, p.raws);
   const b = p.build;
-  const r = imageResult(pin.image, buildOf(pin.image), p.device()?.firmware_version ?? "", b && b.uart0 ? { version: b.name, build_id: b.build_id } : null, false);
+  const r = imageResult(pin.image, buildOf(pin.image), p.device()?.firmware_version ?? null, b && b.uart0 ? { version: b.name, build_id: b.build_id } : null, false);
   return { bus: "quiet", error: null, info: p.device(), name: p.name, comparison: c, identity: r.kind, mismatch: r.kind === "mismatch" ? r.reported : null };
 }
 export function postEnd(installation: string, port: string) {

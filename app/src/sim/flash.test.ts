@@ -98,6 +98,46 @@ describe("firmware_start (firmware.rs) in the backend's order", () => {
   });
 });
 
+describe("after a refusal or a failure (maint::after_flash, bench::marker_step)", () => {
+  it("bench-dip-on: the marker is off afterwards and the kept slave count used up", async () => {
+    const { w, call } = boot("bank3-marker-on");
+    await expect(start(call, 0, "16.06.13", { installation: "sim-d" })).rejects.toMatch(/bench-dip-on/);
+    const m = w.bank.get(0)!;
+    expect([m.marker, m.slaves]).toEqual(["off", 2]);
+    expect(w.store.get("sim-d")).toMatchObject({ marker_last_on: false, expected_slaves: null });
+    expect(w.store.pending).toEqual([]);
+  });
+  it("a reset refused with RTN 08: nothing written, the record cleared", async () => {
+    const { w, call } = boot("one-light154", "flash:reset-rtn08:00");
+    await start(call, 0, "EMU1101-EXT Light 1.5.7");
+    expect(await done(w)).toMatchObject({ ok: false, stage: "preflight", written: false, pending: false });
+    expect(w.store.pending).toEqual([]);
+  });
+  it("the application not back after the transfer: the record stays", async () => {
+    const { w, call } = boot("one-light154", "flash:noreturn:00");
+    await start(call, 0, "EMU1101-EXT Light 1.5.7");
+    expect(await done(w)).toMatchObject({ ok: false, written: true, pending: true });
+    expect(w.store.pending).toHaveLength(1);
+  });
+  it("the progress names every block zero-based, the failing one too", async () => {
+    const { w, call } = boot("one-light154", "flash:block@5:00");
+    await start(call, 0, "EMU1101-EXT Light 1.5.7");
+    await done(w);
+    const blocks = events.filter((e) => e.event === "firmware-progress" && (e.payload as { stage: string }).stage === "block").map((e) => (e.payload as { block: number }).block);
+    expect(blocks).toEqual([0, 1, 2, 3, 4]);
+  });
+  it("a recovery starts at the bootloader and names the address the application came up at", async () => {
+    const { w, call } = boot("one-bootloader");
+    const { path, image } = img("16.06.13");
+    expect(await call("firmware_recovery_probe", { port: "serial:/dev/cu.sim-bench", lang: "en" })).toBe(256);
+    await call("firmware_recovery_start", { port: "serial:/dev/cu.sim-bench", path, allowCustom: false, expectedSha256: image.sha256, confirmation: "RECOVER", lang: "en" });
+    const d = await done(w);
+    expect(events.find((e) => e.event === "firmware-progress")!.payload).toMatchObject({ stage: "bootloader" });
+    expect(d).toMatchObject({ ok: true, recovery: true, recovered_at: 0 });
+    expect(w.store.pending).toEqual([]);
+  });
+});
+
 describe("the real startFlashSeries against the engine", () => {
   const series = async (id: string, inst: string, addresses: number[], faults?: string, o: { cancelAfter?: number; clear?: boolean } = {}) => {
     const { w, call } = boot(id, faults);

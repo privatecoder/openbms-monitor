@@ -30,6 +30,7 @@ export interface SimControl {
   nextPick(path: string | null): void;
   state(): unknown;
   t(key: string, vars?: Record<string, unknown>): string;
+  raw(key: string): string | null;
   idle(): Promise<void>;
 }
 
@@ -73,6 +74,12 @@ function control(w: World, s: Scenario): SimControl {
     nextPick: (path) => { w.nextPick = path; },
     state: () => ({ ...w.state(), series: seriesState() }),
     t: (key, vars) => i18n.t(key, vars ?? {}),
+    // the template of a key in the page's language (a plural key: its „other“ form), for the harness's text patterns
+    raw: (key) => {
+      const r = (k: string) => i18n.getResource(i18n.language, "translation", k) as unknown;
+      const v = r(key) ?? r(`${key}_other`);
+      return typeof v === "string" ? v : null;
+    },
     idle: () => w.clock.idle(),
   };
 }
@@ -96,6 +103,10 @@ export async function start(id: string, route: (h: (cmd: string, payload?: unkno
     }
   }
   resetFlash();
+  // a text the app asks for that the language does not have: the harness fails on this line
+  i18n.options.saveMissing = true;
+  // (not for the harness's own lookups of a text pattern, `__simQuiet`)
+  i18n.options.missingKeyHandler = (lngs, _ns, key) => (window as { __simQuiet?: boolean }).__simQuiet || console.error(`sim: missing i18n key "${key}" (${lngs.join(",")})`);
   route(handler(w));
   const sim = control(w, s);
   Object.assign(window, { __OPENBMS_SIM__: { scenario: s.id, marker: BUNDLE_MARKER }, __sim: sim });

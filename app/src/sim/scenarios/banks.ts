@@ -21,6 +21,7 @@ const pairs2: SimPackSpec[] = [
   pack(1, "ext-full-1.6.8", { telemetry: { r_inner_mohm: 2.6, r_outer_mohm: 1.4, soc: 61 } }),
 ];
 const b16 = bankOf(16, "ext-full-1.6.8");
+const outlier3: SimPackSpec[] = [0, 1, 2].map((a) => pack(a, "ext-full-1.6.8", { ...(a === 0 ? { dip_slaves: 2 } : {}), telemetry: { r_inner_mohm: a === 2 ? 5 : 2, r_outer_mohm: 1, soc: 60 } }));
 
 export const BANKS = [
   sc({
@@ -42,6 +43,11 @@ export const BANKS = [
     id: "bank3-marker-on", title: { de: "Drei Packs, Wartungsmarker an", en: "Three packs, maintenance marker on" },
     summary: { de: "Master 00 Full 1.6.5 angehalten (Marker an), erwartete Slaves gespeichert.", en: "Master 00 Full 1.6.5 halted (marker on), expected slaves kept." },
     connection: viaCan, ports: [PORTS.gwCan, PORTS.rs], installation: inst("sim-d", "Anlage D", marker3, { can: true, marker_last_on: true, expected_slaves: 2 }), packs: marker3, flows: ["C2", "M3"],
+  }),
+  sc({
+    id: "bank3-marker-ask", title: { de: "Drei Packs, Marker an, keine Slave-Zahl", en: "Three packs, marker on, no slave count" },
+    summary: { de: "Wie bank3-marker-on, aber ohne gespeicherte Slave-Zahl: die Freigabe fragt nach den DIP-Slaves.", en: "As bank3-marker-on without a kept slave count: the release asks for the DIP slaves." },
+    connection: viaCan, ports: [PORTS.gwCan, PORTS.rs], installation: inst("sim-d", "Anlage D", marker3, { can: true, marker_last_on: true, expected_slaves: null }), packs: marker3, flows: ["M3"],
   }),
   sc({
     id: "bank3-latent", title: { de: "Drei Packs, latenter Marker", en: "Three packs, latent marker" },
@@ -76,6 +82,11 @@ export const BANKS = [
     id: "bank2-pairs", title: { de: "Zwei Packs als Paar", en: "Two packs as a pair" },
     summary: { de: "R_innen 1,8 / 2,6 mΩ, R_außen 0,9 / 1,4 mΩ; Paar 00+/01−; Ruhe beim Start.", en: "R_inner 1.8 / 2.6 mΩ, R_outer 0.9 / 1.4 mΩ; pair 00+/01−; at rest at start." },
     connection: viaCan, ports: [PORTS.gwCan], installation: inst("sim-h", "Anlage H", pairs2, { can: true, rs: false, pairs: [{ plus: 0, minus: 1 }] }), packs: pairs2, flows: ["D1", "D2", "D3", "D4"],
+  }),
+  sc({
+    id: "bank3-outlier", title: { de: "Drei Packs, einer mit hohem Widerstand", en: "Three packs, one with a high resistance" },
+    summary: { de: "R_innen 2 / 2 / 5 mΩ: Pack 02 muss bei 90 A Last auffallen; die Paar-Bank bank2-pairs ist die Gegenprobe.", en: "R_inner 2 / 2 / 5 mΩ: pack 02 must stand out at 90 A; the pair bank bank2-pairs is the negative control." },
+    connection: viaCan, ports: [PORTS.gwCan], installation: inst("sim-k", "Anlage K", outlier3, { can: true, rs: false }), packs: outlier3, flows: ["D2"],
   }),
   sc({
     id: "bank16", title: { de: "Sechzehn Packs", en: "Sixteen packs" },

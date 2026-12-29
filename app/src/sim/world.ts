@@ -49,7 +49,19 @@ export class World {
   /** what the serial reads of this connection found per address (`bank.rs`'s pending confirmations) */
   identities = new Map<number, { serial: string | null; why: "new" | "moved" | "foreign" | null; confirmed: boolean }>();
   /** the history recorder (`history_status`) */
-  recording = { enabled: false, rows: 0, first: null as number | null, last: null as number | null };
+  recording = { enabled: false, rows: 0, first: null as number | null, last: null as number | null, gen: 0, saved: [] as number[] };
+
+  /** `BankState::verdict` (bank.rs): a foreign board holds; a known one records; only unconfirmed ones hold until
+   *  „Übernehmen“; without a decided read the reads' end decides. The CAN socket records from the start. */
+  recordHeld(): "pending" | "confirm" | "foreign" | null {
+    const l = this.link;
+    if (!l || !l.installation || l.bus === "can" || l.source !== "bus") return null;
+    const ids = [...this.identities.values()];
+    if (ids.some((x) => x.why === "foreign" && !x.confirmed)) return "foreign";
+    if (ids.some((x) => x.confirmed)) return null;
+    if (ids.length) return "confirm";
+    return l.readsDone ? null : "pending";
+  }
 
   constructor(sc: Scenario, o: { speed?: number; faults?: string | null } = {}) {
     this.sc = sc;
@@ -58,6 +70,8 @@ export class World {
     for (const p of sc.packs) this.bank.set(p.address, new SimPack(p));
     for (const p of sc.bench ?? []) this.bench.set(p.address, new SimPack(p));
     if (sc.installation) this.seedStore();
+    for (const p of sc.pending ?? []) this.store.addPending(p.endpoint, p.pack, p.release, p.bms_serial);
+    this.store.writes = 0;
   }
 
   get lang(): string { try { return localStorage.getItem("lang") ?? "de"; } catch { return "de"; } }
@@ -171,6 +185,8 @@ export class World {
     const key = endpointKey(endpoint);
     this.gens += 1;
     this.link = { gen: this.gens, endpoint, key, bus: endpoint.bus, installation, source, connection: this.gens, readsDone: false };
+    // a new connection starts a new recorder session: no first row yet
+    this.recording = { ...this.recording, first: null, last: null, gen: this.gens, saved: [] };
     this.identities.clear();
     return this.link;
   }
@@ -225,7 +241,11 @@ export class World {
       send("answer", null);
       const i = amps.get(a) ?? 0;
       send("pack", { address: a, telemetry: telemetryOf(p.model, i, bus, this.tick), status: statusOf(a, i, p.model.cells), error: null, read_at: Date.now() });
-      if (this.recording.enabled && l.installation) { this.recording.rows += 1; this.recording.first ??= Date.now(); this.recording.last = Date.now(); }
+      if (this.recording.enabled && l.installation && !this.recordHeld()) {
+        const r = this.recording;
+        r.rows += 1; r.first ??= Date.now(); r.last = Date.now();
+        if (!r.saved.includes(a)) r.saved = [...r.saved, a].sort((x, y) => x - y);
+      }
     }
   }
 

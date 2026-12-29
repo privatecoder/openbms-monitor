@@ -71,6 +71,8 @@ export interface Scenario {
   polling?: boolean;
   /** what the harness runs on it */
   flows: FlowId[];
+  /** pending bootloader records not bound to the installation (a bench port; pack 255: a recovery's) */
+  pending?: { endpoint: string; pack: number; release: string; bms_serial: string | null }[];
   /** pack addresses that intentionally share a String 2 */
   duplicates?: number[];
 }

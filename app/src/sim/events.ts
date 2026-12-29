@@ -15,5 +15,6 @@ export const sent: { event: keyof EventMap; at: number }[] = [];
 export function send<K extends keyof EventMap>(event: K, payload: EventMap[K]): void {
   sent.push({ event, at: Date.now() });
   if (sent.length > 500) sent.splice(0, sent.length - 500);
-  void emit(event, payload);
+  // a copy: a later change in the world never alters what a listener got
+  void emit(event, payload === null || typeof payload !== "object" ? payload : structuredClone(payload));
 }

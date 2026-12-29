@@ -156,7 +156,7 @@ export const maint: Handlers = {
     const m = controlMaster(w, a.installation);
     const inst = w.store.get(a.installation);
     const n = a.dipOff ? 0 : a.expectedSlaves ?? inst.expected_slaves;
-    if (n == null) throw refused("expected-slaves");
+    if (n == null) throw refused("expected-slaves-needed");
     await w.clock.sleep(800);
     m.marker = "off"; m.slaves = Math.min(n, m.dip_slaves || n);
     inst.marker_last_on = false; inst.expected_slaves = null; w.store.writes += 1;

@@ -33,7 +33,7 @@ describe("the simulator's mirrors of the backend's rules (sim.vectors.json)", ()
   });
   it("image_result", () => {
     for (const c of table("image_result")) {
-      const [file, reported, after, found] = c.in as [string, string, string | null, string];
+      const [file, reported, after, found] = c.in as [string, string | null, string | null, string];
       const img = image(file);
       const b = V.builds.patch.find((x) => x.name === img.release);
       const i = info(after);

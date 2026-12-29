@@ -11,9 +11,10 @@ const settings: HistorySettings = { enabled: false, targets: {}, system: true, i
 
 function status(w: World): HistoryStatus {
   const r = w.recording;
-  const held = !!w.link?.installation && [...w.identities.values()].some((x) => !x.confirmed);
+  const reason = r.enabled ? w.recordHeld() : null;
   return { settings: { ...settings, enabled: r.enabled }, active: r.enabled && !!w.link, path: "/sim/history.sqlite", bytes: r.rows * 120, rows: r.rows,
-    last_row: r.last, first_row: r.first, last_site: w.link?.installation ?? null, saved_packs: w.polled, saved_system: w.link?.bus === "can", held, held_reason: held ? "confirm" : null, error: null };
+    last_row: r.last, first_row: r.first, recorder_gen: w.link ? r.gen : null, last_site: w.link?.installation ?? null, saved_packs: r.saved, saved_system: w.link?.bus === "can" && r.first !== null,
+    held: !!reason, held_reason: reason, error: null };
 }
 
 export const rest: Handlers = {

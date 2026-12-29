@@ -28,8 +28,8 @@ export const SINGLE = [
   }),
   sc({
     id: "one-light154", title: { de: "Ein Pack, Light 1.5.4", en: "One pack, Light 1.5.4" },
-    summary: { de: "Master 00 mit EMU1101-EXT Light 1.5.4 an RS485-1/2; Update auf Light 1.5.7 oder Wechsel auf Full 1.6.8.", en: "Master 00 with EMU1101-EXT Light 1.5.4 on RS485-1/2; upgrade to Light 1.5.7 or cross-grade to Full 1.6.8." },
-    connection: viaRs, ports: [PORTS.rs], installation: inst("sim-a", "Anlage A", [pack(0, "ext-light-1.5.4")]),
+    summary: { de: "Master 00 mit EMU1101-EXT Light 1.5.4 an RS485-1/2 und der CAN-Buchse; Update auf Light 1.5.7 oder Wechsel auf Full 1.6.8.", en: "Master 00 with EMU1101-EXT Light 1.5.4 on RS485-1/2 and the CAN socket; upgrade to Light 1.5.7 or cross-grade to Full 1.6.8." },
+    connection: viaRs, ports: [PORTS.rs, PORTS.gwCan], installation: inst("sim-a", "Anlage A", [pack(0, "ext-light-1.5.4")], { can: true }),
     packs: [pack(0, "ext-light-1.5.4")], flows: ["F3", "F4"],
   }),
   sc({
@@ -60,7 +60,20 @@ export const SINGLE = [
     id: "one-bootloader", title: { de: "Platine im Bootloader", en: "Board in its bootloader" },
     summary: { de: "Eine Platine am Werkbank-Port wartet im Bootloader; Wiederherstellung.", en: "A board on the bench port waits in its bootloader; recovery." },
     connection: { source: "bus", kind: "serial", target: "/dev/cu.sim-bench", bus: "pack" }, ports: [PORTS.bench], installation: null,
-    packs: [], bench: [pack(0, "oem-16.06.13", { state: "bootloader", bms: "SIM-BMS-0200" })], flows: ["F8", "F8b", "F8c"],
+    packs: [], bench: [pack(0, "oem-16.06.13", { state: "bootloader", bms: "SIM-BMS-0200" })], flows: ["F8"],
+    pending: [{ endpoint: "serial:/dev/cu.sim-bench", pack: 0, release: "16.06.13", bms_serial: "SIM-BMS-0200" }],
+  }),
+  sc({
+    id: "one-bootloader-two", title: { de: "Zwei Platinen im Bootloader", en: "Two boards in their bootloader" },
+    summary: { de: "Zwei Platinen am Werkbank-Port warten im Bootloader: die Prüfung muss ablehnen.", en: "Two boards on the bench port wait in their bootloader: the probe must refuse." },
+    connection: { source: "bus", kind: "serial", target: "/dev/cu.sim-bench", bus: "pack" }, ports: [PORTS.bench], installation: null,
+    packs: [], bench: [pack(0, "oem-16.06.13", { state: "bootloader", bms: "SIM-BMS-0200" }), pack(1, "oem-16.06.13", { state: "bootloader", bms: "SIM-BMS-0201" })], flows: ["F8b"],
+  }),
+  sc({
+    id: "one-bootloader-none", title: { de: "Kein Bootloader wartet", en: "No bootloader waits" },
+    summary: { de: "Die Platine am Werkbank-Port läuft normal: die Prüfung findet keinen Bootloader.", en: "The board on the bench port runs normally: the probe finds no bootloader." },
+    connection: { source: "bus", kind: "serial", target: "/dev/cu.sim-bench", bus: "pack" }, ports: [PORTS.bench], installation: null,
+    packs: [], bench: [pack(0, "oem-16.06.13", { bms: "SIM-BMS-0200" })], flows: ["F8c", "F1"],
   }),
   sc({
     id: "one-silent", title: { de: "Ein Pack, stumm", en: "One pack, silent" },
