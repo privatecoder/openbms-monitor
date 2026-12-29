@@ -13,6 +13,7 @@ import { settingsSync } from "../history/settingsSync";
 import { useSettings } from "../installData";
 import { errorKey } from "../maint";
 import { LOST_RANGE, SPREAD_RANGE, notifySettings, type NotifySettings } from "../notifications";
+import { matchesNone, modeOf, recordsNothing, targetOf, toggled, withTarget } from "../history/target";
 
 const INTERVALS = [0, 60, 300] as const;
 const FULL_DAYS = [7, 30, 90, 365] as const;
@@ -59,10 +60,10 @@ export function RecordingEntry({ scope, packs, systemAvailable, connected, onOpe
   const state = !on ? t("rec.off") : s?.active ? t("rec.onShort") : s?.held ? t("rec.heldShort") : t("rec.waiting");
   return (
     <>
-      {/* footer icon: the dot is the state (pulsing red = recording); label and state are the tooltip */}
-      <Button variant="ghost" size="icon" onClick={() => setOpen(true)}
+      {/* footer tool: the dot is the state (pulsing red = recording), the label names it; the state is the tooltip */}
+      <Button variant="ghost" size="sm" onClick={() => setOpen(true)}
         aria-label={`${t("rec.title")}: ${state}`} title={`${t("rec.title")}: ${state}`}>
-        <RecDot active={!!s?.active} />
+        <RecDot active={!!s?.active} />{t("rec.title")}
       </Button>
       <RecordingSheet open={open} onOpenChange={setOpen} rec={rec} scope={scope} packs={packs} systemAvailable={systemAvailable} connected={connected}
         onOpenHistory={() => { setOpen(false); onOpenHistory(); }} onOpenStorage={() => { setOpen(false); onOpenStorage(); }} />
@@ -80,25 +81,25 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
   const s = rec.status;
   if (!s) return null;
   const opts = s.settings;
-  const all = opts.packs.length === 0;
-  const chosen = all ? packs : opts.packs.filter((a) => packs.includes(a));
+  // the target belongs to the chosen installation; „Nur ansehen“ records nothing
+  const target = targetOf(opts, scope);
+  const mode = modeOf(target);
+  const chosen = target === null ? packs : target.filter((a) => packs.includes(a));
 
   const update = async (next: HistorySettings) => {
     setErr(null);
     rec.setStatus({ ...s, settings: next });
     try { await rec.save(next); } catch (e) { setErr(String(e)); }
   };
-  const toggle = (list: number[], on: boolean) => {
-    const base = new Set(all ? packs : opts.packs);
-    list.forEach((a) => (on ? base.add(a) : base.delete(a)));
-    const next = [...base].sort((x, y) => x - y);
-    // keeping every pack selected means "all", so packs found later are included too
-    update({ ...opts, packs: next.length === packs.length && packs.every((a) => base.has(a)) ? [] : next });
+  const setTarget = (next: number[] | null, extra: Partial<HistorySettings> = {}) => {
+    if (scope) void update({ ...withTarget(opts, scope, next), ...extra });
   };
+  const toggle = (list: number[], on: boolean) => setTarget(toggled(target, packs, list, on));
+  const setMode = (m: string) => setTarget(m === "all" ? null : m === "system" ? [] : [...(target?.length ? target : packs)], m === "system" ? { system: true } : {});
 
   // ~125 bytes per pack row in the database (measured with 12 packs, index included); a polling round takes ~0.8 s per pack on the CAN socket bus
   const round = Math.max(2, packs.length * 0.8);
-  const nPacks = chosen.length || 1;
+  const nPacks = mode === "system" ? 0 : chosen.length || 1;
   const perHour = (nPacks * 125 + (opts.system && systemAvailable ? 60 : 0)) * (3600 / Math.max(round, opts.interval_s));
   const minutesPerYear = (nPacks * 125 + 60) * 60 * 24 * 365;
   const sections = packSections(groups, packs, t("rec.ungrouped"), t("rec.packs"));
@@ -123,6 +124,8 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
             <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
               <dt className="text-muted">{t("rec.database")}</dt><dd className="tabular-nums">{size(s.bytes)}</dd>
               {s.rows > 0 && <><dt className="text-muted">{t("rec.rows")}</dt><dd className="tabular-nums">{s.rows.toLocaleString()}</dd></>}
+              {/* the latest row actually written, apart from whether the recorder is ready */}
+              {s.last_row != null && <><dt className="text-muted">{t("rec.lastRow")}</dt><dd className="tabular-nums">{new Date(s.last_row).toLocaleTimeString()}</dd></>}
             </dl>
             {s.preparing && <p className="mt-2 text-sm text-muted">{t("rec.preparing")}</p>}
             {s.error && <p className="mt-2 text-sm text-alarm">{t("rec.writeError", { err: s.error })}</p>}
@@ -137,12 +140,15 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
           </section>
 
           <section className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-medium">{t("rec.what")}</h3>
-              <Segmented value={all ? "all" : "pick"} onChange={(v) => update({ ...opts, packs: v === "all" ? [] : [...packs] })}
-                items={[["all", t("rec.allPacks")], ["pick", t("rec.pick")]]} />
+              {scope && <Segmented value={mode} onChange={setMode}
+                items={[["all", t("rec.allPacks")], ["pick", t("rec.pick")], ["system", t("rec.systemOnly")]]} />}
             </div>
-            {!all && <PackPicker sections={sections} chosen={chosen} onToggle={toggle} count={(a, b) => t("rec.ofCount", { a, b })} />}
+            {scope ? <p className="text-sm text-muted">{t("rec.targetOwn")}</p> : <p className="text-sm text-muted">{t("rec.targetNeedsInstallation")}</p>}
+            {scope && mode !== "all" && <PackPicker sections={sections} chosen={chosen} onToggle={toggle} count={(a, b) => t("rec.ofCount", { a, b })} />}
+            {scope && connected && matchesNone(target, packs) && <p className="text-sm text-discharge">{t("rec.matchesNone")}</p>}
+            {scope && (connected || !opts.system) && recordsNothing(target, opts.system && systemAvailable) && <p className="text-sm text-discharge">{t("rec.nothing")}</p>}
             <label className={cn("flex items-start gap-3 rounded-md border border-line p-3 text-sm", !systemAvailable && "opacity-50")}>
               <Switch checked={opts.system && systemAvailable} disabled={decideUi("recording.system", { source: null, chosen: null, available: systemAvailable }).locked} onChange={(v) => update({ ...opts, system: v })} />
               <span>
@@ -204,7 +210,8 @@ function NotifySection({ scope }: { scope: string | null }) {
   const usable = !decideUi("notifications.toggle", nf).locked;
   const set = (next: Partial<NotifySettings>) => {
     void save("notifications", { ...n, ...next }).then((e) => {
-      if (e === null) return;
+      // thresholds prepared while off: say they are kept, but nothing is sent yet
+      if (e === null) { setNote(!(next.enabled ?? n.enabled) ? { text: t("notify.savedOff"), failed: false } : null); return; }
       const k = errorKey(e);
       setNote({ text: t("notify.saveFailed", { err: t(k.key, k.params) }), failed: true });
     });

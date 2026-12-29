@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { actLocked } from "../locks";
 import { useTranslation } from "react-i18next";
 import { Download, Upload } from "lucide-react";
-import { api, type ImportApplied, type ImportInto, type ImportPreview, type Installation, type OpenImport } from "../api";
+import { api, type ImportApplied, type ImportInto, type ImportPreview, type Installation, type InstallationOverview, type OpenImport } from "../api";
 import { Button } from "../components/ui/button";
 import { Panel } from "../components/ui/card";
 import { errorKey } from "../maint";
@@ -39,9 +39,21 @@ export function importResult(r: ImportApplied, name: string, t: (k: string, o?: 
     t("inst.imp.res.logs", { count: r.logs_copied }),
   ];
   if (r.recording_rows || r.recording_events) parts.push(t("inst.imp.res.recording", { rows: r.recording_rows, events: r.recording_events }));
-  const nt = r.report.not_taken;
-  const notTaken = !!(nt && (Object.keys(nt.cell_types ?? {}).length || nt.groups || nt.pairs || nt.diagnosis || nt.notifications || nt.devices)) || !!r.report.master_serial_not_taken;
-  return `${t("inst.imp.done", { name, list: parts.join(", ") })}${notTaken ? ` ${t("inst.imp.notTaken")}` : ""}`;
+  const kept = notTakenKeys(r.report);
+  const names = kept.map((k) => t(`inst.imp.cat.${k}`)).join(", ");
+  // wiring, broker or pack selection kept: the next connection uses the destination's, so point to its settings
+  const conn = kept.some((k) => k === "wiring" || k === "mqtt" || k === "packs");
+  return `${t("inst.imp.done", { name, list: parts.join(", ") })}${kept.length ? ` ${t("inst.imp.notTakenList", { list: names })}` : ""}${conn ? ` ${t("inst.imp.checkPorts", { name })}` : ""}`;
+}
+
+/** Every category the import kept from the destination instead of the file's (no values, never access data). */
+export function notTakenKeys(report: ImportApplied["report"]): string[] {
+  const nt = report.not_taken ?? {};
+  const keys: string[] = [];
+  if (Object.keys(nt.cell_types ?? {}).length) keys.push("cell_types");
+  for (const k of ["groups", "pairs", "diagnosis", "notifications", "devices", "wiring", "mqtt", "packs"] as const) if (nt[k]) keys.push(k);
+  if (report.master_serial_not_taken) keys.push("master_serial");
+  return keys;
 }
 
 /** Import a ZIP: pick the file, see what it holds and where it goes, import. Unfinished imports can be resumed. */
@@ -136,12 +148,16 @@ export function ImportPanel({ onDone }: { onDone: () => Promise<void> }) {
   );
 }
 
-/** Export one installation: with or without its recording, to a file the user picks. */
-export function ExportRow({ inst, recorded }: { inst: Installation; recorded: number }) {
-  const { t } = useTranslation();
+/** Export one installation: with or without its recording, to a file the user picks. `reload` reads the
+ *  installation's overview again: on opening (a recording begun since the card opened is offered) and right before the
+ *  export, whose result names the rows and the span it took. */
+export function ExportRow({ inst, recorded, reload }: { inst: Installation; recorded: number; reload: () => Promise<InstallationOverview | null> }) {
+  const { t, i18n } = useTranslation();
   const [recording, setRecording] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ text: string; error: boolean } | null>(null);
+  useEffect(() => { void reload(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const date = (ms: number) => new Date(ms).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" });
   const run = async () => {
     setMsg(null);
     const { save } = await import("@tauri-apps/plugin-dialog");
@@ -150,9 +166,14 @@ export function ExportRow({ inst, recorded }: { inst: Installation; recorded: nu
     if (!path) return;
     setBusy(true);
     try {
+      // checked again now: what the export takes, said in its result
+      const v = await reload();
       const r = await api.installationExport(inst.id, path, recording);
       const file = r.path.split(/[\\/]/).pop() ?? r.path;
-      setMsg({ text: `${t("inst.exp.done", { file, mb: mb(r.bytes), logs: r.logs })} ${t(r.recording ? "inst.exp.withRecording" : "inst.exp.withoutRecording")}` + (r.bms_records ? ` ${t("inst.exp.bmsRecords", { count: r.bms_records })}` : "") + (r.logs_missing ? ` ${t("inst.exp.missing", { count: r.logs_missing })}` : ""), error: false });
+      const rec = r.recording && v?.recorded
+        ? t("inst.exp.withRecordingSpan", { count: v.recorded, from: date(v.recorded_from ?? 0), to: date(v.recorded_to ?? 0) })
+        : t(r.recording ? "inst.exp.withRecording" : "inst.exp.withoutRecording");
+      setMsg({ text: `${t("inst.exp.done", { file, mb: mb(r.bytes), logs: r.logs })} ${rec}` + (r.bms_records ? ` ${t("inst.exp.bmsRecords", { count: r.bms_records })}` : "") + (r.logs_missing ? ` ${t("inst.exp.missing", { count: r.logs_missing })}` : ""), error: false });
     } catch (e) { const k = errorKey(e); setMsg({ text: t(k.key, k.params), error: true }); }
     finally { setBusy(false); }
   };

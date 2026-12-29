@@ -37,6 +37,12 @@ describe("installation card", () => {
     expect(state("installation.choose", {})).toBe("hidden");
     expect(state("installation.choose", { subject: "B", source: "mqtt" })).toBe("hidden");
   });
+  it("another installation while connected: only the explicit disconnect-and-open", () => {
+    expect(state("installation.switchConnected", { subject: "B", source: "bus" })).toBe("open");
+    expect(state("installation.switchConnected", { subject: "B", source: "mqtt", busy: true })).toBe("locked:lock.busy");
+    expect(state("installation.switchConnected", { subject: "B" })).toBe("hidden");
+    expect(state("installation.switchConnected", { source: "bus" })).toBe("hidden");
+  });
 });
 
 describe("sidebar connection", () => {
@@ -255,12 +261,14 @@ describe("the rest: BMS history, notifications, capture, recording export", () =
     expect(s("bmsHistory.read", { connected: true, address: 1, answering: true, offered: true, reading: true })).toBe("locked:lock.reading");
     expect(s("bmsHistory.pick", { reading: true })).toBe("locked:lock.reading");
   });
-  it("notifications belong to an installation; thresholds only while they are on", () => {
+  it("notifications belong to an installation; thresholds can be prepared while they are off", () => {
     expect(s("notifications.toggle", { loaded: true })).toBe("open");
     expect(s("notifications.toggle", { chosen: null })).toBe("locked:lock.noInstallation");
     expect(s("notifications.toggle", { loaded: false })).toBe("locked:lock.loading");
-    expect(s("notifications.field", { loaded: true, enabled: false })).toBe("locked:lock.notifyOff");
+    expect(s("notifications.field", { loaded: true, enabled: false })).toBe("open");
     expect(s("notifications.field", { loaded: true, enabled: true })).toBe("open");
+    expect(s("notifications.field", { chosen: null, enabled: false })).toBe("locked:lock.noInstallation");
+    expect(s("notifications.field", { loaded: false })).toBe("locked:lock.loading");
     expect(s("recording.system", { available: false })).toBe("locked:rec.systemUnavailable");
   });
   it("capture and the recording's export/import", () => {
@@ -329,6 +337,13 @@ describe("the rest, completed: connection actions, bank check, sections, views",
     expect(s("bmsHistory.read", { ...h, answering: false })).toBe("locked:lock.notOffered");
     expect(s("bmsHistory.cancel", { reading: true })).toBe("open");
     expect(s("bmsHistory.save", { entries: true, reading: true })).toBe("hidden");
+    // the CAN socket's capability question unanswered: ask again; answered or still asking: nothing to offer
+    const r = { connected: true, bus: "can" as const, available: false };
+    expect(s("bmsHistory.recheck", r)).toBe("open");
+    expect(s("bmsHistory.recheck", { ...r, busy: true })).toBe("locked:lock.busy");
+    expect(s("bmsHistory.recheck", { ...r, available: true })).toBe("hidden");
+    expect(s("bmsHistory.recheck", { ...r, available: undefined })).toBe("hidden");
+    expect(s("bmsHistory.recheck", { ...r, bus: "pack" as const })).toBe("hidden");
     expect(s("history.reveal", { demo: true })).toBe("hidden");
     expect(s("notifications.test", { demo: false })).toBe("open");
     expect(s("history.enable", { demo: true })).toBe("locked:lock.demo");
@@ -367,6 +382,15 @@ describe("the last ones: other bus, stored parameters, files, cells, updates, pa
     expect(s("connection.otherBus", { available: true, linkPhase: "open" })).toBe("hidden");
     expect(s("connection.otherBus", { available: false, linkPhase: "idle" })).toBe("hidden");
     expect(s("connection.otherBus", { available: true, linkPhase: "idle", portHeld: true })).toBe("locked:lock.portHeld");
+    // other addresses join the polling only on an explicit click, over RS485 while connected
+    const open = { linkPhase: "open" as const, way: "bus" as const };
+    expect(s("connection.searchBus", open)).toBe("open");
+    expect(s("connection.searchBus", { ...open, busy: true })).toBe("locked:lock.busy");
+    expect(s("connection.searchBus", { ...open, portHeld: true })).toBe("locked:lock.portHeld");
+    expect(s("connection.searchBus", { ...open, way: "mqtt" as const })).toBe("hidden");
+    expect(s("connection.searchBus", { ...open, linkPhase: "idle" as const })).toBe("hidden");
+    expect(s("connection.addFound", open)).toBe("hidden");
+    expect(s("connection.addFound", { ...open, available: true })).toBe("open");
   });
   it("stored parameters need an installation; files and the cell database", () => {
     expect(s("params.loadStored", {})).toBe("open");

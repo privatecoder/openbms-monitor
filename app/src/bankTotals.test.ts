@@ -1,0 +1,27 @@
+import { describe, expect, it } from "vitest";
+import type { SystemValues, Telemetry } from "./api";
+import { bankTotals, coversBank } from "./bankTotals";
+
+const tm = (current: number, full = 280, remain = 140, v = 53.2) =>
+  ({ current, pack_voltage: v, full_capacity_ah: full, remaining_capacity_ah: remain, cell_voltages: [], cell_temperatures: [] }) as unknown as Telemetry;
+const sys = (total: number) => ({ voltage: 53, current: -40, soc: 60, total_capacity_ah: total }) as unknown as SystemValues;
+
+describe("bank totals", () => {
+  it("names a partial sum and never sums nothing to 0 A", () => {
+    const part = bankTotals([tm(10), tm(12)], 3, null);
+    expect(part.current).toBeCloseTo(22);
+    expect(part.source).toEqual({ kind: "sum", fresh: 2, of: 3 });
+    const none = bankTotals([], 3, null);
+    expect(none.source).toEqual({ kind: "none" });
+    expect(Number.isNaN(none.current) && Number.isNaN(none.soc) && Number.isNaN(none.voltage)).toBe(true);
+    expect(bankTotals([tm(10)], 1, sys(280)).source).toEqual({ kind: "master" });
+  });
+  it("compares cell limits with the master's only when the packs are its bank", () => {
+    expect(coversBank([tm(1), tm(1)], 2, sys(560))).toBe(true);
+    // one address chosen under a master of two packs
+    expect(coversBank([tm(1)], 1, sys(560))).toBe(false);
+    // a listed pack has not answered
+    expect(coversBank([tm(1)], 2, sys(280))).toBe(false);
+    expect(coversBank([tm(1)], 1, sys(0))).toBe(false);
+  });
+});

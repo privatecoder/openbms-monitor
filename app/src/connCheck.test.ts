@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import i18n from "./i18n";
-import { connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, noAnswer, partialLine, tcpPortMissing } from "./connCheck";
+import { connectedForOther, endBeforeSwitch, explain, extraFound, fillFields, firstLine, gatewayAnswer, mqttKeep, noAnswer, partialLine, polledLine, remembersFields, tcpPortMissing } from "./connCheck";
 
 const t = i18n.getFixedT("de");
 const none = { answered: null, noise: false, intra: false, pack_at_9600: false };
@@ -100,6 +100,10 @@ describe("sidebar fields after a change of installation or bus", () => {
     expect(fillFields({ control: can, endpoints: [] }, "pack", null, "installation")).toEqual({ kind: "tcp", target: "192.0.2.10:4196", bus: "can" });
     // the RS485-1/2 port by the shared rule: the first endpoint that is not the CAN socket, also a gateway
     expect(fillFields({ control: can, endpoints: ["tcp:192.0.2.10:4196", "tcp:192.0.2.11:4196"] }, "pack", null, "bus")).toEqual({ kind: "tcp", target: "192.0.2.11:4196", bus: "pack" });
+    // only an RS485-1/2 port and the default CAN socket bus: the sole route is taken, not an empty USB field
+    expect(fillFields({ control: null, endpoints: ["serial:/dev/cu.test"] }, "can", null, "installation")).toEqual({ kind: "serial", target: "/dev/cu.test", bus: "pack" });
+    // a bus the user chose stays chosen
+    expect(fillFields({ control: null, endpoints: ["serial:/dev/cu.test"] }, "can", null, "bus")).toEqual({ kind: "serial", target: "", bus: "can" });
     // „Nur ansehen“: nothing changes
     expect(fillFields(null, "pack", null, "installation")).toBeNull();
   });
@@ -320,5 +324,39 @@ describe("tcpPortMissing", () => {
   it("wants host:port for a network gateway, an empty field is not this error", () => {
     for (const ok of ["192.0.2.10:4196", "gw.local:8899", " 192.0.2.10:502 ", "[2001:db8::1]:4196", "[::1]:4196", "localhost:004196", "localhost:+4196", ""]) expect(tcpPortMissing(ok), ok).toBe(false);
     for (const bad of ["192.0.2.10", "gw.local", "192.0.2.10:", ":4196", "192.0.2.10:0", "192.0.2.10:70000", "192.0.2.10:41a6", "2001:db8::1", "::1:4196"]) expect(tcpPortMissing(bad), bad).toBe(true);
+  });
+});
+
+describe("a known gateway and „Nur ansehen“", () => {
+  const req = { target: "192.0.2.10:4196", chosen: null };
+  it("suggests the gateway's installation, never switches, and drops an answer for an old address or choice", () => {
+    expect(gatewayAnswer(req, req, [{ id: "b" }])).toEqual({ do: "suggest", id: "b" });
+    expect(gatewayAnswer({ ...req, chosen: "b" }, { ...req, chosen: "b" }, [{ id: "b" }])).toEqual({ do: "keep" });
+    expect(gatewayAnswer(req, req, [{ id: "a" }, { id: "b" }])).toEqual({ do: "pick" });
+    // the user chose meanwhile, or typed another address: the answer is stale
+    expect(gatewayAnswer(req, { ...req, chosen: "a" }, [{ id: "b" }])).toEqual({ do: "stale" });
+    expect(gatewayAnswer(req, { ...req, target: "192.0.2.11:4196" }, [{ id: "b" }])).toEqual({ do: "stale" });
+    expect(gatewayAnswer(req, { ...req, target: " 192.0.2.10:4196 " }, [{ id: "b" }])).toEqual({ do: "suggest", id: "b" });
+  });
+  it("keeps neither the fields nor a broker for „Nur ansehen“", () => {
+    const ms = { host: "broker.example", port: 1883, user: "", password: "", tls: false, base: "seplos" };
+    expect(remembersFields(null)).toBe(false);
+    expect(remembersFields("a")).toBe(true);
+    expect(mqttKeep(null, null, ms)).toBe("none");
+    expect(mqttKeep("a", null, ms)).toBe("save");
+  });
+});
+
+describe("requested, polled and answering packs", () => {
+  it("names the polled and answering addresses only where they differ from the selection", () => {
+    expect(polledLine({ mode: "count", n: 2 }, [0, 1], [0, 1], t)).toBeNull();
+    expect(polledLine({ mode: "search" }, [0, 1, 2], [0, 1, 2], t)).toBeNull();
+    expect(polledLine({ mode: "count", n: 2 }, [0, 1], [0], t)).toBe("Abgefragt: 00, 01 · antworten: 00");
+    expect(polledLine({ mode: "address", k: 3 }, [3], [], t)).toBe("Abgefragt: 03 · antworten: –");
+    expect(polledLine({ mode: "search" }, [], [], t)).toBeNull();
+  });
+  it("offers packs found outside the poll instead of adding them", () => {
+    expect(extraFound([3], [5, 3, 1])).toEqual([1, 5]);
+    expect(extraFound([0, 1], [0, 1])).toEqual([]);
   });
 });

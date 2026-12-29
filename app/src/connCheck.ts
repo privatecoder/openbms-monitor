@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import type { Bus, Installation, MqttSettings, OtherBus } from "./api";
-import { storedPort } from "./maint";
+import { preselect, storedPort } from "./maint";
 import { DIP_MAX } from "./access";
 import { decode, kindOf } from "./errors";
 
@@ -15,6 +15,16 @@ const pad = (a: number) => String(a).padStart(2, "0");
 export function noAnswer(e: unknown): NoAnswer | null {
   const v = decode(e);
   return v?.kind === "no-answer" ? { noise: !!v.noise, intra: !!v.intra, busy: !!v.busy } : null;
+}
+
+/** What the installations of a gateway address (TCP) offer, asked for `req` and answered now (`now`): an answer for
+ *  an address or a choice changed meanwhile is `stale` and dropped. The chosen installation is never switched by
+ *  itself: one other installation is a suggestion („Übernehmen“), several without the chosen one ask to pick. */
+export function gatewayAnswer(req: { target: string; chosen: string | null }, now: { target: string; chosen: string | null }, known: Pick<Installation, "id">[]):
+  { do: "stale" } | { do: "keep" } | { do: "suggest"; id: string } | { do: "pick" } {
+  if (req.target.trim().toLowerCase() !== now.target.trim().toLowerCase() || req.chosen !== now.chosen) return { do: "stale" };
+  const d = preselect(now.chosen, known);
+  return d.do === "use" ? { do: "suggest", id: d.id } : d;
 }
 
 /** the backend stopped connecting on „Abbrechen“ */
@@ -95,6 +105,20 @@ export function mergeAfterSearch(expected: number[], found: number[]): number[] 
   return [...new Set([...expected, ...found])].sort((a, b) => a - b);
 }
 
+/** The packs a search found beyond the ones polled: offered („Mit abfragen“), never added without a click. */
+export const extraFound = (polled: number[], found: number[]): number[] => found.filter((a) => !polled.includes(a)).sort((a, b) => a - b);
+
+/** While connected: the addresses actually polled and the ones answering, next to the selection asked for. Null when
+ *  every polled pack answers and the poll is the selection (nothing to tell apart). */
+export function polledLine(sel: PackSel, polled: number[], answering: number[], t: TFunction): string | null {
+  const want = selAddresses(sel);
+  const silent = polled.filter((a) => !answering.includes(a));
+  const same = want === null || (want.length === polled.length && want.every((a) => polled.includes(a)));
+  if (!polled.length || (same && !silent.length)) return null;
+  const list = (l: number[]) => (l.length ? l.map(pad).join(", ") : "–");
+  return t("conn.polledLine", { polled: list(polled), answering: list(polled.filter((a) => answering.includes(a))) });
+}
+
 /** „Keine Antwort an Adresse 00–02; gesucht: Pack 01 gefunden“ (`missing`: the expected addresses that did not answer;
  *  `found`: what the search found). */
 export function fixedSearchedLine(missing: number[], found: number[], t: TFunction): string {
@@ -157,14 +181,19 @@ export function lastConn(installation: string): LastConn | null {
  *  stored port for the chosen bus wins; the remembered last connection gives the bus (the packs are the installation's
  *  setting, `packsOf`), and its
  *  address/port only where no port is stored for that bus. A new installation without a remembered connection whose
- *  current bus has no port takes its CAN socket. Without either: an empty USB field, so no port of another
+ *  current bus has no port takes the port of the other bus. Without either: an empty USB field, so no port of another
  *  installation stays. null for „Nur ansehen“: the fields stay as they are. */
 export function fillFields(inst: Pick<Installation, "control" | "endpoints"> | null, bus: Bus, last: LastConn | null, on: "installation" | "bus"): { kind: "tcp" | "serial"; target: string; bus: Bus } | null {
   if (!inst) return null;
   const remembered = on === "installation" ? last : null;
   let b = remembered?.bus ?? bus;
   let stored = storedPort(inst, b);
-  if (on === "installation" && !last && !stored && inst.control) { b = "can"; stored = storedPort(inst, b); }
+  // a new installation without a remembered connection whose current bus has no port: its sole configured route
+  if (on === "installation" && !last && !stored) {
+    const o = other(b);
+    const s = storedPort(inst, o);
+    if (s) { b = o; stored = s; }
+  }
   if (stored) return { ...stored, bus: b };
   if (last && last.bus === b) return { kind: last.kind, target: last.target, bus: b };
   return { kind: "serial", target: "", bus: b };
@@ -251,6 +280,15 @@ export function mqttSaveAction(stored: MqttSettings | null, used: MqttSettings):
     && stored.tls === used.tls && stored.base === used.base;
   return same ? "none" : "ask";
 }
+
+/** `mqttSaveAction` for the connection's installation; „Nur ansehen“ (null) keeps nothing, the broker lives only for
+ *  this session like the connection fields (`remembersFields`). */
+export const mqttKeep = (owner: string | null, stored: MqttSettings | null, used: MqttSettings): "save" | "none" | "ask" =>
+  owner ? mqttSaveAction(stored, used) : "none";
+
+/** Whether a connect stores its fields (kind, address or port, bus, pack choice, source) for the next start: with an
+ *  installation only; „Nur ansehen“ leaves nothing behind. */
+export const remembersFields = (owner: string | null) => owner !== null;
 
 /** One edit of a broker form: a password filled in from storage belongs to its host, port, user and TLS, so changing
  *  any of them clears it (it must never reach another broker); the topic prefix may change with it kept. A password

@@ -176,8 +176,9 @@ pub fn now_ms() -> i64 {
 pub struct Settings {
     /// Record while connected. Off by default.
     pub enabled: bool,
-    /// Pack addresses to record; empty = every polled pack.
-    pub packs: Vec<u8>,
+    /// What to record, per installation id; one without an entry records every polled pack. (An earlier global
+    /// `packs` list is no longer read: a second bank would have inherited it.)
+    pub targets: BTreeMap<String, Target>,
     /// Also record the master's Modbus system values (CAN socket bus only).
     pub system: bool,
     /// Minimum seconds between two rows of the same pack (0 = every poll).
@@ -190,7 +191,22 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: false, packs: vec![], system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 }
+        Settings { enabled: false, targets: BTreeMap::new(), system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 }
+    }
+}
+
+/// The packs to record of one installation: None = every polled pack, also ones found later; a list = only these
+/// (empty: none, only the master's values).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Target {
+    pub packs: Option<Vec<u8>>,
+}
+
+impl Settings {
+    /// Whether a pack of installation `site` is recorded.
+    pub fn records(&self, site: &str, address: u8) -> bool {
+        self.targets.get(site).and_then(|t| t.packs.as_ref()).is_none_or(|list| list.contains(&address))
     }
 }
 
@@ -203,6 +219,8 @@ pub struct Status {
     pub bytes: u64,
     /// rows written since the app started
     pub rows: u64,
+    /// the time of the latest row written since the app started (pack or master)
+    pub last_row: Option<i64>,
     /// the database is being prepared (a migration of a big file takes a while); recording starts after it
     pub preparing: bool,
     /// connected, but waiting until the bank is decided (`bank.rs`): nothing is recorded meanwhile
@@ -237,6 +255,7 @@ pub struct History {
     last_status: HashMap<u8, i64>,
     last_maintain: i64,
     rows: u64,
+    last_row: Option<i64>,
     error: Option<String>,
 }
 
@@ -353,6 +372,7 @@ impl History {
             path: self.path.as_ref().map(|p| p.display().to_string()),
             bytes,
             rows: self.rows,
+            last_row: self.last_row,
             preparing: self.preparing,
             held: self.settings.enabled && self.link.is_some() && self.held,
             held_reason: if self.settings.enabled && self.link.is_some() && self.held { self.held_reason } else { None },
@@ -458,7 +478,7 @@ impl History {
     /// read), values per the interval at the telemetry's own read time (`read_at`, else `t`).
     pub fn pack(&mut self, t: i64, address: u8, update: &Value) {
         let (event_t, t) = (t, update["read_at"].as_i64().unwrap_or(t));
-        if !self.settings.packs.is_empty() && !self.settings.packs.contains(&address) {
+        if self.link.as_ref().is_some_and(|l| !self.settings.records(&l.0, address)) {
             return;
         }
         let Some((session, site_key)) = self.session() else { return };
@@ -507,6 +527,7 @@ impl History {
         match r {
             Ok(true) => {
                 self.rows += 1;
+                self.last_row = Some(self.last_row.map_or(t, |l| l.max(t)));
                 self.error = None;
             }
             Ok(false) => {}
@@ -1439,8 +1460,7 @@ pub fn series(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], cel
     let to = to.max(from + 1);
     let sessions = "session IN (SELECT id FROM sessions WHERE site = ?1)";
     let in_site = IN_SITE;
-    let pack_list = if packs.is_empty() { "0".to_string() } else { packs.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",") };
-    let in_packs = format!("pack IN ({pack_list})");
+    let in_packs = format!("pack IN ({})", pack_list(packs));
 
     // typical interval: span per row of the busiest source
     let busiest: i64 = db
@@ -1599,12 +1619,47 @@ fn f(v: Option<i64>, scale: f64) -> Value {
     v.map_or(Value::Null, |v| json!(v as f64 / scale))
 }
 
+/// `pack IN (…)` for a list of addresses; an empty list matches no row (never pack 00).
+fn pack_list(packs: &[u8]) -> String {
+    if packs.is_empty() { "NULL".to_string() } else { packs.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",") }
+}
+
+/// The CSV files of an export: the packs' file (`None` without packs) and the master's (`None` without its rows).
+/// Without packs the master's rows go into the chosen file itself; with both, the master's file is `<stem>_master.csv`
+/// next to it. The save dialog asked only about the chosen file, so a companion that already exists is never
+/// overwritten: then both get a fresh name (`<stem>-2.csv` + `<stem>-2_master.csv`, …) where neither exists.
+pub fn csv_targets(out: &Path, packs: bool, master: bool) -> (Option<PathBuf>, Option<PathBuf>) {
+    if !packs {
+        return (None, master.then(|| out.to_path_buf()));
+    }
+    if !master {
+        return (Some(out.to_path_buf()), None);
+    }
+    let stem = out.file_stem().map_or("export".into(), |s| s.to_string_lossy().into_owned());
+    let ext = out.extension().map_or("csv".into(), |s| s.to_string_lossy().into_owned());
+    let companion = |stem: &str| out.with_file_name(format!("{stem}_master.{ext}"));
+    if !companion(&stem).exists() {
+        return (Some(out.to_path_buf()), Some(companion(&stem)));
+    }
+    let mut n = 2;
+    loop {
+        let s = format!("{stem}-{n}");
+        let main = out.with_file_name(format!("{s}.{ext}"));
+        if !main.exists() && !companion(&s).exists() {
+            return (Some(main), Some(companion(&s)));
+        }
+        n += 1;
+    }
+}
+
 /// Write a span as JSON Lines (the recording format, readable by earlier versions and by import) or CSV
-/// (one file for the packs, one for the master if it has values).
-pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], format: Format, out: &Path) -> Result<ExportStats, String> {
+/// (one file for the packs, one for the master if it has values, see `csv_targets`). `packs` empty: no pack rows;
+/// `system`: the master's rows too.
+#[allow(clippy::too_many_arguments)]
+pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], system: bool, format: Format, out: &Path) -> Result<ExportStats, String> {
     let mut stats = ExportStats::default();
     let in_site = IN_SITE;
-    let pack_list = if packs.is_empty() { "0".to_string() } else { packs.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",") };
+    let pack_list = pack_list(packs);
     let io = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut ps = db
         .prepare(&format!(
@@ -1614,7 +1669,9 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], for
         ))
         .map_err(e2s)?;
     let mut ss = db
-        .prepare(&format!("SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE {in_site} AND t >= ?2 AND t <= ?3 ORDER BY t"))
+        .prepare(&format!(
+            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE {in_site} AND ?4 AND t >= ?2 AND t <= ?3 ORDER BY t"
+        ))
         .map_err(e2s)?;
 
     let pack_json = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
@@ -1651,9 +1708,9 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], for
     match format {
         Format::Jsonl => {
             let mut w = BufWriter::new(std::fs::File::create(out).map_err(io)?);
-            writeln!(w, "{}", json!({ "t": from, "start": { "packs": packs, "system": true, "interval_s": 0, "bus": "", "site": site, "export": true } })).map_err(io)?;
+            writeln!(w, "{}", json!({ "t": from, "start": { "packs": packs, "system": system, "interval_s": 0, "bus": "", "site": site, "export": true } })).map_err(io)?;
             let mut pr = ps.query(params![site, from, to]).map_err(e2s)?;
-            let mut sr = ss.query(params![site, from, to]).map_err(e2s)?;
+            let mut sr = ss.query(params![site, from, to, system]).map_err(e2s)?;
             let mut p = pr.next().map_err(e2s)?.map(pack_json).transpose().map_err(e2s)?;
             let mut s = sr.next().map_err(e2s)?.map(sys_json).transpose().map_err(e2s)?;
             // merge both, in time order
@@ -1702,44 +1759,51 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], for
                 )
                 .map_err(e2s)?;
             let (ncells, ntemps) = (ncells as usize, ntemps as usize);
-            let mut w = BufWriter::new(std::fs::File::create(out).map_err(io)?);
-            let mut head = "time_utc,pack,samples,current_a,soc_pct,voltage_v,remaining_ah,cycles,ambient_c,mosfet_c".to_string();
-            (1..=ncells).for_each(|i| head += &format!(",cell_{i}_v"));
-            (1..=ntemps).for_each(|i| head += &format!(",temp_{i}_c"));
-            writeln!(w, "{head}").map_err(io)?;
+            let mut sr = ss.query(params![site, from, to, system]).map_err(e2s)?;
+            let mut first = sr.next().map_err(e2s)?.map(sys_json).transpose().map_err(e2s)?;
+            // both destinations are settled before either is written
+            let (pack_out, master_out) = csv_targets(out, !packs.is_empty(), first.is_some());
+            // a fresh name is created exclusively; the chosen file was confirmed in the save dialog
+            let create = |p: &Path| {
+                let res = if p == out { std::fs::File::create(p) } else { std::fs::OpenOptions::new().write(true).create_new(true).open(p) };
+                res.map(BufWriter::new).map_err(|e| format!("{}: {e}", p.display()))
+            };
             // plain numbers (50, not 50.0), empty for missing values
             let cell = |v: &Value| match (v.as_i64(), v.as_f64()) {
                 (Some(i), _) => i.to_string(),
                 (None, Some(x)) => x.to_string(),
                 _ => String::new(),
             };
-            let mut pr = ps.query(params![site, from, to]).map_err(e2s)?;
-            while let Some(r) = pr.next().map_err(e2s)? {
-                let (t, v) = pack_json(r).map_err(e2s)?;
-                let tm = &v["pack"]["telemetry"];
-                let mut line = format!("{},{},{}", iso(t), tm["address"], tm["samples"]);
-                for k in ["current", "soc", "pack_voltage", "remaining_capacity_ah", "cycles", "ambient_temperature", "power_temperature"] {
-                    line += &format!(",{}", cell(&tm[k]));
-                }
-                for (key, count) in [("cell_voltages", ncells), ("cell_temperatures", ntemps)] {
-                    let a = tm[key].as_array();
-                    for i in 0..count {
-                        line += &format!(",{}", a.and_then(|a| a.get(i)).map_or(String::new(), cell));
+            if let Some(pack_out) = pack_out {
+                let mut w = create(&pack_out)?;
+                let mut head = "time_utc,pack,samples,current_a,soc_pct,voltage_v,remaining_ah,cycles,ambient_c,mosfet_c".to_string();
+                (1..=ncells).for_each(|i| head += &format!(",cell_{i}_v"));
+                (1..=ntemps).for_each(|i| head += &format!(",temp_{i}_c"));
+                writeln!(w, "{head}").map_err(io)?;
+                let mut pr = ps.query(params![site, from, to]).map_err(e2s)?;
+                while let Some(r) = pr.next().map_err(e2s)? {
+                    let (t, v) = pack_json(r).map_err(e2s)?;
+                    let tm = &v["pack"]["telemetry"];
+                    let mut line = format!("{},{},{}", iso(t), tm["address"], tm["samples"]);
+                    for k in ["current", "soc", "pack_voltage", "remaining_capacity_ah", "cycles", "ambient_temperature", "power_temperature"] {
+                        line += &format!(",{}", cell(&tm[k]));
                     }
+                    for (key, count) in [("cell_voltages", ncells), ("cell_temperatures", ntemps)] {
+                        let a = tm[key].as_array();
+                        for i in 0..count {
+                            line += &format!(",{}", a.and_then(|a| a.get(i)).map_or(String::new(), cell));
+                        }
+                    }
+                    writeln!(w, "{line}").map_err(io)?;
+                    stats.rows += 1;
                 }
-                writeln!(w, "{line}").map_err(io)?;
-                stats.rows += 1;
+                w.flush().map_err(io)?;
+                stats.files.push(pack_out.display().to_string());
             }
-            w.flush().map_err(io)?;
-            stats.files.push(out.display().to_string());
 
             // the master's file only if it has values, streamed the same way
-            let mut sr = ss.query(params![site, from, to]).map_err(e2s)?;
-            let mut first = sr.next().map_err(e2s)?.map(sys_json).transpose().map_err(e2s)?;
-            if first.is_some() {
-                let stem = out.file_stem().map_or("export".into(), |s| s.to_string_lossy().into_owned());
-                let path = out.with_file_name(format!("{stem}_master.csv"));
-                let mut w = BufWriter::new(std::fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+            if let Some(path) = master_out {
+                let mut w = create(&path)?;
                 let keys = ["current", "soc", "voltage", "charge_current_limit", "discharge_current_limit", "charge_voltage_limit", "highest_cell_voltage", "lowest_cell_voltage"];
                 writeln!(w, "time_utc,current_a,soc_pct,voltage_v,charge_limit_a,discharge_limit_a,charge_voltage_v,highest_cell_v,lowest_cell_v").map_err(io)?;
                 while let Some((t, v)) = first.take() {
@@ -2074,9 +2138,36 @@ mod tests {
     }
 
     #[test]
+    fn the_recording_target_belongs_to_its_installation() {
+        let (path, mut h) = temp_db("targets");
+        // A records only pack 1; B has no entry (every pack); C records no pack, only the master
+        let targets = BTreeMap::from([
+            ("inst-a".to_string(), Target { packs: Some(vec![1]) }),
+            ("inst-c".to_string(), Target { packs: Some(vec![]) }),
+        ]);
+        h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
+        let count = |site: &str| -> i64 {
+            reader(&path).unwrap().query_row("SELECT COUNT(*) FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1)", [site], |r| r.get(0)).unwrap_or(0)
+        };
+        for (site, t0) in [("inst-a", 0), ("inst-b", 10_000), ("inst-c", 20_000)] {
+            h.connected(site, "can");
+            h.pack(t0 + 1000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+            h.pack(t0 + 1000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+            h.system(t0 + 1500, &system_update(1.0));
+            h.disconnected();
+        }
+        assert_eq!((count("inst-a"), count("inst-b"), count("inst-c")), (1, 2, 0));
+        assert_eq!(h.status().last_row, Some(21_500));
+        // an old file's global list is not read any more
+        let old: Settings = serde_json::from_str(r#"{"enabled":true,"packs":[1]}"#).unwrap();
+        assert!(old.targets.is_empty() && old.records("inst-b", 2));
+    }
+
+    #[test]
     fn clearing_keeps_the_pack_list_and_the_parameter_states() {
         let (path, mut h) = temp_db("clear-keeps");
-        h.set_settings(Settings { enabled: true, packs: vec![1], ..Settings::default() }).unwrap();
+        let targets = BTreeMap::from([("inst-a".to_string(), Target { packs: Some(vec![1]) })]);
+        h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
         h.connected("inst-a", "can");
         h.pack(1000, 1, &pack_update(1, 1.0, &[3.3], &["cell_low"]));
         let db = Connection::open(&path).unwrap();
@@ -2312,10 +2403,10 @@ mod tests {
         let db = reader(&path).unwrap();
         let dir = path.parent().unwrap();
         let out = dir.join("export.jsonl");
-        let st = export(&db, "gw", 0, 10_000, &[2], Format::Jsonl, &out).unwrap();
+        let st = export(&db, "gw", 0, 10_000, &[2], true, Format::Jsonl, &out).unwrap();
         assert_eq!(st.rows, 10);
         let csv = dir.join("export.csv");
-        let st = export(&db, "gw", 0, 10_000, &[2], Format::Csv, &csv).unwrap();
+        let st = export(&db, "gw", 0, 10_000, &[2], true, Format::Csv, &csv).unwrap();
         assert_eq!(st.files.len(), 2);
         let text = std::fs::read_to_string(&csv).unwrap();
         assert!(text.starts_with("time_utc,pack,samples,current_a"));
@@ -2346,7 +2437,7 @@ mod tests {
         h.pack(3000, 2, &none);
         h.system(1500, &system_update(-12.5));
         let csv = path.parent().unwrap().join("s.csv");
-        let st = export(&reader(&path).unwrap(), "gw", 0, 10_000, &[2], Format::Csv, &csv).unwrap();
+        let st = export(&reader(&path).unwrap(), "gw", 0, 10_000, &[2], true, Format::Csv, &csv).unwrap();
         assert_eq!(st.rows, 4);
         // the text of the version that collected all rows first, unchanged
         assert_eq!(std::fs::read_to_string(&csv).unwrap(), "time_utc,pack,samples,current_a,soc_pct,voltage_v,remaining_ah,cycles,ambient_c,mosfet_c,cell_1_v,cell_2_v,cell_3_v,temp_1_c,temp_2_c
@@ -2357,6 +2448,47 @@ mod tests {
         assert_eq!(std::fs::read_to_string(csv.with_file_name("s_master.csv")).unwrap(), "time_utc,current_a,soc_pct,voltage_v,charge_limit_a,discharge_limit_a,charge_voltage_v,highest_cell_v,lowest_cell_v
 1970-01-01T00:00:01.500Z,-12.5,50,53.2,150,200,56,3.34,3.3
 ");
+    }
+
+    #[test]
+    fn an_empty_pack_choice_exports_no_pack_and_the_master_only_when_asked() {
+        let (path, mut h) = temp_db("csv-scope");
+        h.set_settings(Settings { enabled: true, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        h.pack(1000, 0, &pack_update(0, 1.0, &[3.25], &[]));
+        h.system(1500, &system_update(-12.5));
+        let db = reader(&path).unwrap();
+        let dir = path.parent().unwrap();
+        // no packs, no master: nothing at all (never pack 00)
+        let st = export(&db, "gw", 0, 10_000, &[], false, Format::Csv, &dir.join("none.csv")).unwrap();
+        assert_eq!((st.rows, st.files.len()), (0, 0));
+        assert!(!dir.join("none.csv").exists());
+        let st = export(&db, "gw", 0, 10_000, &[], false, Format::Jsonl, &dir.join("none.jsonl")).unwrap();
+        assert_eq!(st.rows, 0);
+        // the master alone goes into the chosen file
+        let st = export(&db, "gw", 0, 10_000, &[], true, Format::Csv, &dir.join("sys.csv")).unwrap();
+        assert_eq!((st.rows, st.files.clone()), (1, vec![dir.join("sys.csv").display().to_string()]));
+        assert!(std::fs::read_to_string(dir.join("sys.csv")).unwrap().starts_with("time_utc,current_a"));
+        // the series without packs has no pack 00 either
+        assert!(series(&db, "gw", 0, 10_000, &[], None, 100).unwrap().packs.is_empty());
+    }
+
+    #[test]
+    fn an_existing_master_file_is_never_overwritten() {
+        let (path, mut h) = temp_db("csv-pair");
+        h.set_settings(Settings { enabled: true, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        h.pack(1000, 2, &pack_update(2, 1.0, &[3.25], &[]));
+        h.system(1500, &system_update(-12.5));
+        let dir = path.parent().unwrap();
+        std::fs::write(dir.join("x_master.csv"), "earlier").unwrap();
+        std::fs::write(dir.join("x-2.csv"), "earlier").unwrap();
+        let st = export(&reader(&path).unwrap(), "gw", 0, 10_000, &[2], true, Format::Csv, &dir.join("x.csv")).unwrap();
+        // both destinations checked before writing: a fresh pair where neither exists
+        assert_eq!(st.files, vec![dir.join("x-3.csv").display().to_string(), dir.join("x-3_master.csv").display().to_string()]);
+        assert_eq!(std::fs::read_to_string(dir.join("x_master.csv")).unwrap(), "earlier");
+        assert_eq!(std::fs::read_to_string(dir.join("x-2.csv")).unwrap(), "earlier");
+        assert!(!dir.join("x.csv").exists());
     }
 
     #[test]
@@ -2381,7 +2513,7 @@ mod tests {
         assert_eq!(before.0[0], (5, 3400, 3000), "the minute keeps the extremes of its answers");
         assert_eq!(before.1, vec![("cell_high".to_string(), base + 10_000, Some(base + 40_000))]);
         let out = path.parent().unwrap().join("ev.jsonl");
-        export(&reader(&path).unwrap(), "gw", 0, base + DAY_MS, &[2], Format::Jsonl, &out).unwrap();
+        export(&reader(&path).unwrap(), "gw", 0, base + DAY_MS, &[2], true, Format::Jsonl, &out).unwrap();
         h.clear(None).unwrap();
         let st = h.import(&out, "gw").unwrap();
         assert_eq!((st.rows, st.events), (2, 1));
@@ -2666,7 +2798,7 @@ mod tests {
         h.maintain(3 * DAY_MS);
         let dir = path.parent().unwrap();
         let out = dir.join("ranges.jsonl");
-        export(&reader(&path).unwrap(), "gw", 0, DAY_MS, &[2], Format::Jsonl, &out).unwrap();
+        export(&reader(&path).unwrap(), "gw", 0, DAY_MS, &[2], true, Format::Jsonl, &out).unwrap();
         // an earlier version's export of a minute row (samples, no ranges), an even older one (no samples either, on the
         // minute) and a single answer
         let old = dir.join("old.jsonl");
@@ -2764,7 +2896,7 @@ mod tests {
         assert_eq!(merged[2], (base + 3 * MINUTE_MS, 1, Some(0b10), Some(1), Some(1)));
         // export and import: the same values, the minute row's counts and its number of answers included
         let out = path.parent().unwrap().join("balancing.jsonl");
-        export(&reader(&path).unwrap(), "inst-b", 0, i64::MAX, &[5], Format::Jsonl, &out).unwrap();
+        export(&reader(&path).unwrap(), "inst-b", 0, i64::MAX, &[5], true, Format::Jsonl, &out).unwrap();
         h.clear(None).unwrap();
         h.import(&out, "inst-c").unwrap();
         assert_eq!(bal_rows(&path, "inst-c"), merged);

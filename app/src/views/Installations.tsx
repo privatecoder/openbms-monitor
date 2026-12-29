@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Archive, ArchiveRestore, Building2, ChevronDown, ChevronRight, FolderOpen, Merge, Pencil, Plus, Trash2 } from "lucide-react";
 import { api, isDemo, type Installation, type InstallationOverview, type MqttSettings, type PlaceView } from "../api";
@@ -36,6 +36,8 @@ export function Installations({ maint, connected, onParameters }: {
   const { t } = useTranslation();
   const [archived, setArchived] = useState(false);
   const [open, setOpen] = useState<string | null>(maint.installation);
+  // another installation chosen (also one created just now): its card opens, so its settings are the ones edited
+  useEffect(() => { if (maint.installation) setOpen(maint.installation); }, [maint.installation]);
   const [unassigned, setUnassigned] = useState<string[]>([]);
   useEffect(() => { void maint.loadLists(); api.logsUnassigned().then(setUnassigned).catch(() => setUnassigned([])); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const nArchived = maint.installations.filter((i) => i.archived).length;
@@ -97,6 +99,8 @@ function Card({ inst, maint, connected, expanded, onToggle, onParameters }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  // „A trennen und B öffnen“ asked for: the card itself ("choose") or its stored parameter states ("params")
+  const [switchAsk, setSwitchAsk] = useState<"choose" | "params" | null>(null);
   const others = maint.installations.filter((o) => o.id !== inst.id);
   const suggestion = mergeSuggestion(inst, maint.installations);
   const chosen = maint.installation === inst.id;
@@ -106,8 +110,17 @@ function Card({ inst, maint, connected, expanded, onToggle, onParameters }: {
   const may = (a: Parameters<typeof decideUi>[0]) => lockProps(decideUi(a, facts), t);
   const date = (ms: number) => new Date(ms).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" });
 
-  const load = () => api.installationOverview(inst.id).then(setView).catch((e) => setError(String(e)));
+  const load = () => api.installationOverview(inst.id).then((v) => { setView(v); return v; }).catch((e) => { setError(String(e)); return null; });
+  // the connected installation's recording grows: its card follows, so the export offers a first recording too
+  useEffect(() => {
+    if (!expanded || !chosen || !connected) return;
+    const id = window.setInterval(() => void load(), 20_000);
+    return () => window.clearInterval(id);
+  }, [expanded, chosen, connected]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (expanded || deleting) void load(); }, [expanded, deleting]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the chosen installation's card comes into view when it opens (a new one is often at the end of the list)
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (expanded && chosen) ref.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" }); }, [expanded, chosen]);
 
   const act = async (f: () => Promise<unknown>, after?: string) => {
     setBusy(true); setError(null); setDone(null);
@@ -123,7 +136,7 @@ function Card({ inst, maint, connected, expanded, onToggle, onParameters }: {
   const merge = (to: Installation) => act(() => api.installationMerge(inst.id, to.id).then(() => (chosen ? maint.switchTo(to.id) : undefined)), t("inst.merged", { name: to.name }));
 
   return (
-    <Panel className={cn("space-y-3 p-4", chosen && "border-charge/60")}>
+    <div ref={ref}><Panel className={cn("space-y-3 p-4", chosen && "border-charge/60")}>
       <div className="flex flex-wrap items-start gap-3">
         <button onClick={onToggle} className="mt-0.5 text-muted hover:text-ink" aria-label={t("inst.packs")} aria-expanded={expanded}>
           {expanded ? <ChevronDown className="h-5 w-5" /> : <ChevronRight className="h-5 w-5" />}
@@ -151,6 +164,9 @@ function Card({ inst, maint, connected, expanded, onToggle, onParameters }: {
         </div>
         <div className="flex flex-wrap items-center gap-1">
           {decideUi("installation.choose", facts).visible && <Button size="sm" variant="secondary" onClick={() => void maint.switchTo(inst.id)}>{t("inst.choose")}</Button>}
+          {decideUi("installation.switchConnected", facts).visible && (
+            <Button size="sm" variant="secondary" {...may("installation.switchConnected")} onClick={() => setSwitchAsk("choose")}>{t("inst.switchOpen", { from: maint.current?.name ?? "" })}</Button>
+          )}
           <Button size="sm" variant="ghost" disabled={actLocked(busy, false)} onClick={() => setRenaming(inst.name)} title={t("inst.rename")} aria-label={t("inst.rename")}><Pencil className="h-4 w-4" /></Button>
           <Button size="sm" variant="ghost" disabled={actLocked(busy, false)} onClick={() => act(() => api.installationArchive(inst.id, !inst.archived))} title={t(inst.archived ? "inst.unarchive" : "inst.archive")} aria-label={t(inst.archived ? "inst.unarchive" : "inst.archive")}>
             {inst.archived ? <ArchiveRestore className="h-4 w-4" /> : <Archive className="h-4 w-4" />}
@@ -206,14 +222,26 @@ function Card({ inst, maint, connected, expanded, onToggle, onParameters }: {
               <InfoIcon id="topic.installations" />
             </div>
           )}
-          {view && <ExportRow inst={inst} recorded={view.recorded} />}
+          {view && <ExportRow inst={inst} recorded={view.recorded} reload={load} />}
           {view && <p className="text-sm text-muted">{view.recorded ? t("inst.recorded", { count: view.recorded, from: date(view.recorded_from ?? 0), to: date(view.recorded_to ?? 0) }) : t("inst.notRecorded")}</p>}
-          {view && <Places places={view.places} logDir={view.log_dir} onParameters={() => onParameters(inst.id)} />}
+          {view && <Places places={view.places} logDir={view.log_dir}
+            onParameters={() => (decideUi("installation.switchConnected", facts).visible ? setSwitchAsk("params") : onParameters(inst.id))} />}
+        </div>
+      )}
+      {/* another installation is connected: switching ends that connection and its recording, said before it happens */}
+      {switchAsk && decideUi("installation.switchConnected", facts).visible && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-discharge p-3 text-sm">
+          <p className="flex-1">{t("inst.switchAsk", { from: maint.current?.name ?? "", to: inst.name })}</p>
+          <Button size="sm" variant="primary" {...may("installation.switchConnected")}
+            onClick={() => { const then = switchAsk; setSwitchAsk(null); if (then === "params") onParameters(inst.id); else void maint.switchTo(inst.id); }}>
+            {t("inst.switchOpen", { from: maint.current?.name ?? "" })}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setSwitchAsk(null)}>{t("maint.setup.cancel")}</Button>
         </div>
       )}
       {done && <p className="text-sm text-ok">{done}</p>}
       {error && <p className="text-sm text-alarm">{error}</p>}
-    </Panel>
+    </Panel></div>
   );
 }
 
@@ -225,16 +253,32 @@ function WiringSetting({ id, facts }: { id: string; facts: UiFacts }) {
   const w = useWiring(id);
   const d = decideUi("installation.editWiring", { ...facts, loaded: w.loaded });
   const why = d.locked ? d.reason : d.note;
+  // a save that failed says so beside the choice (the stored value stays and is shown), with the value to try again
+  const [failed, setFailed] = useState<{ text: string; value: Inverter } | null>(null);
+  const set = (i: Inverter) => {
+    setFailed(null);
+    void w.setInverter(i).then((e) => {
+      if (e === null) return;
+      const k = errorKey(e);
+      setFailed({ text: t("wiring.saveFailed", { err: t(k.key, k.params) }), value: i });
+    });
+  };
   return (
     <div className="space-y-1 text-sm">
       <span className="flex items-center gap-1.5 text-muted">{t("wiring.label")}<InfoIcon id="topic.wiring" /></span>
       <select className={input} value={w.inverter ?? ""} {...lockProps(d, t)} aria-label={t("wiring.label")}
-        onChange={(e) => { void w.setInverter(e.target.value as Inverter); }}>
+        onChange={(e) => set(e.target.value as Inverter)}>
         {!w.inverter && <option value="">{t("wiring.choose")}</option>}
         {INVERTERS.map((i) => <option key={i} value={i}>{t(`wiring.opt.${i}`)}</option>)}
       </select>
       <p className={cn("text-xs", w.inverter ? "text-muted" : "text-discharge")}>{w.inverter ? t(`wiring.note.${w.inverter}`) : t("wiring.unset")}</p>
       {why && w.loaded && <p className="text-xs text-muted">{t(why.key, why.params)}</p>}
+      {failed && (
+        <p className="text-xs text-alarm">
+          {failed.text}{" "}
+          <button className="underline hover:text-ink disabled:opacity-60" {...lockProps(d, t)} onClick={() => set(failed.value)}>{t("wiring.retry")}</button>
+        </p>
+      )}
     </div>
   );
 }

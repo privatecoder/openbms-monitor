@@ -9,6 +9,9 @@ import { flashBlocked, keyLabel, pendingPackLabel } from "./maint";
 export type UiAction =
   // Installations view, per installation card (`subject`)
   | "installation.choose"
+  /** another installation while one is connected: one explicit „A trennen und B öffnen“ (also for its stored
+   *  parameter states), never a silent switch */
+  | "installation.switchConnected"
   | "installation.editWiring"
   | "installation.editPacks"
   | "installation.delete"
@@ -100,9 +103,12 @@ export type UiAction =
   | "bmsHistory.cancel"
   /** BMS history: save what was read (`entries`) */
   | "bmsHistory.save"
+  /** BMS history over the CAN socket: the pack's 64/03 got no answer on this link (`available: false`): ask it again
+   *  on a click, nothing written */
+  | "bmsHistory.recheck"
   /** notifications on or off (of the chosen installation) */
   | "notifications.toggle"
-  /** a notification threshold (only while they are on) */
+  /** a notification threshold (also while they are off, to prepare them) */
   | "notifications.field"
   /** record the master's system values (`available`: the CAN socket has them) */
   | "recording.system"
@@ -150,6 +156,11 @@ export type UiAction =
   | "app.navigate"
   /** after a connect where nothing answered: one click connects on the other bus that answered (`available`) */
   | "connection.otherBus"
+  /** while connected over RS485: search all addresses 0–15 again; what answers beyond the polled packs joins only on
+   *  this click (`busy`: a search runs) */
+  | "connection.searchBus"
+  /** packs found outside the chosen selection: poll them too, only on this click (`available`: there are some) */
+  | "connection.addFound"
   /** Parameters: load the installation's stored parameter states */
   | "params.loadStored"
   /** open a saved file's folder (not in the preview) */
@@ -306,6 +317,9 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
   switch (action) {
     case "installation.choose":
       return own || f.source !== null ? hide : show();
+    case "installation.switchConnected":
+      if (own || f.source === null) return hide;
+      return f.busy ? lock("lock.busy") : show();
     case "installation.editWiring":
       if (f.loaded === false) return lock("lock.loading");
       // the bus rule is bound when an RS485 connection opens; over MQTT nothing is sent to a BMS
@@ -456,11 +470,13 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       return f.reading ? show() : hide;
     case "bmsHistory.save":
       return f.entries && !f.reading ? show() : hide;
+    case "bmsHistory.recheck":
+      if (!f.connected || f.bus !== "can" || f.demo || f.available !== false) return hide;
+      return f.busy || f.reading ? lock("lock.busy") : show();
     case "notifications.toggle":
     case "notifications.field":
       if (!f.chosen) return lock("lock.noInstallation");
-      if (f.loaded === false) return lock("lock.loading");
-      return action === "notifications.field" && !f.enabled ? lock("lock.notifyOff") : show();
+      return f.loaded === false ? lock("lock.loading") : show();
     case "recording.system":
       return f.available ? show() : lock("rec.systemUnavailable");
     case "capture.toggle":
@@ -531,6 +547,12 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "connection.otherBus":
       if (!f.available || f.linkPhase !== "idle") return hide;
       return f.portHeld ? lock("lock.portHeld") : show();
+    case "connection.searchBus":
+    case "connection.addFound":
+      if (f.linkPhase !== "open" || f.way !== "bus" || f.demo) return hide;
+      if (action === "connection.addFound" && !f.available) return hide;
+      if (f.portHeld) return lock("lock.portHeld");
+      return f.busy ? lock("lock.busy") : show();
     case "params.loadStored":
       if (f.demo) return lock("lock.demo");
       return f.chosen ? show() : lock("lock.noInstallation");

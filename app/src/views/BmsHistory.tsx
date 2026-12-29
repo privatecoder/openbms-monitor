@@ -8,7 +8,7 @@ import { DiffText, readDiff, useBmsClock } from "../components/BmsClock";
 import { errorText } from "../control";
 import { accessHint, factsOf, offerable } from "../access";
 import { channelOf } from "../power";
-import { useReadCaps } from "../imageFlags";
+import { askBitsAgain, useReadCapsState } from "../imageFlags";
 import { Button } from "../components/ui/button";
 import { Panel } from "../components/ui/card";
 import { SevIcon } from "../components/widgets";
@@ -58,7 +58,15 @@ export function BmsHistory({ connected, bus, packs: livePacks, installation }: {
   // the history read exists where the catalog has the app's way for it: RS485-1/2, and the CAN socket with the pack's
   // read-capability bit 0 (from its own 64/03 on this link)
   const channel = channelOf(bus);
-  const caps = useReadCaps(connected && bus === "can" && !isDemo ? address : null, null, linkNow());
+  // asking, answered (null: the build offers nothing) and no answer are told apart; no answer can be asked again
+  const [capsTick, setCapsTick] = useState(0);
+  const [rechecking, setRechecking] = useState(false);
+  const { value: caps, phase: capsPhase } = useReadCapsState(connected && bus === "can" && !isDemo ? address : null, null, linkNow(), capsTick);
+  const recheck = async () => {
+    if (address === null) return;
+    setRechecking(true);
+    try { await askBitsAgain(address, linkNow()); } finally { setRechecking(false); setCapsTick((n) => n + 1); }
+  };
   // what may be done now (`locks.ts`): the read needs the direct connection, the chosen pack answering and the catalog's way
   const hfBase: UiFacts = { source: null, chosen: null, connected, address, answering: address !== null && livePacks.includes(address),
     offered: isDemo || (!!channel && offerable("read-history", channel, factsOf({ caps }))) };
@@ -129,6 +137,7 @@ export function BmsHistory({ connected, bus, packs: livePacks, installation }: {
 
   // what may be done now (`locks.ts`)
   const hf: UiFacts = { ...hfBase, reading, entries: all.length > 0 };
+  const recheckUi = decideUi("bmsHistory.recheck", { ...hf, bus, demo: isDemo, available: capsPhase === "failed" ? false : undefined, busy: rechecking });
   return (
     <div className="space-y-6">
       <Panel className="space-y-3 p-5">
@@ -148,9 +157,10 @@ export function BmsHistory({ connected, bus, packs: livePacks, installation }: {
           {reading ? t(canRead ? "bmsh.readingCan" : "bmsh.reading", { n: (progress ?? 0) + 1 })
             : !connected ? accessHint(t, "bmsh.needConnection")
             : canRead ? t("bmsh.canRead")
-            : bus === "can" && !isDemo ? (caps === null ? t("bmsh.canBusAsking") : accessHint(t, "bmsh.canBus"))
+            : bus === "can" && !isDemo ? (capsPhase === "asking" || rechecking ? t("bmsh.canBusAsking") : capsPhase === "failed" ? accessHint(t, "bmsh.canBusNoReply") : accessHint(t, "bmsh.canBus"))
             : t("bmsh.packBus")}
         </p>
+        {recheckUi.visible && <Button size="sm" {...lockProps(recheckUi, t)} onClick={() => void recheck()}>{t("bmsh.askAgain")}</Button>}
         {usable && clock && (
           <p className="text-sm">
             {"error" in clock ? <span className="text-alarm">{t("clock.readError", { err: clock.error })}</span> : <DiffText diff={diff!} />}
