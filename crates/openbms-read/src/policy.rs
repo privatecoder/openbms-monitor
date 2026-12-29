@@ -42,6 +42,14 @@ impl Scope {
     pub fn restricted(&self) -> bool {
         matches!(self, Scope::Only { .. })
     }
+    /// This scope allows everything `other` allowed (the same or wider).
+    pub fn covers(&self, other: &Scope) -> bool {
+        match (self, other) {
+            (Scope::All(_), _) => true,
+            (Scope::Only { .. }, Scope::All(_)) => false,
+            (Scope::Only { installations: a }, Scope::Only { installations: b }) => b.is_subset(a),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,11 +128,13 @@ pub fn current(root: Option<&DataRoot>) -> Policy {
     root.and_then(|r| r.read_small(schema::POLICY_FILE, MAX_BYTES)).and_then(|b| parse(&b).ok().flatten()).unwrap_or_default()
 }
 
-/// Whether `before` still holds under `now` for a result about `installations`: same or wider grants, serials not newly
-/// masked. Returns the code to answer with instead, if any. A narrowed scope reads as an unknown installation.
-pub fn still_allows(now: &Res<Policy>, installations: &[&str], sql: bool) -> Result<(), Code> {
+/// Whether the policy a call was admitted under (`before`) still holds under `now` for its result: the scope must cover
+/// the admitted one (a result may depend on more than the installations it names, e.g. user datasheets or live data of
+/// „Nur ansehen“), and the expert switch must still be on for an expert result. Returns the code to answer with instead.
+/// A narrowed scope reads as an unknown installation.
+pub fn still_allows(before: &Policy, now: &Res<Policy>, installations: &[&str], sql: bool) -> Result<(), Code> {
     let p = now.as_ref().map_err(|f| f.code)?;
-    if installations.iter().any(|i| !p.scope.allows(i)) {
+    if !p.scope.covers(&before.scope) || installations.iter().any(|i| !p.scope.allows(i)) {
         return Err(Code::UnknownInstallation);
     }
     if sql && !p.sql_allowed() {
@@ -179,11 +189,15 @@ mod tests {
     #[test]
     fn a_narrowed_scope_or_switched_off_access_discards_a_result() {
         let wide = Policy { enabled: true, ..Policy::default() };
-        assert_eq!(still_allows(&Ok(wide.clone()), &["a"], false), Ok(()));
-        let narrow = Policy { scope: Scope::Only { installations: ["b".to_string()].into() }, ..wide.clone() };
-        assert_eq!(still_allows(&Ok(narrow), &["a"], false), Err(Code::UnknownInstallation));
-        assert_eq!(still_allows(&Err(Fail::new(Code::NotEnabled, 0)), &["a"], false), Err(Code::NotEnabled));
-        assert_eq!(still_allows(&Ok(wide), &[], true), Err(Code::NotEnabled));
+        assert_eq!(still_allows(&wide, &Ok(wide.clone()), &["a"], false), Ok(()));
+        let only = |ids: &[&str]| Policy { scope: Scope::Only { installations: ids.iter().map(|s| s.to_string()).collect() }, ..wide.clone() };
+        assert_eq!(still_allows(&wide, &Ok(only(&["b"])), &["a"], false), Err(Code::UnknownInstallation));
+        // a result naming no installation (user datasheets, „Nur ansehen“) is discarded too when the scope narrowed
+        assert_eq!(still_allows(&wide, &Ok(only(&[])), &[], false), Err(Code::UnknownInstallation));
+        assert_eq!(still_allows(&wide, &Ok(only(&["a"])), &["a"], false), Err(Code::UnknownInstallation), "all -> a: live data of another bank");
+        assert_eq!(still_allows(&only(&["a"]), &Ok(only(&["a", "b"])), &["a"], false), Ok(()), "wider is fine");
+        assert_eq!(still_allows(&wide, &Err(Fail::new(Code::NotEnabled, 0)), &["a"], false), Err(Code::NotEnabled));
+        assert_eq!(still_allows(&wide, &Ok(wide.clone()), &[], true), Err(Code::NotEnabled));
         assert_ne!(Policy::default().scope_tag(), Policy { scope: Scope::Only { installations: BTreeSet::new() }, ..Policy::default() }.scope_tag());
     }
 }

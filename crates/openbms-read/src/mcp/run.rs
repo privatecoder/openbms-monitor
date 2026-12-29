@@ -95,7 +95,7 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
 fn publish(env: &Env, before: &Policy, out: Out, shown: &[String], expert: bool) -> Res<Value> {
     let now = env.policy();
     let ids: Vec<&str> = out.insts.iter().map(String::as_str).collect();
-    policy::still_allows(&now, &ids, expert).map_err(|c| Fail::new(c, 134))?;
+    policy::still_allows(before, &now, &ids, expert).map_err(|c| Fail::new(c, 134))?;
     let now = now.expect("checked");
     let mut v = out.value;
     if before.full_serials && !now.full_serials {
@@ -240,6 +240,14 @@ mod tests {
         assert_eq!(call(&gate, &e, tool(switch_off), Value::Null, CancelFlag::default()).await.unwrap_err().code, Code::NotEnabled);
         let e = env("run-narrow", &on());
         assert_eq!(call(&gate, &e, tool(narrow), Value::Null, CancelFlag::default()).await.unwrap_err().code, Code::UnknownInstallation);
+        // a result naming no installation (user datasheets, „Nur ansehen“ live data) after all -> none
+        fn narrow_unnamed(ctx: &Ctx, _: &Value) -> Res<Out> {
+            let p = Policy { enabled: true, scope: Scope::Only { installations: Default::default() }, ..Policy::default() };
+            std::fs::write(ctx.root.as_ref().unwrap().path().join("ai-access.json"), p.to_json()).unwrap();
+            Ok(Out::new(Value::Bool(true)))
+        }
+        let e = env("run-narrow-unnamed", &on());
+        assert_eq!(call(&gate, &e, tool(narrow_unnamed), Value::Null, CancelFlag::default()).await.unwrap_err().code, Code::UnknownInstallation);
         let e = env("run-mask", &Policy { full_serials: true, ..on() });
         assert_eq!(call(&gate, &e, tool(unmask), Value::Null, CancelFlag::default()).await.unwrap(), serde_json::json!({ "s": "…6789" }));
     }

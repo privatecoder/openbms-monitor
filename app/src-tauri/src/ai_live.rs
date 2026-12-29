@@ -250,14 +250,17 @@ fn handle(mut conn: std::os::unix::net::UnixStream, cache: &Cache, data: &std::p
 /// The response for the policy now: an error word when access is off, else the snapshot.
 pub fn response(cache: &Cache, data: &std::path::Path) -> String {
     let root = openbms_read::db::DataRoot::at(data);
-    match openbms_read::policy::load(root.as_ref()) {
-        Err(_) => "{\"error\":\"not_enabled\"}".to_string(),
-        Ok(p) => {
-            let g = cache.copy();
-            let body = openbms_read::live::snapshot(&g, &p, Instant::now()).to_string();
-            if body.len() > openbms_read::live::MAX_RESPONSE { "{\"error\":\"too_large\"}".to_string() } else { body }
-        }
-    }
+    let off = || "{\"error\":\"not_enabled\"}".to_string();
+    let Ok(p) = openbms_read::policy::load(root.as_ref()) else { return off() };
+    let g = cache.copy();
+    let body = openbms_read::live::snapshot(&g, &p, Instant::now()).to_string();
+    // the policy read again before sending: switched off or narrowed meanwhile, the snapshot is built again under it
+    let body = match openbms_read::policy::load(root.as_ref()) {
+        Err(_) => return off(),
+        Ok(q) if q.scope.covers(&p.scope) => body,
+        Ok(q) => openbms_read::live::snapshot(&g, &q, Instant::now()).to_string(),
+    };
+    if body.len() > openbms_read::live::MAX_RESPONSE { "{\"error\":\"too_large\"}".to_string() } else { body }
 }
 
 #[cfg(test)]
