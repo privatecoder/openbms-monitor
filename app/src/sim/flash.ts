@@ -23,6 +23,8 @@ const pinned = new Map<string, { attempt: number; side: FlashSide; image: Firmwa
 const pinKey = (inst: string, key: string, address: number) => `${inst}|${key}|${address}`;
 
 export function resetFlash() { series = null; pinned.clear(); }
+/** `firmware::series_open_for`: a series of this installation is confirmed and not ended (also after a stop) */
+export const seriesOpenFor = (installation: string) => series?.installation === installation;
 export const seriesState = () => series && { run: series.run, order: series.order, next: series.next, running: series.running, stopped: series.stopped };
 
 // the backend's texts (`openbms_flash::Error`, `firmware.rs`) in the language the command was sent with
