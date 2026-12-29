@@ -731,7 +731,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Expert: one numeric SELECT on the recording's views (v_pack, v_system, v_events, v_sessions) of one installation (`:site`).",
+      "description": "Expert: one numeric SELECT on the recording views (v_pack, v_system, v_events, v_sessions). The views hold every installation: filter with `WHERE site = :site` (bound to the given installation) for its rows only.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

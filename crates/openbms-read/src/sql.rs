@@ -131,20 +131,43 @@ fn alarm_case() -> String {
     format!("CASE e.key{whens} ELSE -1 END")
 }
 
-fn view_sql(v: &View) -> String {
+/// The inner view that does the casting: its name carries the call's secret `nonce`, so no statement can name a CTE
+/// after it. Only while SQLite expands it may base columns be read; a CTE named like the outer view gets nothing.
+fn inner(v: &View, nonce: &str) -> String {
+    format!("_{}_{nonce}", v.name)
+}
+
+fn view_sql(v: &View, nonce: &str) -> String {
     let cols: Vec<String> = v.cols.iter().map(|c| format!("{} AS \"{}\"", c.expr, c.name)).collect();
-    format!("CREATE TEMP VIEW {} AS SELECT {} FROM {}", v.name, cols.join(", "), v.from)
+    let names: Vec<String> = v.cols.iter().map(|c| format!("\"{}\"", c.name)).collect();
+    format!(
+        "CREATE TEMP VIEW {inner} AS SELECT {} FROM {}; CREATE TEMP VIEW {} AS SELECT {} FROM temp.{inner};",
+        cols.join(", "),
+        v.from,
+        v.name,
+        names.join(", "),
+        inner = inner(v, nonce)
+    )
+}
+
+/// A fresh secret per call (the process's random hasher keys), for the inner view names.
+pub fn nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    format!("{:016x}", h.finish())
 }
 
 /// The text columns of events and sessions as numbers, copied once per call into memory (temp schema): the site key,
 /// the alarm index and the severity index. No view ever reads a text column.
 fn numeric_copies(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(&format!(
-        "CREATE TEMP TABLE ev AS SELECT (SELECT s.id FROM main.sites s JOIN main.sessions x ON x.site = s.site WHERE x.id = e.session) AS site, e.id AS id,
-           e.pack AS pack, {} AS alarm_id,
-           CASE e.severity WHEN 'info' THEN 0 WHEN 'warning' THEN 1 WHEN 'protection' THEN 2 WHEN 'fault' THEN 3 ELSE -1 END AS severity_id,
-           e.start AS start, e.end AS \"end\" FROM main.events e;
-         CREATE TEMP TABLE ses AS SELECT (SELECT s.id FROM main.sites s WHERE s.site = x.site) AS site, x.id AS id, x.first AS first, x.last AS last FROM main.sessions x;",
+        "CREATE TEMP TABLE ev AS SELECT CAST((SELECT s.id FROM main.sites s JOIN main.sessions x ON x.site = s.site WHERE x.id = e.session) AS INTEGER) AS site,
+           CAST(e.id AS INTEGER) AS id, CAST(e.pack AS INTEGER) AS pack, CAST({} AS INTEGER) AS alarm_id,
+           CAST(CASE e.severity WHEN 'info' THEN 0 WHEN 'warning' THEN 1 WHEN 'protection' THEN 2 WHEN 'fault' THEN 3 ELSE -1 END AS INTEGER) AS severity_id,
+           CAST(e.start AS INTEGER) AS start, CAST(e.end AS INTEGER) AS \"end\" FROM main.events e;
+         CREATE TEMP TABLE ses AS SELECT CAST((SELECT s.id FROM main.sites s WHERE s.site = x.site) AS INTEGER) AS site, CAST(x.id AS INTEGER) AS id,
+           CAST(x.first AS INTEGER) AS first, CAST(x.last AS INTEGER) AS last FROM main.sessions x;",
         alarm_case()
     ))
 }
@@ -161,10 +184,10 @@ fn tables(c: &Connection) -> rusqlite::Result<Vec<String>> {
 }
 
 /// The trusted setup: numeric copies, the views (temp schema, in memory) and the helpers.
-fn setup(c: &Connection) -> rusqlite::Result<()> {
+pub fn setup(c: &Connection, nonce: &str) -> rusqlite::Result<()> {
     numeric_copies(c)?;
     for v in MANIFEST {
-        c.execute_batch(&view_sql(v))?;
+        c.execute_batch(&view_sql(v, nonce))?;
     }
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     let blob_u16 = |ctx: &rusqlite::functions::Context, signed: bool| -> rusqlite::Result<Option<i64>> {
@@ -190,26 +213,30 @@ fn setup(c: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn authorize(ctx: AuthContext<'_>, real: &[String]) -> Authorization {
-    let view = |n: &str| MANIFEST.iter().find(|v| v.name == n);
+fn authorize(ctx: AuthContext<'_>, real: &[String], nonce: &str) -> Authorization {
+    let outer = |n: &str| MANIFEST.iter().find(|v| v.name == n);
+    let inner_of = |n: &str| MANIFEST.iter().find(|v| inner(v, nonce) == n);
     match ctx.action {
         AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
         AuthAction::Function { function_name } => {
             let f = function_name.to_ascii_lowercase();
-            let allowed = FUNCTIONS.contains(&f.as_str()) && (!VIEW_ONLY.contains(&f.as_str()) || ctx.accessor.is_some_and(|a| view(a).is_some()));
+            // typeof only inside the casting views themselves
+            let allowed = FUNCTIONS.contains(&f.as_str()) && (!VIEW_ONLY.contains(&f.as_str()) || ctx.accessor.is_some_and(|a| inner_of(a).is_some()));
             if allowed { Authorization::Allow } else { Authorization::Deny }
         }
         AuthAction::Read { table_name, column_name } => {
-            // a view's own columns, and count(*) on a view
-            if let Some(v) = view(table_name).filter(|_| ctx.database_name.is_none_or(|d| d == "temp")) {
+            let in_temp = ctx.database_name.is_none_or(|d| d == "temp");
+            // a view's own (cast) columns, and count(*) on it
+            if let Some(v) = outer(table_name).or_else(|| inner_of(table_name)).filter(|_| in_temp) {
                 return if column_name.is_empty() || v.cols.iter().any(|c| c.name == column_name) { Authorization::Allow } else { Authorization::Deny };
             }
             // count(*) on the statement's own CTE (a name that is no table)
             if column_name.is_empty() && ctx.database_name.is_none() && !real.iter().any(|t| t.eq_ignore_ascii_case(table_name)) {
                 return Authorization::Allow;
             }
-            // a base column, only while that view is being expanded and only if it lists it (all numeric)
-            let Some(v) = ctx.accessor.and_then(view) else { return Authorization::Deny };
+            // a base column, only while the secret casting view is expanded and only if it lists it; whatever name a
+            // CTE takes, it never is that view
+            let Some(v) = ctx.accessor.and_then(inner_of) else { return Authorization::Deny };
             match v.base.iter().find(|(d, t, _)| ctx.database_name == Some(*d) && *t == table_name) {
                 Some((_, _, cols)) if cols.contains(&column_name) => Authorization::Allow,
                 _ => Authorization::Deny,
@@ -240,7 +267,7 @@ fn rejected(reason: u16) -> Fail {
 }
 
 /// Run `sql` for `site` on an open transaction with the views (authorizer and limits installed here).
-pub fn run(c: &Connection, sql: &str, site: i64, params: &[f64], max_rows: usize) -> Res<Value> {
+pub fn run(c: &Connection, nonce: &str, sql: &str, site: i64, params: &[f64], max_rows: usize) -> Res<Value> {
     if sql.len() > 4096 || !starts_with_select(sql) {
         return Err(rejected(110));
     }
@@ -249,7 +276,8 @@ pub fn run(c: &Connection, sql: &str, site: i64, params: &[f64], max_rows: usize
         c.set_limit(limit, v).or_fail()?;
     }
     let real = tables(c).or_fail()?;
-    c.authorizer(Some(move |ctx: AuthContext<'_>| authorize(ctx, &real))).or_fail()?;
+    let nonce = nonce.to_string();
+    c.authorizer(Some(move |ctx: AuthContext<'_>| authorize(ctx, &real, &nonce))).or_fail()?;
     let result = (|| {
         let mut st = c.prepare(sql).map_err(|e| match e {
             rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::OperationInterrupted => Fail::new(Code::Deadline, 111),
@@ -323,7 +351,7 @@ pub fn schema_tool(ctx: &Ctx, _: &Value) -> Res<Out> {
         "functions": FUNCTIONS.iter().filter(|f| !VIEW_ONLY.contains(f)).collect::<Vec<_>>(),
         "helpers": { "cell_mv(cells, i)": "cell i (1-based) in mV, unsigned", "temp_dc(temps, i)": "sensor i (1-based) in 0.1 °C, signed", "cell_count(cells)": "number of cells", "bal(balancing, i)": "1 if cell i balanced" },
         "alarm_ids": alarm_ids(), "severity_ids": ["info", "warning", "protection", "fault"],
-        "binding": "the installation's site key is bound as :site; up to 16 numbers as ? parameters",
+        "binding": "the views hold every installation: add WHERE site = :site (the given installation's key) for its rows only; up to 16 numbers as ? parameters",
         "rules": "one SELECT or WITH statement; numeric results only (text or blobs reject the result); at most 1000 rows",
     })))
 }
@@ -342,9 +370,10 @@ pub fn query_tool(ctx: &Ctx, args: &Value) -> Res<Out> {
         let m = ctx.maint()?;
         ctx.resolve(&m, id)?
     };
-    let h = db::open(ctx.root.as_ref(), DbFile::History, &ctx.deadline, setup)?;
+    let n = nonce();
+    let h = db::open(ctx.root.as_ref(), DbFile::History, &ctx.deadline, |c| setup(c, &n))?;
     let site: i64 = rusqlite::OptionalExtension::optional(h.conn.query_row("SELECT id FROM sites WHERE site = ?1", [&inst.id], |r| r.get(0))).or_fail()?.unwrap_or(-1);
-    let v = run(&h.conn, sql, site, &params, max_rows)?;
+    let v = run(&h.conn, &n, sql, site, &params, max_rows)?;
     Ok(Out { value: v, insts: vec![inst.id] })
 }
 
@@ -370,8 +399,8 @@ mod tests {
     }
 
     fn q(root: &DataRoot, sql: &str) -> Res<Value> {
-        let h = db::open(Some(root), DbFile::History, &Deadline::after(Duration::from_secs(10)), setup)?;
-        run(&h.conn, sql, 1, &[1.0], 100)
+        let h = db::open(Some(root), DbFile::History, &Deadline::after(Duration::from_secs(10)), |c| setup(c, "t1"))?;
+        run(&h.conn, "t1", sql, 1, &[1.0], 100)
     }
 
     #[test]
@@ -433,7 +462,7 @@ mod tests {
     #[test]
     fn every_manifest_column_exists() {
         let r = fixture("sql-manifest");
-        let h = db::open(Some(&r), DbFile::History, &Deadline::after(Duration::from_secs(10)), setup).unwrap();
+        let h = db::open(Some(&r), DbFile::History, &Deadline::after(Duration::from_secs(10)), |c| setup(c, "t1")).unwrap();
         for v in MANIFEST {
             for (db, table, cols) in v.base {
                 let have: Vec<String> =
@@ -457,20 +486,27 @@ mod tests {
             "WITH v_sessions AS (SELECT site AS s FROM sites) SELECT s >= 'gw' FROM v_sessions",
             "WITH v_sessions AS (SELECT bus AS s FROM sessions) SELECT s = 'x' FROM v_sessions",
             "WITH v_pack AS (SELECT site AS s FROM sites) SELECT s > 'a' FROM v_pack",
+            // the fixture keeps text in pack.current: a shadowing CTE must not see it uncast
+            "WITH v_pack AS (SELECT current AS c FROM pack) SELECT c > 'P' FROM v_pack",
+            "WITH v_pack AS (SELECT current FROM pack) SELECT sum(current) FROM v_pack",
+            "WITH v_pack AS (SELECT typeof(current) = 'text' AS c FROM pack) SELECT c FROM v_pack",
+            "WITH v_events AS (SELECT site FROM ev) SELECT site FROM v_events",
         ] {
             assert_eq!(q(&r, sql).unwrap_err().code, Code::SqlRejected, "{sql}");
         }
-        assert!(q(&r, "WITH v_pack AS (SELECT current FROM pack) SELECT sum(current) FROM v_pack").is_ok(), "numbers only");
+        // through the real view the text is its cast number: comparisons see only that
+        let v = q(&r, "SELECT current_ma > 'P', current_ma FROM v_pack WHERE site = :site ORDER BY t").unwrap();
+        assert_eq!(v["rows"], json!([[0, 5000], [0, 0]]));
     }
 
     #[test]
     fn rows_and_time_are_bounded() {
         let r = fixture("sql-bounds");
-        let h = db::open(Some(&r), DbFile::History, &Deadline::after(Duration::from_secs(10)), setup).unwrap();
-        let v = run(&h.conn, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000) SELECT x FROM n", 1, &[], 10).unwrap();
+        let h = db::open(Some(&r), DbFile::History, &Deadline::after(Duration::from_secs(10)), |c| setup(c, "t1")).unwrap();
+        let v = run(&h.conn, "t1", "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 5000) SELECT x FROM n", 1, &[], 10).unwrap();
         assert_eq!((v["rows"].as_array().unwrap().len(), v["truncated"].clone()), (10, json!(true)));
-        let h = db::open(Some(&r), DbFile::History, &Deadline::after(Duration::from_millis(200)), setup).unwrap();
-        let e = run(&h.conn, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n", 1, &[], 10).unwrap_err();
+        let h = db::open(Some(&r), DbFile::History, &Deadline::after(Duration::from_millis(200)), |c| setup(c, "t1")).unwrap();
+        let e = run(&h.conn, "t1", "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n", 1, &[], 10).unwrap_err();
         assert_eq!(e.code, Code::Deadline);
         assert_eq!(q(&r, &format!("SELECT 1 {}", " ".repeat(5000))).unwrap_err().code, Code::SqlRejected);
     }
