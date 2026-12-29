@@ -130,10 +130,10 @@ pub fn firmware_flush(state: &AppState, gen: u64) {
                 }
                 let Some(board) = s.firmware_board(&inst, *a, serial)? else { continue };
                 if let Some(o) = oem {
-                    s.put_firmware_oem(&inst, *a, board, o.value.clone().ok(), None, o.at_ms, o.ticket.seq, o.source.as_str())?;
+                    s.put_firmware_oem(&inst, *a, board, o.value.ok(), None, o.at_ms, o.ticket.seq, o.source.as_str())?;
                 }
                 if let Some(c) = can {
-                    s.put_firmware_oem(&inst, *a, board, None, c.value.clone().ok(), c.at_ms, c.ticket.seq, c.source.as_str())?;
+                    s.put_firmware_oem(&inst, *a, board, None, c.value.ok(), c.at_ms, c.ticket.seq, c.source.as_str())?;
                 }
                 if let Some(top) = oem.map(|o| o.ticket.seq).max(can.map(|o| o.ticket.seq)) {
                     written.push((*a, openbms_read::live::Half::Oem, top));

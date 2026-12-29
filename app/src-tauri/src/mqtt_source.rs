@@ -272,6 +272,9 @@ pub struct MetaPackView {
     pub ccl_at: Option<i64>,
 }
 
+/// What a 0x51 answer gives the live cache: the OEM numbers and the CAN code (`ai_live::device_of`).
+type DeviceSeen = (Option<(u8, u8)>, Option<Option<u8>>);
+
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // short-lived, one per feed message; boxing buys nothing here
 pub enum Effect {
@@ -285,7 +288,7 @@ pub enum Effect {
     MasterSerial(SerialValue),
     /// what the add-on read of a pack's firmware (0x51 numbers and CAN code, its 64/03), for the live cache; queued
     /// after the boot's `NewBoot`, so it lands in the resulting generation; `t`: the add-on's time of the read
-    Firmware { address: u8, device: Option<(Option<(u8, u8)>, Option<Option<u8>>)>, identity: Option<openbms_read::catalog::ExtSeen>, t: i64 },
+    Firmware { address: u8, device: Option<DeviceSeen>, identity: Option<openbms_read::catalog::ExtSeen>, t: i64 },
     RoundEnd,
 }
 
