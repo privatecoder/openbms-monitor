@@ -9,8 +9,8 @@ import type { Change } from "../paramWrite";
 import { cn } from "../lib/utils";
 import { useWriteTexts } from "./ParamEdit";
 import { Button } from "./ui/button";
+import { packNo as no } from "../format";
 
-const no = (a: number) => String(a).padStart(2, "0");
 
 /** A pack of the run and what its write came to (none yet: waiting or being written), after how many attempts, and
  *  whether it was given up after the last one. */

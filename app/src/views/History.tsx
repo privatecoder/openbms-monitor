@@ -16,8 +16,8 @@ import { BmsHistory } from "./BmsHistory";
 import { HealthReport } from "./HealthReport";
 import { neighbourPairs, usePairs, validPairs } from "../pairs";
 import { useHistoryStatus } from "./Recording";
+import { packNo as no } from "../format";
 
-const no = (a: number) => String(a).padStart(2, "0");
 const HOUR = 3_600_000;
 const MAX_POINTS = 1500;
 

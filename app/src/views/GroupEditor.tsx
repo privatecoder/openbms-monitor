@@ -7,6 +7,7 @@ import { splitEvenly, type Group } from "../groups";
 import { neighbourPairs, validPairs, type Pair } from "../pairs";
 import { InfoIcon } from "../help";
 import { cn } from "../lib/utils";
+import { packNo } from "../format";
 
 const input = "h-9 rounded-md border border-line bg-surface px-3 text-sm text-ink outline-none focus:border-charge";
 
@@ -60,7 +61,7 @@ export function GroupEditor({ open, onOpenChange, groups, packs, onSave, pairs, 
                       title={o >= 0 && !mine ? draft[o].name : undefined}
                       className={cn("h-8 w-10 rounded-md border font-display text-sm font-semibold",
                         mine ? "border-ink bg-ink text-surface" : o >= 0 ? "border-line text-muted/50 line-through" : "border-line hover:bg-sunken")}>
-                      {String(a).padStart(2, "0")}
+                      {packNo(a)}
                     </button>
                   );
                 })}
@@ -78,11 +79,11 @@ export function GroupEditor({ open, onOpenChange, groups, packs, onSave, pairs, 
               <div key={i} className="flex flex-wrap items-center gap-2 text-sm">
                 <span className="text-muted">{t("pairs.plus")}</span>
                 <select className={cn(input, "w-20")} value={p.plus} onChange={(e) => setPair(i, "plus", Number(e.target.value))}>
-                  {packs.map((a) => <option key={a} value={a}>{String(a).padStart(2, "0")}</option>)}
+                  {packs.map((a) => <option key={a} value={a}>{packNo(a)}</option>)}
                 </select>
                 <span className="text-muted">{t("pairs.minus")}</span>
                 <select className={cn(input, "w-20")} value={p.minus} onChange={(e) => setPair(i, "minus", Number(e.target.value))}>
-                  {packs.map((a) => <option key={a} value={a}>{String(a).padStart(2, "0")}</option>)}
+                  {packs.map((a) => <option key={a} value={a}>{packNo(a)}</option>)}
                 </select>
                 <Button variant="ghost" size="icon" aria-label={t("pairs.remove")} onClick={() => setPairDraft((d) => d.filter((_, j) => j !== i))}><Trash2 className="h-4 w-4" /></Button>
               </div>

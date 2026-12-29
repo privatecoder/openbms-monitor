@@ -2,8 +2,8 @@ import { Check, Minus } from "lucide-react";
 import type { ReactNode } from "react";
 import type { Group } from "../groups";
 import { cn } from "../lib/utils";
+import { packNo as no } from "../format";
 
-const no = (a: number) => String(a).padStart(2, "0");
 
 /** Groups as shown on the dashboard (only present packs), plus a section for packs in no group. */
 export function packSections(groups: Group[], packs: number[], ungrouped: string, allLabel: string): Group[] {

@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight, RefreshCw, type LucideIcon } from "lucide-re
 import { InfoIcon } from "../help";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
+import { packNo } from "../format";
 
 /** The pack the sections below the Parameters view's pack picker act on: their headers name it. */
 export const PackScope = createContext<number | null>(null);
@@ -24,7 +25,7 @@ export function SectionHead({ icon: I, title, help, open, onToggle, closedHint, 
     <>
       {onToggle && (open ? <ChevronDown className="h-4 w-4 shrink-0" aria-hidden /> : <ChevronRight className="h-4 w-4 shrink-0" aria-hidden />)}
       <I className="h-4 w-4 shrink-0" aria-hidden />{title}
-      {scope !== null && <span className="rounded bg-sunken px-1.5 text-xs font-normal text-muted tabular-nums">{t("par.scope.badge", { pack: String(scope).padStart(2, "0") })}</span>}
+      {scope !== null && <span className="rounded bg-sunken px-1.5 text-xs font-normal text-muted tabular-nums">{t("par.scope.badge", { pack: packNo(scope) })}</span>}
     </>
   );
   return (
@@ -62,7 +63,7 @@ export function PackPicker({ packs, address, setAddress, locked }: { packs: numb
       <label className="flex items-center gap-2 font-medium">{t("par.scope.label")}
         <select value={address ?? ""} onChange={(e) => setAddress(Number(e.target.value))} disabled={!!locked}
           className="h-8 rounded-md border border-line bg-surface px-2 text-sm font-normal text-ink outline-none focus:border-charge">
-          {packs.map((a) => <option key={a} value={a}>{t("par.scope.badge", { pack: String(a).padStart(2, "0") })}</option>)}
+          {packs.map((a) => <option key={a} value={a}>{t("par.scope.badge", { pack: packNo(a) })}</option>)}
         </select>
       </label>
       <span className="text-muted">{t("par.scope.hint")}</span>

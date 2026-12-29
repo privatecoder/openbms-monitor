@@ -14,9 +14,9 @@ import { Panel } from "../components/ui/card";
 import { FrameCapture } from "../components/FrameCapture";
 import { InfoIcon } from "../help";
 import { cn, fmt } from "../lib/utils";
+import { packNo } from "../format";
 
 const input = "h-9 w-28 rounded-md border border-line bg-surface px-3 text-sm text-ink outline-none focus:border-charge";
-const packNo = (a: number) => String(a).padStart(2, "0");
 const num = (s: string) => (s.trim() === "" ? undefined : Number(s.replace(",", ".")));
 
 /** Resistance diagnosis: zero at rest, live inner resistance, outer resistance against the busbar, pair currents. */

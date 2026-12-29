@@ -9,6 +9,7 @@ import { Button } from "../components/ui/button";
 import { checkUpdate, installUpdate, setAutoCheck, updateErrorKey, useUpdate } from "../update";
 import changelog from "../../../CHANGELOG.md?raw";
 import { StoragePanel } from "./Storage";
+import { num } from "../format";
 
 /** The changelog without its title and intro: from the first version heading on. */
 export const changelogBody = (text: string) => {
@@ -26,7 +27,7 @@ function UpdatePanel() {
   const { t } = useTranslation();
   const u = useUpdate();
   const pct = u.progress?.total ? Math.min(100, Math.round((u.progress.done / u.progress.total) * 100)) : null;
-  const mb = (n: number) => (n / 1_048_576).toFixed(1);
+  const mb = (n: number) => num(n / 1_048_576, 1);
   return (
     <Panel className="flex flex-col gap-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">

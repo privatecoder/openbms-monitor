@@ -11,8 +11,8 @@ import { SectionHead, StatusLine } from "./Section";
 import { Button } from "./ui/button";
 import { useNow } from "./live";
 import { accessHint } from "../access";
+import { packNo as no } from "../format";
 
-const no = (a: number) => String(a).padStart(2, "0");
 
 /** A clock read: the BMS time and the PC time of the read, so the BMS time can tick on. */
 type Read = { bms: BmsTime; at: number } | { error: string } | null;

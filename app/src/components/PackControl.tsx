@@ -15,9 +15,9 @@ import { useCurrent } from "./Calibration";
 import { SectionHead, StatusLine } from "./Section";
 import { SocStoreHint } from "./RemoteDiagnosis";
 import { Button } from "./ui/button";
+import { packNo as no } from "../format";
 
 const input = "h-8 w-28 rounded-md border border-line bg-surface px-2 text-sm text-ink outline-none focus:border-charge";
-const no = (a: number) => String(a).padStart(2, "0");
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** P79: SOC protection in %. */
 const P79 = 79;

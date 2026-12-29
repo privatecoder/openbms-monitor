@@ -8,10 +8,11 @@ import { Button } from "../components/ui/button";
 import { updateErrorKey } from "../update";
 import { InfoIcon } from "../help";
 import { size } from "./Recording";
+import { count, dateOnly } from "../format";
 
 type Kind = "clear" | "backups" | "empty";
 
-const date = (ms: number) => new Date(ms).toLocaleDateString();
+const date = dateOnly;
 const KNOWN = ["backup-inside-data", "open-import", "maint-missing", "history-preparing"];
 
 /** The text of a refusal or error of a storage command. */
@@ -65,11 +66,11 @@ export function StoragePanel() {
                   {c.key === "recording" && (
                     <span className="block text-xs text-muted">
                       {o.recording_span && o.recording_rows > 0
-                        ? t("about.storage.rows", { rows: o.recording_rows.toLocaleString(), from: date(o.recording_span[0]), to: date(o.recording_span[1]) })
+                        ? t("about.storage.rows", { rows: count(o.recording_rows), from: date(o.recording_span[0]), to: date(o.recording_span[1]) })
                         : t("about.storage.noRecording")}
                     </span>
                   )}
-                  {c.key === "installations" && o.bms_records > 0 && <span className="block text-xs text-muted">{t("about.storage.bms", { n: o.bms_records.toLocaleString() })}</span>}
+                  {c.key === "installations" && o.bms_records > 0 && <span className="block text-xs text-muted">{t("about.storage.bms", { n: count(o.bms_records) })}</span>}
                 </dt>
                 <dd className="text-right tabular-nums">{size(c.bytes)}</dd>
               </div>
@@ -147,7 +148,7 @@ function DeleteDialog({ kind, overview: o, onClose, onDone }: {
             <label className="block space-y-1">{t("about.storage.d.clearWhich")}
               <select className="h-9 w-full rounded-md border border-line bg-surface px-2 text-sm" value={which} onChange={(e) => setWhich(e.target.value)}>
                 <option value="">{t("about.storage.all")}</option>
-                {withRecording.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.recording_rows.toLocaleString()})</option>)}
+                {withRecording.map((i) => <option key={i.id} value={i.id}>{i.name} ({count(i.recording_rows)})</option>)}
               </select>
             </label>
             <p>{t("about.storage.d.clearText", { size: scopeBytes != null ? size(scopeBytes) : "…" })}</p>

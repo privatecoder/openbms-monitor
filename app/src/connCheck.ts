@@ -4,13 +4,13 @@ import { preselect, storedPort } from "./maint";
 import { DIP_MAX } from "./access";
 import { decode, kindOf } from "./errors";
 import type { UiFacts } from "./locks";
+import { packNo as pad } from "./format";
 
 /** what a connect's check heard when no pack answered */
 export type NoAnswer = { noise: boolean; intra: boolean; busy?: boolean };
 
 const BAUD: Record<Bus, number> = { pack: 19200, can: 9600 };
 const other = (b: Bus): Bus => (b === "pack" ? "can" : "pack");
-const pad = (a: number) => String(a).padStart(2, "0");
 
 /** the connect error `{ kind: "no-answer", noise, intra, busy }`, else null */
 export function noAnswer(e: unknown): NoAnswer | null {

@@ -2,6 +2,7 @@
  *  packs without a serial and the note of a write whose target could not be checked. */
 import { useSyncExternalStore } from "react";
 import type { IdentityView, OtherInstallation } from "./api";
+import { packNo } from "./format";
 
 // packs whose write went ahead without a serial to compare, on this connection (cleared at every connect)
 let unchecked: ReadonlySet<number> = new Set();
@@ -38,7 +39,7 @@ export function bankLine(ids: IdentityView[]): BankLine {
 export const noSerialPacks = (ids: IdentityView[]) => ids.filter((v) => v.kind === "unchecked").map((v) => v.address);
 
 /** „00, 03“ */
-export const packList = (packs: number[]) => packs.map((a) => String(a).padStart(2, "0")).join(", ");
+export const packList = (packs: number[]) => packs.map((a) => packNo(a)).join(", ");
 
 /** The battery serial field filled from the BMS serial („BMS-Nummer übernehmen“): what fits the field (30 characters),
  *  whether it was cut, and whether the CAN socket would show only part of it (first 22 characters). */
