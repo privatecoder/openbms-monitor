@@ -30,6 +30,7 @@ import { notifyTexts } from "./notifications";
 import { startUpdateChecks } from "./update";
 import { getRun, held, listenRun, useRun } from "./flashRun";
 import { isSim } from "./simMode";
+import { packNo } from "./format";
 
 const demoPack = isDemo || isSim ? new URLSearchParams(location.search).get("pack") : null;
 const demoView = isDemo || isSim ? new URLSearchParams(location.search).get("view") : null;
@@ -144,7 +145,7 @@ export default function App() {
           <MaintBanner alerts={maint.alerts} failed={maint.alertsFailed} flashing={flashing} onChanged={() => void maint.loadLists()} onShow={(id) => void show(id)} />
           {boards.map((b) => (
             <div key={b.address} role="status" className="mb-3 flex items-start gap-3 rounded-md border border-discharge p-3 text-sm">
-              <p className="flex-1">{t("inst.otherBoard", { pack: String(b.address).padStart(2, "0"), serial: b.serial, previous: b.previous })}</p>
+              <p className="flex-1">{t("inst.otherBoard", { pack: packNo(b.address), serial: b.serial, previous: b.previous })}</p>
               <button className="text-muted hover:text-ink" aria-label={t("inst.dismiss")} title={t("inst.dismiss")} onClick={() => setBoards((l) => l.filter((x) => x !== b))}><X className="h-4 w-4" /></button>
             </div>
           ))}

@@ -1,0 +1,105 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("./events", () => ({ send: vi.fn(), sent: [] }));
+import type { Endpoint } from "../api";
+import type { Parameters } from "../params";
+import { handler } from "./ipc";
+import { SCENARIOS } from "./scenarios";
+import { GW_CAN, K, RS } from "./scenarios/build";
+import { World } from "./world";
+
+const CAN: Endpoint = { kind: "tcp", addr: GW_CAN, bus: "can" };
+const RS485: Endpoint = { kind: "serial", path: RS, bus: "pack" };
+
+async function boot(id: string, endpoint: Endpoint) {
+  const sc = SCENARIOS.find((s) => s.id === id)!;
+  const w = new World(sc, { speed: 1000 });
+  try { localStorage.setItem("lang", "en"); } catch { /* node */ }
+  const call = handler(w);
+  const installation = sc.installation!.id;
+  await call("connect", { endpoint, installation, addresses: null });
+  return { w, call, installation };
+}
+const wire = (p: Parameters) => ({ raws: p.parameters.map((x) => x.raw), switches: [...p.function_switches] });
+/** read pack `address`, set P8 to `raw` and write it with the column's String 2 */
+async function editP8(call: ReturnType<typeof handler>, installation: string, address: number, raw: number, serial?: string | null) {
+  const read = await call("parameters", { address }) as Parameters & { bms_serial: string | null };
+  const base = wire(read);
+  const edited = { raws: [...base.raws], switches: [...base.switches] };
+  edited.raws[8] = raw;
+  return call("write_parameters", { address, installation, base, edited, restore: false, serial: serial === undefined ? read.bms_serial : serial, hardStop: false });
+}
+
+beforeEach(() => { vi.clearAllMocks(); });
+
+describe("parameter routes by bus, operation and address (finding 7)", () => {
+  it("the CAN socket: an original pack has no binary parameter service; read and write refuse, telemetry still comes", async () => {
+    const { w, call, installation } = await boot("bank6-mixed", CAN);
+    await expect(call("parameters", { address: 4 })).rejects.toMatch(/"error":"no-answer"/);
+    const before = [...w.bank.get(4)!.raws];
+    const base = wire(w.bank.get(4)!.parameters());
+    const edited = { raws: [...base.raws], switches: base.switches };
+    edited.raws[8] = 3420;
+    await expect(call("write_parameters", { address: 4, installation, base, edited, restore: false, serial: null, hardStop: false })).rejects.toMatch(/"error":"no-answer"/);
+    expect(w.bank.get(4)!.raws).toEqual(before);
+    // an EXT pack of the same bank reads and writes, the original one's live values come
+    await expect(editP8(call, installation, 1, 3420)).resolves.toMatchObject({ value: { kind: "written" } });
+    await expect(call("pack_live", { address: 4 })).resolves.toHaveProperty("telemetry");
+  });
+  it("RS485-1/2: a master polling its slaves does not answer parameter reads or writes; a slave does", async () => {
+    const { w, call, installation } = await boot("bank4-oem", RS485);
+    expect(w.masterPolls(w.bank)).toEqual([1, 2, 3]);
+    await expect(call("parameters", { address: 0 })).rejects.toMatch(/timeout/i);
+    const base = wire(w.bank.get(0)!.parameters());
+    const edited = { raws: [...base.raws], switches: base.switches };
+    edited.raws[8] = 3420;
+    await expect(call("write_parameters", { address: 0, installation, base, edited, restore: false, serial: null, hardStop: false })).rejects.toMatch(/"state":"failed"/);
+    expect(w.bank.get(0)!.raws[8]).not.toBe(3420);
+    await expect(editP8(call, installation, 1, 3420)).resolves.toMatchObject({ value: { kind: "written" } });
+    expect(w.bank.get(1)!.raws[8]).toBe(3420);
+  });
+});
+
+describe("board swaps refuse with the backend's codes (finding 10)", () => {
+  it("a parameter write over the CAN socket: the column's board is gone → changed", async () => {
+    const { w, call, installation } = await boot("one-full168-can", CAN);
+    const read = await call("parameters", { address: 0 }) as Parameters & { bms_serial: string };
+    w.bank.get(0)!.bms = "SIM-BMS-SWAP";
+    const base = wire(read);
+    const edited = { raws: [...base.raws], switches: base.switches };
+    edited.raws[8] = 3420;
+    await expect(call("write_parameters", { address: 0, installation, base, edited, restore: false, serial: read.bms_serial, hardStop: false })).rejects.toBe(JSON.stringify({ error: "changed", kind: "uart1" }));
+    // a column without a String 2 is refused the same way
+    w.bank.get(0)!.bms = read.bms_serial;
+    await expect(call("write_parameters", { address: 0, installation, base, edited, restore: false, serial: null, hardStop: false })).rejects.toMatch(/"error":"changed"/);
+  });
+  it("a full detection write: another board → board-changed; an older connection → fd-stale", async () => {
+    const { w, call, installation } = await boot("one-full168-can", CAN);
+    const gen = w.link!.gen;
+    const p = w.bank.get(0)!;
+    const setting = { mode: "active", threshold_mv: 3520, spread_mv: 20 };
+    const expected = p.bms;
+    p.bms = "SIM-BMS-SWAP";
+    await expect(call("full_detect_write", { installation, address: 0, setting, expected, buildId: p.build!.build_id, gen })).rejects.toMatch(/"error":"board-changed"/);
+    p.bms = expected;
+    await expect(call("full_detect_write", { installation, address: 0, setting, expected, buildId: p.build!.build_id, gen: gen - 1 })).rejects.toMatch(/"error":"fd-stale"/);
+    expect(p.fd.mode).toBe("monitor");
+  });
+});
+
+describe("set_serial follows the master's serial (finding 11)", () => {
+  it("a confirmed new master String 2: the installation and its board follow, the next search matches", async () => {
+    const { w, call, installation } = await boot("one-oem", RS485);
+    const r = await call("set_serial", { address: 0, installation, which: "bms", text: "SIM-BMS-NEW1" }) as { value: { master_updated: string[] } };
+    expect(r.value.master_updated).toEqual(["Anlage A"]);
+    const inst = w.store.get(installation);
+    expect(inst.master_serial).toBe("SIM-BMS-NEW1");
+    expect(w.store.current(inst, 0)).toMatchObject({ bms_serial: "SIM-BMS-NEW1", aliases: ["SIM-BMS-0001"] });
+    await call("disconnect", {});
+    const scan = await call("maint_scan_packs", { installation, port: K.rs }) as { bank: { state: string } };
+    expect(scan.bank.state).toBe("match");
+  });
+  it("a write over the CAN socket is refused: String 1/2 are written over RS485-1/2 only", async () => {
+    const { call, installation } = await boot("one-full168-can", CAN);
+    await expect(call("set_serial", { address: 0, installation, which: "bms", text: "SIM-BMS-NEW1" })).rejects.toMatch(/only on RS485-1\/2/);
+  });
+});

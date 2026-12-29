@@ -12,8 +12,8 @@ import { effectiveChargeRange } from "../cells/rules";
 import type { Cell } from "../cells/types";
 import type { PackEntry } from "../store";
 import { cn, fmt } from "../lib/utils";
+import { packNo as no } from "../format";
 
-const no = (a: number) => String(a).padStart(2, "0");
 export const cellName = (c: Cell) => [c.manufacturer, c.model, c.variant].filter(Boolean).join(" ");
 /** Configuration as on the pack label, e.g. 16S1P. */
 export const config = (series: number | undefined, parallel: number) => `${series ?? "?"}S${parallel}P`;

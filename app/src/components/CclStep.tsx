@@ -21,8 +21,10 @@ type Note = { text: string; tone: "ok" | "error" | "warn" } | null;
  *  persistent CCL decrease step, apart from the parameter table and every bulk path. Always the master (address 0),
  *  whichever pack is chosen. The value is read when the section appears and again after any change of link or master
  *  (`masterKey`); it is shown only from a confirmed read, never as a default. Saving is its own explicit action. */
-export function CclStepSection({ connected, bus, installation, packs, linkKey, locked, onBusy }: {
-  connected: boolean; bus: Bus | null; installation: string | null; packs: number; linkKey: string; locked?: boolean; onBusy?: (busy: boolean) => void;
+export function CclStepSection({ connected, bus, installation, packs, masterPolls, linkKey, locked, onBusy }: {
+  connected: boolean; bus: Bus | null; installation: string | null; packs: number;
+  /** the master may be polling (RS485-1/2 without an answer at address 0, `masterMayPoll`): then the halt is named */
+  masterPolls: boolean; linkKey: string; locked?: boolean; onBusy?: (busy: boolean) => void;
 }) {
   const { t } = useTranslation();
   const profile = useProfile();
@@ -75,7 +77,7 @@ export function CclStepSection({ connected, bus, installation, packs, linkKey, l
     return (
       <div className="space-y-2 border-t border-line pt-3 text-sm">
         <SectionHead icon={TrendingDown} title={t("ccl.title")} help="topic.cclStep" />
-        <StatusLine>{t("ccl.uncheckedU0")}</StatusLine>
+        <StatusLine>{t("ccl.uncheckedU0")}{masterPolls && ` ${t("ccl.uncheckedU0Polling")}`}</StatusLine>
         <Button size="sm" {...lockProps(recheck, t)} onClick={() => void again()}>{checking ? t("ccl.checking") : t("ccl.checkAgain")}</Button>
       </div>
     );
@@ -122,7 +124,7 @@ export function CclStepSection({ connected, bus, installation, packs, linkKey, l
           <>
             <StatusLine tone="ok">{t("ccl.value", { v: read.step.down })}{read.step.down === 1 ? ` ${t("ccl.isDefault")}` : ""}</StatusLine>
             <StatusLine>{t("ccl.up", { up: read.step.up, min: read.step.min, max: read.step.max })}</StatusLine>
-            {example > 0 && <StatusLine>{t("ccl.example", { n: example, a: bankStep(example, read.step.down) })}</StatusLine>}
+            {example > 0 && <StatusLine>{t("ccl.example", { count: example, a: bankStep(example, read.step.down) })}</StatusLine>}
           </>
         ) : <StatusLine tone="warn">{t("ccl.unread")}</StatusLine>}
       {read && !edit.visible && <StatusLine>{t("ccl.viewOnly")}</StatusLine>}

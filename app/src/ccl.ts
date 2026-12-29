@@ -81,7 +81,7 @@ export function feedCclLines(v: Pick<FeedCcl, "state" | "step" | "at">, packs: n
   return [
     { text: `${t("ccl.value", { v: s.down })}${s.down === 1 ? ` ${t("ccl.isDefault")}` : ""}`, tone: "ok" },
     { text: t("ccl.up", { up: s.up, min: s.min, max: s.max }) },
-    ...(packs > 0 ? [{ text: t("ccl.example", { n: packs, a: bankStep(packs, s.down) }) }] : []),
+    ...(packs > 0 ? [{ text: t("ccl.example", { count: packs, a: bankStep(packs, s.down) }) }] : []),
     { text: t("ccl.feedRead", { at: at(v.at) }) },
   ];
 }

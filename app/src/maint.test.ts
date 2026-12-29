@@ -113,7 +113,7 @@ describe("backend errors", () => {
     expect(errorKey({ kind: "refused", reason: "release-master-first" })).toEqual({ key: "maint.err.refused.release-master-first" });
     expect(errorKey('{"kind":"no-answer"}')).toEqual({ key: "maint.err.no-answer" });
     expect(errorKey('{"kind":"other-bank","serial":"SN-B"}')).toEqual({ key: "maint.err.other-bank", params: { serial: "SN-B" } });
-    expect(errorKey({ kind: "bootloader-pending", pack: 3, endpoint: "tcp:192.0.2.20:4196" })).toEqual({ key: "maint.err.bootloader-pending", params: { pack: 3, port: "192.0.2.20:4196" } });
+    expect(errorKey({ kind: "bootloader-pending", pack: 3, endpoint: "tcp:192.0.2.20:4196" })).toEqual({ key: "maint.err.bootloader-pending", params: { pack: "03", port: "192.0.2.20:4196" } });
     expect(errorKey("some plain text")).toEqual({ key: "maint.err.text", params: { text: "some plain text" } });
     expect(errorKey({ kind: "timeout", marker: "on", slaves: 11 })).toEqual({ key: "maint.err.timeout", params: { marker: "on", slaves: 11 } });
     expect(errorKey(JSON.stringify({ kind: "start-refused", reason: "start-not-allowed" }))).toEqual({ key: "maint.err.start.start-not-allowed" });
@@ -214,7 +214,7 @@ describe("flash per pack", () => {
     // a gateway: the record carries the key formed at the input, compared unchanged
     const gw = portKey("tcp", "192.0.2.20:4196");
     expect(pendingBlock([pending(5, "tcp:192.0.2.20:4196")], gw, 3)?.pack).toBe(5);
-    expect(flashBlocked({ ...ok, pending: [pending(5)] })).toEqual({ key: "maint.err.bootloader-pending", params: { pack: 5, port: "/dev/p" } });
+    expect(flashBlocked({ ...ok, pending: [pending(5)] })).toEqual({ key: "maint.err.bootloader-pending", params: { pack: "05", port: "/dev/p" } });
   });
   it("C': a master with its marker on gets a non-maintenance image only after its release", () => {
     const on = master({ marker: "on", marker_word: "00000000", slaves: 0, may_halt: false, may_release: true });
@@ -232,6 +232,20 @@ describe("flash per pack", () => {
     expect(showDone(true, null)).toBe(true);
     expect(showDone(false, master({ marker: "on" }))).toBe(true);
     expect(showDone(false, master({}))).toBe(false);
+    // a single pack: nothing to set back or release after its flash
+    expect(showDone(true, null, false)).toBe(false);
+    expect(showDone(true, master({ marker: "on" }), false)).toBe(true);
+  });
+  it("hints about a polling master and the bank's slaves only where they apply", async () => {
+    const { hasSlaves, masterMayPoll } = await import("./maint");
+    expect(masterMayPoll("pack", [1, 2])).toBe(true);
+    expect(masterMayPoll("pack", [0])).toBe(false);
+    expect(masterMayPoll("pack", [0, 1])).toBe(false);
+    expect(masterMayPoll("can", [1])).toBe(false);
+    expect(hasSlaves([0], null)).toBe(false);
+    expect(hasSlaves([0], master({ slaves: 0 }))).toBe(false);
+    expect(hasSlaves([0, 1], null)).toBe(true);
+    expect(hasSlaves([0], master({ slaves: 2 }))).toBe(true);
   });
 });
 
@@ -253,9 +267,42 @@ describe("the pack list's version", () => {
 
 describe("a recovery's pending record", () => {
   it("shows no address", async () => {
-    const { pendingPackLabel, RECOVERY_PACK } = await import("./maint");
+    const { pendingPackLabel, RECOVERY_PACK, slaveCount } = await import("./maint");
     expect(pendingPackLabel(RECOVERY_PACK)).toBe("?");
-    expect(pendingPackLabel(3)).toBe(3);
+    expect(pendingPackLabel(3)).toBe("03");
+    expect(slaveCount("3")).toBe(3);
+    for (const bad of ["", " ", "16", "-1", "2.5", "x"]) expect(slaveCount(bad), bad).toBeNull();
+  });
+});
+
+describe("errors of the flash crate", () => {
+  it("are worded from their code in the UI's language, never as the crate's English text", async () => {
+    const { default: i18n } = await import("./i18n");
+    const { errorText } = await import("./maint");
+    await i18n.changeLanguage("de");
+    const de = i18n.getFixedT("de");
+    expect(errorKey('{"kind":"flash","code":"image.no-colon","line":"1"}')).toEqual({ key: "fw.err.image.no-colon", params: { line: "1" } });
+    expect(errorText('{"kind":"flash","code":"image.no-colon","line":"1"}', de)).toBe("Image: Zeile 1 beginnt nicht mit „:“ (keine .ehex-Datei?).");
+    expect(errorText('{"kind":"flash","code":"unexpected.traffic"}', de)).toBe("Daten ohne Antwort eines Bootloaders: mehr als eine Platine oder Verkehr auf der Leitung?");
+    // a step that may leave the board in update mode names the step and the error inside it
+    expect(errorText('{"kind":"flash","code":"unexpected.uncertain","stage":"block","block":"3","inner":"rejected"}', de))
+      .toBe("Block 3 (W F D): Der Bootloader hat den Rahmen abgelehnt (R F N). Die Platine ist eventuell im Update-Modus; keinen Block blind wiederholen.");
+    // the bus rule's refusal stays its own
+    expect(errorKey(`{"kind":"bus-refused","reason":"bus-polled"}`).key).toBe("wiring.refused.bus-polled");
+  });
+  it("every code the backend sends (simulator vectors) has a text in both languages", async () => {
+    const { default: i18n } = await import("./i18n");
+    const { default: V } = await import("./generated/sim.vectors.json");
+    const texts: string[] = [];
+    const walk = (x: unknown) => { if (typeof x === "string") texts.push(x); else if (x && typeof x === "object") Object.values(x).forEach(walk); };
+    walk((V as { errors: { flash: unknown } }).errors.flash);
+    walk((V as { images: unknown }).images);
+    const codes = texts.filter((s) => s.includes('"kind":"flash"'));
+    expect(codes.length).toBeGreaterThan(5);
+    for (const s of codes) {
+      const k = errorKey(s);
+      for (const lng of ["de", "en"]) expect(i18n.exists(k.key, { lng }), `${k.key} (${lng})`).toBe(true);
+    }
   });
 });
 

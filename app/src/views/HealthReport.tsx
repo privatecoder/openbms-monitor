@@ -15,8 +15,8 @@ import { Chart, useDark, type Line } from "../history/Chart";
 import { exportName } from "../history/data";
 import { PERIODS, packRows, pairRows, periodRange, reportCsv, type PackFlag, type Period, type Trend } from "../history/report";
 import type { Pair } from "../pairs";
+import { packNo as no } from "../format";
 
-const no = (a: number) => String(a).padStart(2, "0");
 
 // kept while the app runs, like the chart span
 let keptPeriod: Period = 30;

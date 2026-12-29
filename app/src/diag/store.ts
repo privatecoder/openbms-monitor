@@ -87,8 +87,11 @@ export const freshOnly = <T>(values: Record<number, T>, fresh: number[]): Record
 /** A pack's line in the table, its two kinds of evidence apart: `live` from its current values (none: „no current
  *  values“, never hidden behind a stored finding), `outer` the finding of the last outer measurement, a stored one
  *  shown with its time. */
-export function rating(o: { live: boolean; innerHigh: boolean; outerHigh: boolean; zeroed: boolean }): { live: "noFresh" | "inner" | "ok" | null; outer: boolean } {
-  return { live: !o.live ? "noFresh" : o.innerHigh ? "inner" : o.zeroed ? "ok" : null, outer: o.outerHigh };
+/** „unauffällig“ only from a comparison: the pack has a value (`measured`) and at least one other fresh pack has one
+ *  (`peers`); else it waits for load or has no pack to compare with. */
+export function rating(o: { live: boolean; innerHigh: boolean; outerHigh: boolean; zeroed: boolean; measured?: boolean; peers?: number }): { live: "noFresh" | "inner" | "ok" | "awaiting" | "noPeer" | null; outer: boolean } {
+  const settled = !o.zeroed ? null : o.measured === false ? "awaiting" : o.peers === 0 ? "noPeer" : "ok";
+  return { live: !o.live ? "noFresh" : o.innerHigh ? "inner" : settled, outer: o.outerHigh };
 }
 
 /** Reference voltage that applies to a pack. */

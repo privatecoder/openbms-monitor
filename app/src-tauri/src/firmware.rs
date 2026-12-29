@@ -191,6 +191,23 @@ fn lang(code: &str) -> Lang {
     if code.starts_with("de") { Lang::De } else { Lang::En }
 }
 
+/// An error of the flash crate as the UI words it: `{"kind":"flash","code":…}` with its values (`fw.err.<code>` in
+/// `i18n.ts`), never the crate's English text. A refusal of the bus rule stays the application's own
+/// `{"kind":"bus-refused"}`.
+pub(crate) fn flash_error(e: &openbms_flash::Error) -> String {
+    if let openbms_flash::Error::Refused(_) = e {
+        return e.text(Lang::En);
+    }
+    let (code, params) = e.code();
+    let mut m = serde_json::Map::new();
+    m.insert("kind".into(), "flash".into());
+    m.insert("code".into(), code.into());
+    for (k, v) in params {
+        m.insert(k.into(), v.into());
+    }
+    serde_json::Value::Object(m).to_string()
+}
+
 /// The phrase differs for custom images, so consent to one kind never covers the other.
 pub fn confirmation_ok(address: u8, custom: bool, typed: &str) -> bool {
     let phrase = if custom { format!("FLASH CUSTOM {address}") } else { format!("FLASH {address}") };
@@ -534,7 +551,7 @@ pub async fn firmware_series_begin(state: State<'_, AppState>, port: String, ins
     let (_, info) = read_image(&path, allow_custom, l)?;
     confirmed_image(&info, &expected_sha256, l)?;
     if !series_confirmation_ok(addresses.len(), info.custom, &confirmation) {
-        return Err(openbms_flash::Error::Cancelled.text(l));
+        return Err(flash_error(&openbms_flash::Error::Cancelled));
     }
     if state.flashing.load(Ordering::SeqCst) {
         return Err(l.pick("Ein Firmware-Update läuft bereits", "a firmware update is already running").into());
@@ -655,7 +672,7 @@ pub(crate) fn image_info_of(code_sha256: &str, device: &str, bytes: usize, block
     let release = match listed_name(code_sha256) {
         Some(name) => Some(name),
         None if allow_custom => None,
-        None => return Err(known::identify_code(code_sha256).err().unwrap_or_else(|| openbms_flash::Error::Image("unknown image".into()))),
+        None => return Err(known::identify_code(code_sha256).err().unwrap_or_else(|| openbms_flash::Error::Image(openbms_flash::ImageError::UnknownCode(code_sha256.to_string())))),
     };
     let (kind, known_build) = known::kind_of_hash(code_sha256);
     let kind = match kind {
@@ -694,7 +711,7 @@ pub(crate) fn read_image(path: &str, allow_custom: bool, l: Lang) -> Result<(ehe
         return Err(l.pick("Erwartet wird eine .ehex-Datei", "expected a .ehex file").into());
     }
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    image_info(&bytes, allow_custom).map_err(|e| e.text(l))
+    image_info(&bytes, allow_custom).map_err(|e| flash_error(&e))
 }
 
 pub fn logs_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -718,9 +735,9 @@ fn new_log(app: &AppHandle, state: &AppState, installation: Option<&str>, addres
 }
 
 /// The pack bus port by its endpoint key (`maint::pack_key`): USB at the pack bus's baud rate or a network gateway.
-fn open_port(key: &str, l: Lang) -> Result<Connection, String> {
+fn open_port(key: &str) -> Result<Connection, String> {
     let ep = maint::pack_endpoint(key).map_err(|e| serde_json::to_string(&e).unwrap_or_default())?;
-    crate::port::open(&ep, openbms_transport::Bus::PackBus).map_err(|e| openbms_flash::Error::from(e).text(l))
+    crate::port::open(&ep, openbms_transport::Bus::PackBus).map_err(|e| flash_error(&openbms_flash::Error::from(e)))
 }
 
 #[tauri::command]
@@ -877,7 +894,7 @@ pub async fn firmware_post_end(installation: String, port: String) -> Result<(),
 pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: String, address: u8, path: String, allow_custom: bool, expected_sha256: String, confirmation: String, lang: String, installation: Option<String>, expected: Option<String>, series: Option<SeriesStart>) -> Result<FlashStarted, String> {
     let l = self::lang(&lang);
     if !openbms_proto::address::is_dip(address) {
-        return Err(openbms_flash::Error::Address(address).text(l));
+        return Err(flash_error(&openbms_flash::Error::Address(address)));
     }
     // Re-read the file and bind the confirmation to the exact code hash shown in the UI.
     // a series pack's refusal, wherever it returns, ends the series
@@ -889,7 +906,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         None => confirmation_ok(address, info.custom, &confirmation),
     };
     if !confirmed {
-        return Err(openbms_flash::Error::Cancelled.text(l));
+        return Err(flash_error(&openbms_flash::Error::Cancelled));
     }
     let to_text = |e: maint::MaintError| serde_json::to_string(&e).unwrap_or_default();
     let port_slot = crate::control::reserve_bus_wait(&state)
@@ -930,13 +947,13 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
     crate::bank::clear_live(&state, crate::link_now(&state).gen, address);
     // the UI is told, so it shows "not connected" instead of counting a lost connection
     stop_monitor_and_tell(&state, &app)?;
-    let mut link = open_port(&key, l)?;
+    let mut link = open_port(&key)?;
     // `found_before`: the identity the board shows over RS485-1/2 before (image flag bit 4), for the comparison and
     // the bench marker; read on a quiet bus only
     let (bank, target, marker, found_before) = match &inst {
         Some(i) => {
             // traffic refuses at once: no 0xA4 checks skipped for a bus that is quiet only by the preflight
-            quiet_first(&bus::listen(&mut link, &SystemClock::new(), maint::LISTEN).map_err(|e| e.text(l))?).map_err(|e| e.text(l))?;
+            quiet_first(&bus::listen(&mut link, &SystemClock::new(), maint::LISTEN).map_err(|e| flash_error(&e))?).map_err(|e| flash_error(&e))?;
             let bank = match maint::check_bank(&state.maint, i, &mut link).map_err(to_text)? {
                 maint::Bank::Mismatch(serial) => return Err(to_text(maint::MaintError::OtherBank { serial })),
                 maint::Bank::Match => "match",
@@ -1116,7 +1133,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         let log = log_path.display().to_string();
         let done = match result {
             Ok(Ok(r)) => FirmwareDone { attempt, ok: true, error: None, stage: None, written: true, before: Some(r.before), after: Some(r.after), log, pending, log_error: r.log_error, comparison, recovered_at: None, recovery: false, mismatch, identity, evidence },
-            Ok(Err(e)) => FirmwareDone { attempt, ok: false, error: Some(e.text(l)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, identity, evidence },
+            Ok(Err(e)) => FirmwareDone { attempt, ok: false, error: Some(flash_error(&e)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, identity, evidence },
             Err(_) => FirmwareDone { attempt, ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, identity, evidence },
         };
         let state = app.state::<AppState>();
@@ -1156,11 +1173,11 @@ pub async fn firmware_recovery_probe(app: AppHandle, state: State<'_, AppState>,
         .ok_or_else(|| l.pick("Der Port wird bereits verwendet", "the port is busy with another operation").to_string())?;
     let key = maint::pack_key(&port).map_err(to_text)?;
     stop_monitor_and_tell(&state, &app)?;
-    let mut link = open_port(&key, l)?;
+    let mut link = open_port(&key)?;
     tauri::async_runtime::spawn_blocking(move || session::probe_bootloader(&mut link, &mut std::io::sink(), session::Options::default()))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| e.text(l))
+        .map_err(|e| flash_error(&e))
 }
 
 /// Recovery, step 2: flash a board whose bootloader already answers (it has no application to restart), over the
@@ -1174,7 +1191,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
     let (image, info) = read_image(&path, allow_custom, l)?;
     confirmed_image(&info, &expected_sha256, l)?;
     if !recovery_confirmation_ok(info.custom, &confirmation) {
-        return Err(openbms_flash::Error::Cancelled.text(l));
+        return Err(flash_error(&openbms_flash::Error::Cancelled));
     }
     let to_text = |e: maint::MaintError| serde_json::to_string(&e).unwrap_or_default();
     let port_slot = crate::control::reserve_bus_wait(&state)
@@ -1188,7 +1205,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
     }
     let slot = FlashSlot(state.flashing.clone());
     stop_monitor_and_tell(&state, &app)?;
-    let mut link = open_port(&key, l)?;
+    let mut link = open_port(&key)?;
     let (mut log, log_path, log_id) = new_log(&app, &state, None, 0, "recovery", Some(&info.release))?;
     writeln!(log, "CONFIRMED recovery code_sha256={} release={} custom={} source=app one_board_confirmed=true", info.sha256, info.release, info.custom).map_err(|e| e.to_string())?;
     // written before anything is sent, so a crash or a break after W F E leaves it: every normal flash is refused until
@@ -1246,7 +1263,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
         let log = log_path.display().to_string();
         let done = match result {
             Ok(Ok(r)) => FirmwareDone { attempt, ok: true, error: None, stage: None, written: true, before: None, after: r.found.as_ref().map(|(_, i)| i.clone()), log, pending: kept, log_error: r.log_error, comparison: None, recovered_at: r.found.map(|(a, _)| a), recovery: true, mismatch: rec_mismatch, identity, evidence },
-            Ok(Err(e)) => FirmwareDone { attempt, ok: false, error: Some(e.text(l)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, identity, evidence },
+            Ok(Err(e)) => FirmwareDone { attempt, ok: false, error: Some(flash_error(&e)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, identity, evidence },
             Err(_) => FirmwareDone { attempt, ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, identity, evidence },
         };
         let state = app.state::<AppState>();

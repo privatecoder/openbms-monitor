@@ -89,6 +89,10 @@ describe("flash result", () => {
     }
     expect(resultVersions(done, "16.06", image, tr("de"))).toEqual({ from: "16.06", to: "16.06.13" });
     expect(resultVersions({ before: info("16.04"), after: info("16.06") }, null, image, tr("de"))).toEqual({ from: "16.04", to: "16.06.13" });
+    // an EXT → EXT update names the build it came from (its 64/03 read before the flash)
+    const side = (version: string | null) => ({ serial: null, build: version ? { version, format: 5, build_id: "x", flags: 0 } : null, positive: null, switches: null, charge: null });
+    const comparison = { before: side("EMU1101-EXT Light 1.5.4"), after: side("EMU1101-EXT Light 1.5.5"), identity: "same" as const, params: null, switches: null, charge: null, verdict: "same" as const };
+    expect(resultVersions({ ...done, comparison }, "16.06", light, tr("de")).from).toBe("16.06 · EMU1101-EXT Light 1.5.4");
   });
   it("reports a completed transfer with a different build for both a flash and a recovery", () => {
     for (const recovery of [false, true]) {
@@ -110,6 +114,9 @@ describe("flash result", () => {
     expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "absent" } }, image)).toEqual({ kind: "unverified", why: "evidence" });
     expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "stored" } }, image)).toEqual({ kind: "verified", unknownImage: false });
     expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "none" } }, image)).toEqual({ kind: "verified", unknownImage: false });
+    // a proof not stored is never „read again“: a read cannot store it
+    expect(transferSummary({ ...base, evidence: { ambiguous: false, error: "full" } }, image, null, tr("de")).detail).toBe(tr("de")("fw.outcome.nextEvidence"));
+    expect(transferSummary({ ...base, evidence: { ambiguous: false, error: null, proof: "absent" } }, image, null, tr("de")).detail).toBe(tr("de")("fw.post.proofOpen"));
     for (const c of [cmp("incomplete"), null]) {
       const s = transferSummary({ ...base, comparison: c }, image, null, tr("de"));
       expect(s.tone).toBe("warn");
@@ -244,8 +251,8 @@ describe("recovery on the bench port", () => {
   it("an unknown recovery address is never shown as pack 00", () => {
     const t = (k: string, p?: Record<string, unknown>) => `${k}${p ? JSON.stringify(p) : ""}`;
     expect(pendingAfterText({ recovery: true, recovered_at: null }, { address: 0, recovery: true }, t)).toBe("fw.rec.pendingUnknown");
-    expect(pendingAfterText({ recovery: true, recovered_at: 4 }, { address: 0, recovery: true }, t)).toBe('fw.pendingAfter{"pack":4}');
-    expect(pendingAfterText({ recovery: false, recovered_at: null }, { address: 0 }, t)).toBe('fw.pendingAfter{"pack":0}');
+    expect(pendingAfterText({ recovery: true, recovered_at: 4 }, { address: 0, recovery: true }, t)).toBe('fw.pendingAfter{"pack":"04"}');
+    expect(pendingAfterText({ recovery: false, recovered_at: null }, { address: 0 }, t)).toBe('fw.pendingAfter{"pack":"00"}');
   });
 });
 

@@ -1,5 +1,6 @@
 import type { Bus, Source } from "./api";
 import { flashBlocked, keyLabel, pendingPackLabel } from "./maint";
+import { packNo } from "./format";
 
 /** One place for when a field or action of the UI is shown, offered or locked, and why. Components gather the facts
  *  (`UiFacts`) and render the decision; they do not phrase their own `disabled={…}` rules for what is decided here.
@@ -66,6 +67,8 @@ export type UiAction =
   | "maintenance.editPorts"
   /** the banner's release of a marker or discard of a latent one */
   | "marker.release"
+  /** the release with the DIP slave count asked for (no count kept by the halt): only with a count 0–15 typed (`ready`) */
+  | "marker.releaseCount"
   /** „Wartungs-Marker“ under Parameters: set or clear it (reading is free); never with „Nur ansehen“ */
   | "marker.change"
   /** the banner's „cleared by hand“ of a pending bootloader record */
@@ -278,6 +281,8 @@ export interface UiFacts {
   flash?: Parameters<typeof flashBlocked>[0];
   /** maintenance: the packs picked for a flash series */
   picked?: number[];
+  /** maintenance: a flash series' confirmation is open or a series runs */
+  seriesOpen?: boolean;
   serialDiscoveryIncomplete?: boolean;
   /** maintenance: the first found pack whose String 2 did not answer (the series' reason names it) */
   serialMissing?: number | null;
@@ -379,7 +384,7 @@ const paramsWrite = (f: UiFacts) => !!f.writes?.params || !!f.writes?.multi;
 
 // a series needs every found pack's String 2: the pack that did not answer is named, else the search is asked for
 const seriesScanLock = (f: UiFacts): UiDecision => f.serialMissing != null
-  ? { visible: true, locked: true, reason: { key: "maint.packs.serial.unread", params: { pack: String(f.serialMissing).padStart(2, "0") } } }
+  ? { visible: true, locked: true, reason: { key: "maint.packs.serial.unread", params: { pack: packNo(f.serialMissing) } } }
   : lock("maint.err.refused.series-needs-scan");
 
 export function decideUi(action: UiAction, f: UiFacts): UiDecision {
@@ -476,8 +481,11 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     }
     // halt and release are the way out of a maintenance: only another panel action holds them (a set marker never does)
     case "maintenance.halt":
-    case "maintenance.release":
       return f.busy ? lock("lock.busy") : show();
+    // a release makes the bus not quiet: the series being confirmed or running would fail at its next pack
+    case "maintenance.release":
+      if (f.busy) return lock("lock.busy");
+      return f.seriesOpen ? lock("lock.seriesOpen") : show();
     case "maintenance.takePort":
       if (f.flashRunning) return lock("lock.flashRunning");
       return f.busy ? lock("lock.busy") : show();
@@ -489,6 +497,10 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "marker.release":
       if (f.busy) return lock("lock.busy");
       return f.flashRunning ? lock("lock.flashRunning") : show();
+    case "marker.releaseCount": {
+      const d = decideUi("marker.release", f);
+      return d.locked ? d : f.ready ? show() : lock("lock.slaveCount");
+    }
     // „Nur ansehen“ writes nothing to a pack: the marker is shown, set and clear are not offered (the backend refuses too)
     case "marker.change":
       if (!f.chosen) return { visible: false, locked: true, note: { key: "lock.viewOnly" } };
@@ -512,8 +524,10 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       if (f.editing != null) return lock("lock.editOpen");
       if (f.reading) return lock("lock.reading");
       return otherWrite(f) ? lock("lock.writeRunning") : show();
+    // an unconfirmed write freezes its draft: it belongs to that write until a read compared it (verify or discard stay)
     case "params.editField":
-      return paramsWrite(f) ? lock("lock.writeRunning") : show();
+      if (paramsWrite(f)) return lock("lock.writeRunning");
+      return f.unconfirmed ? lock("lock.unconfirmed") : show();
     case "params.restore":
       // at a pause the paused pack's restore is free; everything else waits for the run
       return otherWrite(f, ...(f.address != null && f.pausedAt === f.address ? ["params", "multi"] as WriteKind[] : ["params"] as WriteKind[])) ? lock("lock.writeRunning") : show();

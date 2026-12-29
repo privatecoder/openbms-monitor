@@ -1,7 +1,7 @@
 //! Code hashes of unmodified vendor `.ehex` releases. Hashing decoded code permits harmless
 //! CRLF/LF conversion while the strict parser still validates every record and the header.
 
-use crate::{ehex::Image, Error, Result};
+use crate::{ehex::Image, Error, ImageError, Result};
 use openbms_proto::ExtInfo;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -366,10 +366,7 @@ pub fn identify_code(code_sha256: &str) -> Result<&'static Release> {
         .iter()
         .find(|r| r.code_sha256 == code_sha256)
         .ok_or_else(|| {
-            Error::Image(format!(
-                "unknown or unsupported vendor code SHA-256 {}",
-                code_sha256
-            ))
+            Error::Image(ImageError::UnknownCode(code_sha256.to_string()))
         })
 }
 

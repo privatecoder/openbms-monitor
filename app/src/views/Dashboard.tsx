@@ -20,6 +20,7 @@ import { allowedChargeA, allowedDischargeA, useAssignments } from "../cells/pack
 import { cn, fmt } from "../lib/utils";
 import { bankTotals, coversBank } from "../bankTotals";
 import { useProfile } from "../profile";
+import { packNo as no, packNo } from "../format";
 
 // Pack (with messages), SOC, voltage, current, temperature, cycles, spread, deviation strip.
 const ROW = "grid grid-cols-[8rem_7.5rem_5.5rem_5.5rem_5.5rem_4rem_4.5rem_minmax(9rem,1fr)] items-center gap-x-6 whitespace-nowrap";
@@ -73,7 +74,6 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
   const tempHi = s?.highest_cell_temperature_pack != null ? { v: s.highest_cell_temperature, a: s.highest_cell_temperature_pack } : extreme((p) => p.telemetry!.cell_temperatures, true);
   const ambHi = extreme((p) => [p.telemetry!.ambient_temperature], true);
   const mosHi = extreme((p) => [p.telemetry!.power_temperature], true);
-  const packNo = (a: number) => String(a).padStart(2, "0");
   // cells in series per pack, to show the voltage limits per cell
   const series = live[0]?.telemetry?.cell_voltages.length ?? 0;
   // charge and discharge current the cells of all packs allow at their temperatures; only when every pack has a cell type
@@ -104,7 +104,7 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
             {t(`dash.head.${state}`, { p: kw(Math.abs(voltage * current)) })}
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-x-5 gap-y-1 pl-12">
-            <span className="text-muted">{t("dash.sub", { v: fmt(voltage, 1, "V"), a: fmt(current, 1, "A"), n: list.length })}{sourceText && <> · {sourceText}</>}</span>
+            <span className="text-muted">{t("dash.sub", { v: fmt(voltage, 1, "V"), a: fmt(current, 1, "A"), count: list.length })}{sourceText && <> · {sourceText}</>}</span>
             {live.length > 0 && (head.allKnown || head.alarms.length > 0) && <MessagesMark alarms={head.alarms} />}
             {head.missing > 0 && <span className="text-sm font-medium text-discharge">{t("dash.statusMissing", { count: head.missing })}</span>}
             {balancingPacks > 0 && <span className="inline-flex items-center gap-1.5 text-sm text-charge"><Scale className="h-4 w-4" aria-hidden />{t("bal.packs", { count: balancingPacks })}</span>}
@@ -327,7 +327,6 @@ function usePairChecks(pairs: Pair[], packs: Record<number, PackEntry>): PairChe
 function PairBlock({ pair, check, children }: { pair: Pair; check?: PairCheck; children: ReactNode }) {
   const { t } = useTranslation();
   const warn = !!check && (check.lowTotal || check.weak !== undefined || !!check.gapHigh);
-  const no = (a: number) => String(a).padStart(2, "0");
   return (
     <div className="relative border-b border-line last:border-b-0 [&>button:last-of-type]:border-b-0">
       <span className={cn("absolute bottom-7 left-1.5 top-3 w-1 rounded-full", warn ? "bg-alarm/60" : "bg-charge/40")} aria-hidden />
@@ -367,7 +366,7 @@ function RackRow({ p, index, center, multi, onOpen }: { p: Viewed; index: number
       className={cn(ROW, "row-in group w-full border-b border-line px-4 py-3.5 text-left transition-colors last:border-b-0 hover:bg-sunken/50 focus-visible:bg-sunken/50 focus-visible:outline-none")}>
       <span className="flex flex-col gap-1">
         <span className="flex items-center gap-2">
-          <span className="font-display text-2xl font-semibold leading-none">{String(p.address).padStart(2, "0")}</span>
+          <span className="font-display text-2xl font-semibold leading-none">{packNo(p.address)}</span>
           <MessagesMark alarms={alarms} compact />
           <BalancingMark mask={st?.balancing} count={cells.length} />
         </span>

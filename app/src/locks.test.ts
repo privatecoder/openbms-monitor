@@ -180,6 +180,24 @@ describe("firmware and maintenance", () => {
     expect(s("pending.clear", { busy: true })).toBe("locked:lock.busy");
     expect(s("marker.release", {})).toBe("open");
     expect(s("marker.release", { flashRunning: true })).toBe("locked:lock.flashRunning");
+    // without a kept count the banner asks for the DIP slave count: released only with one typed
+    expect(s("marker.releaseCount", { ready: false })).toBe("locked:lock.slaveCount");
+    expect(s("marker.releaseCount", { ready: true })).toBe("open");
+    expect(s("marker.releaseCount", { ready: true, flashRunning: true })).toBe("locked:lock.flashRunning");
+    expect(s("marker.releaseCount", { ready: true, busy: true })).toBe("locked:lock.busy");
+  });
+  it("the panel's release: not while a series is confirmed or runs (it would make the bus not quiet)", () => {
+    expect(s("maintenance.release", { seriesOpen: true })).toBe("locked:lock.seriesOpen");
+    expect(s("maintenance.release", { seriesOpen: false })).toBe("open");
+    expect(s("maintenance.halt", { seriesOpen: true })).toBe("open");
+  });
+  it("a flash on a port where the search found another bank's master: every row and the series locked", () => {
+    const image = { kind: "original" } as never;
+    const flash = { image, quiet: true, busy: false, running: false, address: 1, master: null, pending: [], port: "serial:/dev/p", otherBank: true };
+    expect(s("maintenance.flash", { flash })).toBe("locked:maint.packs.why.otherBank");
+    expect(s("maintenance.flash", { flash: { ...flash, image: null } })).toBe("locked:maint.packs.why.image");
+    expect(s("maintenance.flashSeries", { flash, picked: [1, 2] })).toBe("locked:maint.packs.why.otherBank");
+    expect(s("maintenance.flash", { flash: { ...flash, otherBank: false } })).toBe("open");
   });
 });
 
@@ -214,6 +232,8 @@ describe("parameters: one write at a time", () => {
     expect(s("params.editStart", { columnWritable: true, writes: { clock: true } })).toBe("locked:lock.writeRunning");
     expect(s("params.editField", { writes: { multi: true } })).toBe("locked:lock.writeRunning");
     expect(s("params.editField", { writes: { clock: true } })).toBe("open");
+    // the draft of an unconfirmed write is frozen until a read compared it
+    expect(s("params.editField", { unconfirmed: true })).toBe("locked:lock.unconfirmed");
   });
   it("sections: each waits for the others; name for a read, Hard-Stop for the editor of its pack", () => {
     expect(s("params.section", { section: "clock", writes: { clock: true } })).toBe("open");

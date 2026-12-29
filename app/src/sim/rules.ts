@@ -96,6 +96,16 @@ export function markerStep(marker: "on" | "off" | "foreign" | null, trusted: boo
   return { ok: "unchecked" };
 }
 
+/** `maint::release_target`: 0 with DIP 5–8 OFF (C′), else the count kept by the halt, else the user's (null: ask) */
+export const releaseTarget = (kept: number | null, confirmed: number | null, dipOff: boolean): number | null => (dipOff ? 0 : kept ?? confirmed);
+/** `maint::polling_after_release` */
+export const pollingAfterRelease = (expected: number): "no-slaves" | "unverified" => (expected === 0 ? "no-slaves" : "unverified");
+/** `firmware::proof_state` */
+export const proofState = (required: boolean, stored: boolean, failed: boolean): "none" | "stored" | "failed" | "absent" =>
+  !required ? "none" : stored ? "stored" : failed ? "failed" : "absent";
+/** `firmware::proof_serial`: the String 2 read back, only when it is the board read before the flash (when read) */
+export const proofSerial = (before: string | null, after: string | null): string | null => (after !== null && (before === null || before === after) ? after : null);
+
 /** `maint::serial_states`: per found pack verified / blank / duplicate / unread */
 export function serialStates(found: number[], read: [number, string | null][], unread: number[]): { address: number; state: "verified" | "blank" | "duplicate" | "unread" }[] {
   const counts = new Map<string, number>();

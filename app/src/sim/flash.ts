@@ -2,11 +2,12 @@
  *  the end evaluation through `rules.ts`, pending records, the series grant (`SeriesSlot`), recovery, the post-flash
  *  pinning and `firmware_recheck`. A change of those Rust functions needs the matching change here. */
 import type { BenchPack, FirmwareDone, FirmwareImage, FirmwareStage, FlashComparison, FlashSide, FlashStarted, Recheck } from "../api";
+import type { Parameters } from "../params";
 import { endpointKey } from "../maint";
 import { send } from "./events";
 import { classify, firmwareAfter, flashText, patchByName, timing } from "./fixtures";
 import type { SimPack } from "./pack";
-import { chosenBoard, confirmationOk, imageResult, markerStep, masterMarkerCheck, pendingRefusal, pendingSameBoard, recoveryConfirmationOk, seriesClean, seriesConfirmationOk, seriesOrder, seriesPendingRefusal, u0Marker, type ImageKind } from "./rules";
+import { chosenBoard, confirmationOk, imageResult, markerStep, masterMarkerCheck, pendingRefusal, pendingSameBoard, proofSerial, proofState, recoveryConfirmationOk, seriesClean, seriesConfirmationOk, seriesOrder, seriesPendingRefusal, u0Marker, type ImageKind } from "./rules";
 import { bankCheck, seriesScans } from "./cmd/maint";
 import { maintErr, refused } from "./cmd/types";
 import type { World } from "./world";
@@ -18,7 +19,7 @@ let runs = 0;
 interface Series { run: number; installation: string; key: string; sha: string; custom: boolean; order: number[]; scan: number; next: number; running: number | null; stopped: boolean }
 let series: Series | null = null;
 /** the state a flash started from, per installation, port and address (`pin`): the post-flash check compares with it */
-const pinned = new Map<string, { attempt: number; side: FlashSide; image: FirmwareImage; params: number[]; switches: number[] }>();
+const pinned = new Map<string, { attempt: number; side: FlashSide; image: FirmwareImage; params: Parameters | null }>();
 const pinKey = (inst: string, key: string, address: number) => `${inst}|${key}|${address}`;
 
 export function resetFlash() { series = null; pinned.clear(); }
@@ -43,21 +44,33 @@ const kindOf = (image: FirmwareImage): ImageKind => image.kind;
 /** the listed build of an image with the patch functions: [build id, shows 64/03 on RS485-1/2] */
 const buildOf = (image: FirmwareImage): [string, boolean] | null => { const b = patchByName(image.release); return b ? [b.build_id, b.uart0] : null; };
 
-function side(p: SimPack): FlashSide {
+/** what one RS485-1/2 identity read (64/03) of a board shows: its build, where the build shows it there */
+export interface Found { version: string; build_id: string; format: number; flags: number; positive: boolean }
+const found = (p: SimPack): Found | null => {
   const b = p.build;
+  return b && b.uart0 ? { version: b.name, build_id: b.build_id, format: b.format, flags: b.flags, positive: b.positive } : null;
+};
+/** `flash_check::Side::new`: the build from the identity read (`found`), the bit-3 direction from it or, without one,
+ *  from the image flashed (`positive`) */
+function side(p: SimPack, f: Found | null, positive: boolean | null = null): FlashSide {
   return {
-    serial: p.bms, build: b ? { version: b.name, format: b.format, build_id: b.build_id, flags: b.flags } : null, positive: b ? b.positive : null,
+    serial: p.bms, build: f ? { version: f.version, format: f.format, build_id: f.build_id, flags: f.flags } : null, positive: f ? f.positive : positive,
     switches: [...p.switches], charge: { soc: p.model.soc, remaining_ah: (p.model.capacity_ah * p.model.soc) / 100, full_ah: p.model.capacity_ah, cycles: p.model.cycles },
   };
 }
-/** `flash_check::compare` */
-function compare(before: FlashSide, after: FlashSide, paramsBefore: number[], paramsAfter: number[]): FlashComparison {
-  const params = paramsBefore.flatMap((b, index) => (paramsAfter[index] !== b ? [{ index, key: `p${index}`, unit: "", before: b, after: paramsAfter[index] }] : []));
-  const switches = (before.switches ?? []).flatMap((b, group) => (after.switches?.[group] !== b ? [{ group, before: b, after: after.switches![group] }] : []));
-  const charge = !!before.charge && !!after.charge && (Math.abs(before.charge.soc - after.charge.soc) > 1 || before.charge.full_ah !== after.charge.full_ah || before.charge.cycles !== after.charge.cycles);
-  const identity = !before.serial || !after.serial ? "unchecked" : before.serial === after.serial ? "same" : "changed";
-  const verdict = identity === "changed" || params.length || switches.length || charge ? "differs" : identity === "unchecked" ? "incomplete" : "same";
-  return { before, after, identity, params, switches, charge, verdict };
+/** `flash_check::SOC_STEP`, `FULL_STEP` */
+const SOC_STEP = 5, FULL_STEP = 1;
+/** `flash_check::compare`: raw values decide a change, the decoded values and units are shown; null: that side unread */
+export function compare(before: FlashSide, after: FlashSide, pb: Parameters | null, pa: Parameters | null): FlashComparison {
+  const identity = before.serial && after.serial ? (before.serial === after.serial ? "same" : "changed") : "unchecked";
+  const both = pb && pa;
+  const params = both ? pb.parameters.flatMap((x, i) => (x.raw !== pa.parameters[i].raw ? [{ index: x.index, key: x.key, unit: x.unit, before: x.value, after: pa.parameters[i].value }] : [])) : null;
+  const switches = both ? pb.function_switches.flatMap((b, group) => (pa.function_switches[group] !== b ? [{ group, before: b, after: pa.function_switches[group] }] : [])) : null;
+  const b = before.charge, a = after.charge;
+  const charge = b && a ? Math.abs(a.soc - b.soc) >= SOC_STEP || Math.abs(a.full_ah - b.full_ah) >= FULL_STEP || a.cycles !== b.cycles : null;
+  const differs = identity === "changed" || !!params?.length || !!switches?.length || charge === true;
+  const complete = identity !== "unchecked" && params !== null && charge !== null;
+  return { before, after, identity, params, switches, charge, verdict: differs ? "differs" : complete ? "same" : "incomplete" };
 }
 
 const STAGES: FirmwareStage[] = ["preflight", "bootloader", "erase", "block", "finalize", "app_restart", "post_check"];
@@ -68,8 +81,8 @@ interface Job { key: string; address: number; image: FirmwareImage; installation
 async function runJob(w: World, j: Job) {
   const { address, image } = j;
   const pack = j.recovery ? [...j.packs.values()].find((p) => p.state === "bootloader") : j.packs.get(address);
-  const before = pack ? side(pack) : null;
-  const paramsBefore = pack ? [...pack.raws] : [];
+  const before = pack ? side(pack, found(pack)) : null;
+  const paramsBefore = pack ? pack.parameters() : null;
   const deviceBefore = pack?.device() ?? null;
   const total = image.blocks;
   const progress = (stage: FirmwareStage, block: number | null = null) => send("firmware-progress", { attempt: j.attempt, stage, block, total: stage === "block" ? total : null });
@@ -125,27 +138,35 @@ async function runJob(w: World, j: Job) {
   if (w.faults.take("flash:switchdiff", address)) pack.switches[1] ^= 0x01;
   if (w.faults.take("flash:charge", address)) pack.model.soc = Math.max(0, pack.model.soc - 20);
   if (w.faults.take("flash:serialchange", address)) pack.bms = `${pack.bms ?? "SIM"}-X`;
-  const after = side(pack);
-  // the identity it reports afterwards (`image_result`): a listed build by its build id, an original none
-  const noIdentity = w.faults.take("flash:noidentity", address);
-  const wrongBuild = w.faults.take("flash:wrongbuild", address);
-  const b = pack.build;
-  const shown = noIdentity || !b || !b.uart0 ? null : { version: b.name, build_id: wrongBuild ? "00000000deadbeef" : b.build_id };
-  const r = imageResult(image, buildOf(image), pack.device()?.firmware_version ?? null, shown, false);
-  const c = compare(before!, after, paramsBefore, pack.raws);
-  if (r.kind !== "match" && c.verdict !== "differs") c.verdict = r.kind === "mismatch" ? "differs" : "incomplete";
+  // one observation after the flash (String 2 and the RS485-1/2 identity); the identity faults change what it shows,
+  // and the result, the after side, the comparison and the proof all come from it
+  const serialAfter = pack.bms;
+  let foundAfter = found(pack);
+  if (w.faults.take("flash:noidentity", address)) foundAfter = null;
+  if (foundAfter && w.faults.take("flash:wrongbuild", address)) foundAfter = { ...foundAfter, build_id: "00000000deadbeef" };
+  // `image_result`: a listed build by its build id, an original none
+  const r = imageResult(image, buildOf(image), pack.device()?.firmware_version ?? null, foundAfter && { version: foundAfter.version, build_id: foundAfter.build_id }, false);
+  const answered = r.kind === "match";
+  // `proof_serial`: the proof belongs to the String 2 read back, only when it is the board read before the flash
+  const board = proofSerial(stored, serialAfter);
+  const c = compare(before!, side(pack, foundAfter, patchByName(image.release)?.positive ?? null), paramsBefore, pack.parameters());
+  if (!answered && c.verdict !== "differs") c.verdict = r.kind === "mismatch" ? "differs" : "incomplete";
   const evidenceError = w.faults.take("flash:evidence", address) ? text(w, "Speicher voll (simuliert)", "store full (simulated)") : null;
-  // the pending record goes once the board answers (`after_flash`), unless the store fails
-  if (j.pendingId !== null && !evidenceError) { w.store.clearPending(j.pendingId); w.store.pending = w.store.pending.filter((p) => !(p.endpoint === j.key && (p.pack === address || p.pack === RECOVERY_PACK))); }
-  const owed = !!buildOf(image) && (!!j.installation || false);
-  const proof = !owed ? "none" : evidenceError ? "failed" : r.kind === "match" ? "stored" : "absent";
-  if (proof === "stored" && j.installation) { const inst = w.store.find(j.installation); if (inst && pack.bms) inst.proofs[address] = { release: image.release, serial: pack.bms, at: Date.now() }; }
-  if (j.installation && !j.recovery) pinned.set(pinKey(j.installation, j.key, address), { attempt: j.attempt, side: before!, image, params: paramsBefore, switches: before!.switches ?? [] });
+  // the pending record goes with a finished flash (`after_flash`), in the same store update as the proof; a failed
+  // update keeps both as they were
+  let stored_proof = false;
+  if (!evidenceError) {
+    if (j.pendingId !== null) { w.store.clearPending(j.pendingId); w.store.pending = w.store.pending.filter((p) => !(p.endpoint === j.key && (p.pack === address || p.pack === RECOVERY_PACK))); }
+    const inst = j.installation ? w.store.find(j.installation) : null;
+    if (inst && board && answered && buildOf(image)) { inst.proofs[address] = { release: image.release, serial: board, at: Date.now() }; stored_proof = true; }
+  }
+  const proof = proofState(!!buildOf(image) && !!j.installation, stored_proof, !!evidenceError);
+  if (j.installation && !j.recovery) pinned.set(pinKey(j.installation, j.key, address), { attempt: j.attempt, side: before!, image, params: paramsBefore });
   const log = w.store.logs.find((l) => l.file === `sim-flash-${j.attempt}`);
-  if (log) log.result = c.verdict === "same" && r.kind === "match" ? "ok" : "unverified";
+  if (log) log.result = c.verdict === "same" && answered ? "ok" : "unverified";
   const pendingKept = !!evidenceError;
   if (j.seriesRun !== null && series?.run === j.seriesRun) {
-    const clean = r.kind === "match" && !evidenceError && seriesClean(true, pendingKept, c.verdict, pack.device()?.firmware_version ?? null, image);
+    const clean = answered && !evidenceError && (proof === "none" || proof === "stored") && seriesClean(true, pendingKept, c.verdict, pack.device()?.firmware_version ?? null, image);
     if (!clean) series.stopped = true;
   }
   done({
@@ -244,7 +265,10 @@ export async function firmwareStart(w: World, a: { port: string; address: number
     const attempt = ++attempts;
     const pending = w.store.addPending(key, address, image.release, read);
     w.store.addLog(a.installation, address, "flash", image.release).file = `sim-flash-${attempt}`;
-    if (inst) pinned.delete(pinKey(inst.id, key, address));
+    // in the same transaction the version proof of its places ends (`replace_image_evidence(places, None)`): the
+    // installation's place, or on the bench every place that knows the board's String 2
+    if (inst) { delete inst.proofs[address]; pinned.delete(pinKey(inst.id, key, address)); }
+    else if (read) for (const i of w.store.installations) for (const [x, list] of Object.entries(i.boards)) if (list.some((b) => b.bms_serial === read || b.aliases.includes(read))) delete i.proofs[Number(x)];
     if (a.series) series!.running = address;
     const job: Job = { key, address, image, installation: a.installation, pendingId: pending.id, attempt, recovery: false, seriesRun: a.series?.run ?? null, packs };
     if (a.series) series!.next += 1;
@@ -312,9 +336,9 @@ export function recheck(w: World, a: { installation: string; port: string; addre
   if (!w.answers(p)) return none;
   const pin = pinned.get(pinKey(a.installation, key, a.address));
   if (!pin || (a.attempt !== null && pin.attempt !== a.attempt)) return { ...none, info: p.device(), name: p.name };
-  const c = compare(pin.side, side(p), pin.params, p.raws);
-  const b = p.build;
-  const r = imageResult(pin.image, buildOf(pin.image), p.device()?.firmware_version ?? null, b && b.uart0 ? { version: b.name, build_id: b.build_id } : null, false);
+  const f = found(p);
+  const c = compare(pin.side, side(p, f), pin.params, p.parameters());
+  const r = imageResult(pin.image, buildOf(pin.image), p.device()?.firmware_version ?? null, f && { version: f.version, build_id: f.build_id }, false);
   return { bus: "quiet", error: null, info: p.device(), name: p.name, comparison: c, identity: r.kind, mismatch: r.kind === "mismatch" ? r.reported : null };
 }
 export function postEnd(installation: string, port: string) {

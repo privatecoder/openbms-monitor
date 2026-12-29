@@ -6,6 +6,7 @@ import type { NameWrite, ParamWrite } from "../api";
 import type { Parameters } from "../params";
 import { isSigned, violations, type Wire } from "../paramWrite";
 import { G0 } from "../access";
+import { V } from "./fixtures";
 import type { SimPack } from "./pack";
 import type { World } from "./world";
 
@@ -18,16 +19,32 @@ export function bound(w: World, installation: string | null | undefined) {
   return l;
 }
 
-/** `bank::check_target`: String 2 of the target first; an unconfirmed board or a failed read refuses (`bank::refusal`) */
+/** a refusal of the CAN socket's binary service as the backend words it (`uart1_refusal`, from the vectors) */
+export const uart1Refusal = (code: string): string => (V.errors.uart1 as Record<string, string>)[code] ?? JSON.stringify({ kind: "uart1", error: code });
+
+/** `bank::check_target`: String 2 of the target first; an unconfirmed board or a failed read refuses (`bank::refusal`).
+ *  A master polling its slaves stays silent on RS485-1/2, so nothing goes out to it there. */
 export function checkTarget(w: World, address: number): { unchecked: boolean; pack: SimPack } {
   const l = w.link!;
   const p = w.packsOn(l.key).get(address);
-  if (!w.answers(p)) throw JSON.stringify({ kind: "bank", state: "failed", address, error: "no-answer" });
+  if (!w.answers(p) || w.pollingMaster(l.key, p)) throw JSON.stringify({ kind: "bank", state: "failed", address, error: "no-answer" });
   if (l.bus === "can" && !p.build) return { unchecked: true, pack: p };
   if (!p.bms) return { unchecked: true, pack: p };
   const id = w.identities.get(address);
   if (id && !id.confirmed && id.serial === p.bms) throw JSON.stringify({ kind: "bank", state: "unconfirmed", address, why: id.why, serial: id.serial, installation: null });
   return { unchecked: false, pack: p };
+}
+
+/** `uart1_id::identity` before a CAN socket parameter write: the target's fresh String 2 over the binary service (an
+ *  original image does not answer it: `no-answer`; no canonical one: `unchecked`), then it must be the String 2 the
+ *  edited column was read with (`Expected::Column`: also a column without one refuses, `changed`); an unsupported
+ *  patch is written over RS485-1/2 only (`unsupported`). */
+function canTarget(w: World, address: number, column: string | null) {
+  const p = w.packsOn(w.link!.key).get(address);
+  if (!w.answers(p) || !w.binaryService(p)) throw uart1Refusal("no-answer");
+  if (!p.build) throw uart1Refusal("unsupported");
+  if (!p.bms) throw uart1Refusal("unchecked");
+  if (p.bms !== column) throw uart1Refusal("changed");
 }
 
 const signed = (raws: number[]) => raws.map((r, i) => (isSigned(i) && r >= 0x8000 ? r - 0x10000 : r));
@@ -48,10 +65,9 @@ function snapshot(w: World, address: number, kind: "read" | "written" | "refused
 
 export async function writeParameters(w: World, a: { address: number; installation: string | null; base: Wire; edited: Wire; restore: boolean; serial: string | null }): Promise<{ value: ParamWrite; unchecked: boolean }> {
   const l = bound(w, a.installation);
-  const { unchecked, pack } = checkTarget(w, a.address);
   const uart1 = l.bus === "can";
-  // the CAN socket: the String 2 the column was read with
-  if (uart1 && a.serial && pack.bms !== a.serial) throw JSON.stringify({ kind: "uart1", error: "serial-changed" });
+  if (uart1) canTarget(w, a.address, a.serial);
+  const { unchecked, pack } = checkTarget(w, a.address);
   await w.clock.sleep(w.delay(pack, 300));
   const fresh = pack.parameters();
   const lockChanged = ((a.base.switches[0] ^ fresh.function_switches[0]) & G0.lockState) !== 0;
@@ -84,6 +100,41 @@ export async function writeParameters(w: World, a: { address: number; installati
   if (forced("unanswered")) return { value: { kind: "written", read_back: pack.parameters(), read_error: null, unanswered: true, ...(uart1 ? { before: fresh } : {}) }, unchecked };
   await w.clock.sleep(150);
   return { value: { kind: "written", read_back: pack.parameters(), read_error: null, unanswered: false, ...(uart1 ? { before: fresh } : {}) }, unchecked };
+}
+
+/** `bms_memory::set_serial`: RS485-1/2 only, the right bank first (its String 2 is the value before), write, read back.
+ *  The app's own String 2 write keeps the board under the new serial (the old one an alias, `board_written`); at the
+ *  master the installations of this endpoint that stored the old serial follow it (`follow_master_serial`); String 1
+ *  of a known board is kept for it (`battery_written`). */
+export async function setSerial(w: World, address: number, installation: string | null, which: "bms" | "battery", text: string) {
+  const l = bound(w, installation);
+  if (l.bus !== "pack") throw "this command exists only on RS485-1/2";
+  const { unchecked, pack } = checkTarget(w, address);
+  const pre = pack.bms;
+  await w.clock.sleep(250);
+  const value = text.trim();
+  if (which === "bms") pack.bms = value || null; else pack.battery = value || null;
+  const inst = w.store.find(l.installation);
+  const master = which === "bms" && address === 0;
+  const master_updated: string[] = [];
+  if (inst && which === "bms" && value) {
+    const cur = w.store.current(inst, address);
+    if (pre && cur && cur.bms_serial === pre && pre !== value) { cur.aliases = [...cur.aliases, pre]; cur.bms_serial = value; cur.last_seen = Date.now(); w.store.writes += 1; }
+    else if (!cur || cur.bms_serial !== value) w.store.addBoard(inst, address, value, pack.battery);
+    const id = w.identities.get(address);
+    if (id?.confirmed) w.identities.set(address, { ...id, serial: value });
+    if (master && pre && pre !== value) {
+      for (const i of w.store.installations) {
+        if ((i.endpoints.includes(l.key) || w.controlKey(i.control) === l.key) && i.master_serial === pre) { i.master_serial = value; w.store.writes += 1; master_updated.push(i.name); }
+      }
+    }
+  }
+  if (inst && which === "battery" && !unchecked && pre) {
+    const b = (inst.boards[address] ?? []).find((x) => x.bms_serial === pre || x.aliases.includes(pre));
+    if (b) { b.battery_serial = value || null; w.store.writes += 1; }
+  }
+  const read = value ? { kind: "set" as const, value, truncated: false } : { kind: "empty" as const };
+  return { value: { value: read, read_error: null, master_updated, master_unchecked: master && !pre, board_unchecked: false }, unchecked };
 }
 
 export async function writeName(w: World, a: { address: number; installation: string | null; expected: string; name: string }): Promise<{ value: NameWrite; unchecked: boolean }> {
