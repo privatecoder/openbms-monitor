@@ -82,6 +82,8 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - RS485: an ASCII answer counts only with the request's protocol header (VER, CID1); a frame of another header at the same address is neither a confirmation nor a refusal.
 - Full detection: the section reads again after any parameter, switch or board change of the pack and after every finished write; a save is shown only from a fresh read. The live panel drops a setting of another build, re-reads it when the evaluation disagrees or it is older than 5 minutes, never overlaps its reads, and states the last evaluation's blocker apart from the values measured now; the validity counter is labelled as its raw low byte.
 - Full detection: no answer, a refused or an unknown identity and a missing capability are told apart; a missing answer is no longer presented as proof of a polling master.
+- Full detection: a save's outcome (also a refused or open one) stays visible through the parameter reads that follow, a draft survives unrelated writes, a parameter read and a save no longer run at the same time, and a confirmation names the pack only when the reply and the read after it come from the same board, build and connection; read errors no longer claim that nothing was written.
+- Full detection (live): switching packs or reconnecting never shows the previous pack's values, a pack that no longer reports the snapshot drops them, statements about the values now are left out of an outdated sample, and the validity counter reads "low byte, raw".
 
 ## 0.4.6-beta — 2026-11-28
 

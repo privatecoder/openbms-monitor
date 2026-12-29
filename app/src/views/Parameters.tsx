@@ -39,6 +39,9 @@ import { accessHint, factsOf, EXT_MIN, offerable, positiveBuild } from "../acces
 import { MasterHead, PackPicker, PackScope, StatusLine } from "../components/Section";
 import { FullDetectFeedLine, FullDetectSection } from "../components/FullDetectSection";
 import { fdRevision } from "../fullDetect";
+
+/** The writes after which the full detection's section reads again. */
+const FD_RELEVANT = ["params", "multi", "hs", "serial"] as const;
 import { cellName, config } from "./CellAssign";
 import { confirmIdentity } from "../identity";
 
@@ -138,12 +141,13 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   // `multi`: a parameter write to several packs, from its confirmation to its last pack (also while it waits)
   const [writing, setWriting] = useState({ clock: false, can: false, cal: false, params: false, serial: false, name: false, ctl: false, marker: false, multi: false, hs: false, ccl: false, fd: false });
   const busyFor = (k: keyof typeof writing) => (b: boolean) => setWriting((w) => (w[k] === b ? w : { ...w, [k]: b }));
-  // every end of another write (confirmed or not): the full detection's limits, release and effective state may have
-  // changed with it, so its section reads again (its own save reads back by itself)
+  // every end of a write that can change the full detection's limits, release or board (parameters, several packs, the
+  // hard stop in Group0, the serial numbers; confirmed or not): its section reads again. A clock or name write does not
+  // touch them, and its own save reads back by itself.
   const [writeEnds, setWriteEnds] = useState(0);
   const running = useRef(0);
   useEffect(() => {
-    const n = Object.entries(writing).filter(([k, v]) => v && k !== "fd").length;
+    const n = FD_RELEVANT.filter((k) => writing[k]).length;
     if (n < running.current) setWriteEnds((x) => x + 1);
     running.current = n;
   }, [writing]);

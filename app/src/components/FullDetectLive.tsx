@@ -4,10 +4,16 @@ import { BatteryFull, RefreshCw } from "lucide-react";
 import { api, isDemo, linkGeneration, linkNow } from "../api";
 import { accessHint } from "../access";
 import { offerOf } from "../fullDetect";
-import { liveCtl, usableDetail, type LiveState } from "../fullDetectCtl";
+import { LIVE_EMPTY, liveEffect, usableDetail, type liveCtl, type LiveState } from "../fullDetectCtl";
+
+/** Statements about the values measured now: not made from an outdated sample. */
+const NOW_KEYS = new Set(["fdl.why.voltageLow", "fdl.why.currentHigh", "fdl.why.currentHighLatch"]);
+
+/** The pack's identity says it has no snapshot (no bit 5, a refused or unknown identity): definite, not transient. */
+const lostSupport = (e: unknown) => ["fd-no-cap", "fd-id-refused", "fd-id-unknown"].includes(uart1Error(e)?.error ?? "");
 import { blockerKey, candidateKey, modeKey, nativeFull, nativeWaiting, progress, spreadMv, stale, whyNotFull, type Why } from "../fullDetectLive";
 import { demoCaps } from "../demo/fullDetect";
-import { errorText } from "../control";
+import { errorText, uart1Error } from "../control";
 import { decideUi } from "../locks";
 import { useReadCaps } from "../imageFlags";
 import { useFeed, useSource } from "../source";
@@ -31,22 +37,23 @@ export function FullDetectLive({ address, known }: { address: number; known: num
   const caps = isDemo ? demoCaps(address) : source === "mqtt" ? feed?.packs.find((p) => p.address === address)?.read_caps : asked;
   const offer = offerOf(caps);
   const panel = decideUi("fdl.panel", { source: isDemo ? null : source, chosen: null, connected: direct, demo: isDemo, offered: offer === "config" || offer === "live" });
-  const [st, setSt] = useState<LiveState>({ read: null, detail: null, busy: false, error: null });
-  const ctl = useRef<ReturnType<typeof liveCtl> | null>(null);
   const now = useNow();
   const live = panel.visible && source !== "mqtt";
-  // a new pack, link or capability mask: a controller of its own (nothing of the one before); stopped on leaving
+  // a new pack, link or capability mask is another subject: a controller of its own per effect setup, stopped exactly
+  // in its own cleanup; its state is shown only for that subject (nothing of the previous pack during a switch)
+  const key = `${link}|${address}|${caps ?? ""}|${live}`;
+  const [held, setHeld] = useState<{ key: string; s: LiveState }>({ key, s: LIVE_EMPTY });
+  const ctl = useRef<ReturnType<typeof liveCtl> | null>(null);
   useEffect(() => {
-    setSt({ read: null, detail: null, busy: false, error: null });
-    if (!live) return;
-    const c = liveCtl({
+    if (!live) { ctl.current = null; return; }
+    setHeld({ key, s: LIVE_EMPTY });
+    return liveEffect({
       address, read: (a, full, gen) => api.socSnapshotRead(a, full, gen), gen: linkGeneration, now: Date.now,
-      visible: () => document.visibilityState === "visible", errorText: (e) => errorText(e, t), onChange: setSt,
-    });
-    ctl.current = c;
-    c.start();
-    return () => { c.stop(); if (ctl.current === c) ctl.current = null; };
-  }, [address, link, live, caps]); // eslint-disable-line react-hooks/exhaustive-deps
+      visible: () => document.visibilityState === "visible", errorText: (e) => errorText(e, t), definitive: lostSupport,
+      onChange: (s) => setHeld({ key, s }),
+    }, (c) => { ctl.current = c; });
+  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  const st = held.key === key ? held.s : LIVE_EMPTY;
   const { read, busy, error } = st;
   const load = () => ctl.current?.refresh();
 
@@ -81,7 +88,8 @@ export function FullDetectLive({ address, known }: { address: number; known: num
   const why = (w: Why) => {
     const p = { ...w.params };
     if (w.key === "fdl.why.voltageLow") Object.assign(p, { pack: cv(Number(p.pack)), target: cv(Number(p.target)) });
-    if (w.key === "fdl.why.currentHigh") p.current = amps(Number(p.current));
+    if (w.key === "fdl.why.currentHigh" || w.key === "fdl.why.currentHighLatch") p.current = amps(Number(p.current));
+    if (w.key === "fdl.why.spreadLimit") p.max = Number(p.max) === 0 ? t("fd.off") : `${p.max} mV`;
     return t(w.key, p);
   };
   const tone = (w: Why) => (w.tone === "alarm" ? "text-alarm" : w.tone === "warn" ? "text-discharge" : w.tone === "ok" ? "text-ok" : "text-ink");
@@ -113,7 +121,8 @@ export function FullDetectLive({ address, known }: { address: number; known: num
           </dl>
           <div className="space-y-3">
             <ul className="space-y-1">
-              {whyNotFull(s, policy, cells).map((w, i) => <li key={i} className={cn(tone(w), w.key === "fdl.why.event6" || w.key === "fdl.why.event6Light" ? "font-medium" : "")}>{why(w)}
+              {/* an outdated sample: no statement about the values „now“ */}
+              {whyNotFull(s, policy, cells).filter((w) => !old || !NOW_KEYS.has(w.key)).map((w, i) => <li key={i} className={cn(tone(w), w.key === "fdl.why.event6" || w.key === "fdl.why.event6Light" ? "font-medium" : "")}>{why(w)}
                 {(w.key === "fdl.why.event6" || w.key === "fdl.why.event6Light") && <> <InfoIcon id="topic.event6bit7" /></>}</li>)}
             </ul>
             <div className="space-y-1.5">
@@ -123,7 +132,7 @@ export function FullDetectLive({ address, known }: { address: number; known: num
                     <span className="tabular-nums">{r.n} / {r.of}{r.lowByte ? ` (${t("fdl.lowByte")})` : ""}{r.past ? ` · ${t("fdl.past")}` : ""}</span></div>
                   {/* not decidable (a low byte that may have wrapped): no fill that would claim progress */}
                   <div className="h-1.5 overflow-hidden rounded bg-sunken" role="meter" aria-valuenow={Math.min(r.n, r.of)} aria-valuemin={0} aria-valuemax={r.of}
-                    aria-valuetext={`${r.n} / ${r.of}`}>
+                    aria-valuetext={`${r.n} / ${r.of}${r.lowByte ? ` (${t("fdl.lowByte")})` : ""}${r.done === null ? `, ${t("fdl.undecided")}` : ""}`}>
                     {r.done !== null && <div className={cn("h-full", r.done ? "bg-ok" : "bg-charge")} style={{ width: `${Math.min(100, (r.n / r.of) * 100)}%` }} />}
                   </div>
                 </div>

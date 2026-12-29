@@ -53,9 +53,18 @@ const MODE: Record<FdPolicy["effective"], number> = { oem: 0, monitor: 1, active
 function snapshotOf(address: number): SocSnapshot {
   const id = IDS[address];
   if (!(id.read_caps & 0x40)) return snap(MEASURED[address] ?? {}, null);
-  const mode = MODE[policyOf(address).effective];
-  const tail: Partial<SocExt> = mode === 0 ? { mode } : mode === 3 ? { blocker: 1, mode } : { high: 1801, low: 31, blocker: 7, ...RUNNING[address], mode };
-  return snap(MEASURED[address] ?? {}, tail);
+  const policy = policyOf(address);
+  const mode = MODE[policy.effective];
+  const base = snap(MEASURED[address] ?? {}, null);
+  if (mode === 0 || mode === 3) return snap(MEASURED[address] ?? {}, mode === 0 ? { mode } : { blocker: 1, mode });
+  // the firmware's order on the synthetic readings: the spread limit, then the voltage target, then the dwells
+  const s = policy.setting;
+  const spread = base.cell_max_mv - base.cell_min_mv;
+  const target = limitsOf(address).cells * Math.floor(s.threshold_mv / 10);
+  const tail: Partial<SocExt> = s.spread_mv > 0 && spread > s.spread_mv ? { high: 0, low: 0, blocker: 2 }
+    : base.pack_cv < target ? { high: 0, low: base.current_ca < 300 ? 31 : 0, blocker: 5 }
+    : { high: 1801, low: 31, blocker: 7, ...RUNNING[address] };
+  return snap(MEASURED[address] ?? {}, { ...tail, mode });
 }
 
 export const demoFd = {

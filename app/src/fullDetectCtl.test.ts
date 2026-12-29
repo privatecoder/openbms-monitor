@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FdRead, FdSaved, FdSetting, PackIdentity, SnapshotRead, SocSnapshot } from "./api";
-import { DETAIL_STALE_MS, liveCtl, sectionCtl, usableDetail, type LiveState, type SectionState } from "./fullDetectCtl";
+import { DETAIL_RETRY_MS, DETAIL_STALE_MS, liveCtl, liveEffect, sectionCtl, sectionEffect, usableDetail, type LiveState, type SectionDeps, type SectionState } from "./fullDetectCtl";
 import { SNAPSHOT_POLL_MS } from "./fullDetectLive";
 
 /** A promise resolved or rejected from outside, to answer a request after something else happened. */
@@ -14,101 +14,172 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 const FULL: PackIdentity = { version: "EMU1101-EXT Full 1.6.8", build_id: "dfec541bb319d039", read_caps: 0x7f, flags: 0xfe };
 const LIGHT: PackIdentity = { version: "EMU1101-EXT Light 1.5.7", build_id: "b0b2891622f8db39", read_caps: 0x2f, flags: 0x3a };
 const ACTIVE = { setting: { mode: "active", threshold_mv: 3550, spread_mv: 30 }, effective: "active" } as const;
+const OEM: FdSetting = { mode: "oem", threshold_mv: 0, spread_mv: 0 };
 const fdRead = (address: number, gen: number, o: Partial<FdRead> = {}): FdRead => ({
   address, gen, channel: "uart1", identity: FULL, policy: ACTIVE, serial: `SYN-${address}`,
   limits: { cells: 16, p80: 96, p2_mv: 3000, p3_mv: 3100, p4_mv: 3650, p14_cv: 5760 }, group0: 0xff, violations: [], ...o,
 });
 
+/** One fake backend for every section controller of a test, counting the requests. */
+function backend(gen = { v: 4 }) {
+  const reads: { address: number; gen: number; d: ReturnType<typeof deferred<FdRead>> }[] = [];
+  const writes: { address: number; gen: number; d: ReturnType<typeof deferred<FdSaved>> }[] = [];
+  const states: SectionState[] = [];
+  const deps = (address: number): SectionDeps => ({
+    address, gen: () => gen.v,
+    read: (a, g) => { const d = deferred<FdRead>(); reads.push({ address: a, gen: g, d }); return d.promise; },
+    write: (_i, a, _s, _e, _b, g) => { const d = deferred<FdSaved>(); writes.push({ address: a, gen: g, d }); return d.promise; },
+    errorText: (e) => String(e), violationsOf: () => undefined, preWrite: (e) => String(e) === "write-locked",
+    texts: { saved: "saved", otherBoard: "other", nothingWritten: "nothing written" }, onChange: (s) => states.push(s),
+  });
+  return { reads, writes, states, gen, deps };
+}
+
 describe("the section's requests", () => {
-  const setup = (gen = { v: 4 }) => {
-    const reads: { address: number; gen: number; d: ReturnType<typeof deferred<FdRead>> }[] = [];
-    const writes: { address: number; d: ReturnType<typeof deferred<FdSaved>> }[] = [];
-    const states: SectionState[] = [];
-    const ctl = sectionCtl({
-      read: (address, g) => { const d = deferred<FdRead>(); reads.push({ address, gen: g, d }); return d.promise; },
-      write: (_i, address) => { const d = deferred<FdSaved>(); writes.push({ address, d }); return d.promise; },
-      gen: () => gen.v, errorText: (e) => String(e), violationsOf: () => undefined, saved: "saved", onChange: (s) => states.push(s),
-    });
-    return { ctl, reads, writes, states, gen };
-  };
-
-  it("drops a late answer for pack 01 after a switch to pack 02", async () => {
-    const { ctl, reads } = setup();
-    ctl.target(1); void ctl.load();
-    ctl.target(2); void ctl.load();
-    expect(reads.map((r) => r.address)).toEqual([1, 2]);
-    reads[0].d.resolve(fdRead(1, 4));
+  it("StrictMode: setup, cleanup, setup again, a switch and a reload all reach the backend", async () => {
+    const b = backend();
+    let bound: ReturnType<typeof sectionCtl> | null = null;
+    const bind = (c: typeof bound) => { bound = c; };
+    // setup → cleanup → setup (React's development replay), then the answers
+    const clean1 = sectionEffect(b.deps(1), bind);
+    clean1();
+    const clean2 = sectionEffect(b.deps(1), bind);
+    expect(b.reads.map((r) => r.address)).toEqual([1, 1]);
+    b.reads[0].d.resolve(fdRead(1, 4));
+    b.reads[1].d.resolve(fdRead(1, 4));
     await flush();
-    expect(ctl.state.read).toBeNull();
-    reads[1].d.resolve(fdRead(2, 4));
+    expect(bound!.state.read?.address).toBe(1);
+    // a switch to pack 00: the cleanup of 01, a setup of 00
+    clean2();
+    const clean3 = sectionEffect(b.deps(0), bind);
+    b.reads[2].d.resolve(fdRead(0, 4));
     await flush();
-    expect(ctl.state.read?.address).toBe(2);
+    expect(bound!.state.read?.address).toBe(0);
+    // the reload button reaches the live controller
+    void bound!.load();
+    expect(b.reads.length).toBe(4);
+    clean3();
+    expect(bound).toBeNull();
   });
 
-  it("asks with the connection's generation and drops an answer after a reconnect", async () => {
-    const { ctl, reads, gen } = setup();
-    ctl.target(1); void ctl.load();
-    expect(reads[0].gen).toBe(4);
-    gen.v = 5;
-    reads[0].d.resolve(fdRead(1, 4));
+  it("drops a late answer for another pack and after a reconnect, and asks nothing on the new connection", async () => {
+    const b = backend();
+    const c = sectionCtl(b.deps(1));
+    void c.load();
+    expect(b.reads[0].gen).toBe(4);
+    // an answer for another address is not this pack's
+    b.reads[0].d.resolve(fdRead(2, 4));
     await flush();
-    expect(ctl.state.read).toBeNull();
+    expect(c.state.read).toBeNull();
+    void c.load();
+    b.gen.v = 5;
+    b.reads[1].d.resolve(fdRead(1, 4));
+    await flush();
+    expect(c.state.read).toBeNull();
+    // pinned to generation 4: no further request once the connection changed
+    void c.load();
+    void c.save("A", OEM);
+    expect([b.reads.length, b.writes.length]).toEqual([2, 0]);
   });
 
-  it("a new parameter state of the same pack drops what was shown and reads again", async () => {
-    const { ctl, reads } = setup();
-    ctl.target(1); void ctl.load();
-    reads[0].d.resolve(fdRead(1, 4));
+  it("keeps the save's outcome through a parameter refresh and reads only after it settles", async () => {
+    const b = backend();
+    const c = sectionCtl(b.deps(1));
+    void c.load();
+    b.reads[0].d.resolve(fdRead(1, 4));
     await flush();
-    expect(ctl.state.read?.policy.effective).toBe("active");
-    // P14 written on this pack: the section is targeted again (its key changed) and reads anew
-    ctl.target(1);
-    expect(ctl.state.read).toBeNull();
-    void ctl.load();
-    reads[1].d.resolve(fdRead(1, 4, { policy: { ...ACTIVE, effective: "suspended" }, violations: [{ id: "not-below-p14", pack_cv: 5744, p14: 5740 }] }));
+    void c.save("A", OEM);
+    // a parameter state change while the save runs: no read under it
+    void c.refresh();
+    expect([b.reads.length, c.state.busy]).toEqual([1, "save"]);
+    b.writes[0].d.reject("fd-persist");
     await flush();
-    expect(ctl.state.read?.policy.effective).toBe("suspended");
+    expect(b.reads.length).toBe(2);
+    b.reads[1].d.resolve(fdRead(1, 4));
+    await flush();
+    expect([c.state.note?.text, c.state.note?.tone]).toEqual(["fd-persist", "error"]);
+    // a later refresh (an unrelated write ended) keeps the note
+    void c.refresh();
+    b.reads[2].d.resolve(fdRead(1, 4));
+    await flush();
+    expect(c.state.note?.text).toBe("fd-persist");
   });
 
-  it("a save is shown only from a fresh read, never merged into the older limits", async () => {
-    const { ctl, reads, writes } = setup();
-    ctl.target(1); void ctl.load();
-    reads[0].d.resolve(fdRead(1, 4));
+  it("confirms a save only for the same pack, connection, board and build", async () => {
+    for (const [reply, read, want] of [
+      [{ address: 1, gen: 4, serial: "SYN-1" }, {}, "saved"],
+      [{ address: 1, gen: 4, serial: "SYN-OTHER" }, {}, "other"],
+      [{ address: 1, gen: 4, serial: "SYN-1" }, { serial: "SYN-OTHER" }, "other"],
+      [{ address: 1, gen: 4, serial: "SYN-1" }, { identity: LIGHT }, "other"],
+    ] as const) {
+      const b = backend();
+      const c = sectionCtl(b.deps(1));
+      void c.load();
+      b.reads[0].d.resolve(fdRead(1, 4));
+      await flush();
+      void c.save("A", OEM);
+      expect(b.writes[0].gen).toBe(4);
+      b.writes[0].d.resolve({ ...reply, policy: { setting: OEM, effective: "oem" } });
+      await flush();
+      b.reads[1].d.resolve(fdRead(1, 4, { policy: { setting: OEM, effective: "oem" }, ...read }));
+      await flush();
+      expect(c.state.note?.text).toBe(want);
+    }
+  });
+
+  it("a save on generation 4 never reads or confirms on generation 5", async () => {
+    const b = backend();
+    const c = sectionCtl(b.deps(1));
+    void c.load();
+    b.reads[0].d.resolve(fdRead(1, 4));
     await flush();
-    const oem: FdSetting = { mode: "oem", threshold_mv: 0, spread_mv: 0 };
-    void ctl.save("A", oem);
-    expect((ctl.state as SectionState).busy).toBe("save");
-    writes[0].d.resolve({ address: 1, gen: 4, policy: { setting: oem, effective: "oem" }, serial: "SYN-1" });
+    void c.save("A", OEM);
+    b.gen.v = 5;
+    b.writes[0].d.resolve({ address: 1, gen: 4, serial: "SYN-1", policy: { setting: OEM, effective: "oem" } });
     await flush();
-    expect(reads.length).toBe(2);
-    reads[1].d.resolve(fdRead(1, 4, { policy: { setting: oem, effective: "oem" } }));
+    expect([b.reads.length, c.state.note]).toEqual([1, null]);
+  });
+
+  it("says a confirmed save and a failed refresh apart, and 'nothing written' only before sending", async () => {
+    const b = backend();
+    const c = sectionCtl(b.deps(1));
+    void c.load();
+    b.reads[0].d.resolve(fdRead(1, 4));
     await flush();
-    expect([ctl.state.read?.policy.effective, ctl.state.note?.text, writes.length]).toEqual(["oem", "saved", 1]);
+    void c.save("A", OEM);
+    b.writes[0].d.resolve({ address: 1, gen: 4, serial: "SYN-1", policy: { setting: OEM, effective: "oem" } });
+    await flush();
+    b.reads[1].d.reject("fd-no-answer");
+    await flush();
+    expect(c.state.note).toEqual({ text: "saved", tone: "ok", after: "fd-no-answer" });
+    // a refusal before sending: named, with nothing written; one after sending: without
+    void c.load();
+    b.reads[2].d.resolve(fdRead(1, 4));
+    await flush();
+    void c.save("A", OEM);
+    b.writes[1].d.reject("write-locked");
+    await flush();
+    expect(c.state.note?.text).toBe("write-locked nothing written");
+    b.reads[3].d.resolve(fdRead(1, 4));
+    await flush();
+    void c.save("A", OEM);
+    b.writes[2].d.reject("fd-unknown");
+    await flush();
+    expect(c.state.note?.text).toBe("fd-unknown");
   });
 
   it("a save failing after leaving the view starts no read", async () => {
-    const { ctl, reads, writes, states } = setup();
-    ctl.target(1); void ctl.load();
-    reads[0].d.resolve(fdRead(1, 4));
+    const b = backend();
+    const c = sectionCtl(b.deps(1));
+    void c.load();
+    b.reads[0].d.resolve(fdRead(1, 4));
     await flush();
-    void ctl.save("A", { mode: "oem", threshold_mv: 0, spread_mv: 0 });
-    ctl.dispose();
-    const n = states.length;
-    writes[0].d.reject("fd-unknown");
+    void c.save("A", OEM);
+    c.dispose();
+    const n = b.states.length;
+    b.writes[0].d.reject("fd-unknown");
     await flush();
-    expect([reads.length, states.length, writes.length]).toEqual([1, n, 1]);
-  });
-
-  it("a failed save after a pack switch reads nothing for the old pack", async () => {
-    const { ctl, reads, writes } = setup();
-    ctl.target(1); void ctl.load();
-    reads[0].d.resolve(fdRead(1, 4));
-    await flush();
-    void ctl.save("A", { mode: "oem", threshold_mv: 0, spread_mv: 0 });
-    ctl.target(2);
-    writes[0].d.reject("fd-unknown");
-    await flush();
-    expect(reads.length).toBe(1);
+    expect([b.reads.length, b.states.length, b.writes.length]).toEqual([1, n, 1]);
   });
 });
 
@@ -129,11 +200,13 @@ describe("the live panel's requests", () => {
     const asked: { detail: boolean; gen: number; d: ReturnType<typeof deferred<SnapshotRead>> }[] = [];
     const states: LiveState[] = [];
     const gen = { v: 4 };
-    const ctl = liveCtl({
-      address: 1, read: (_a, detail, g) => { const d = deferred<SnapshotRead>(); asked.push({ detail, gen: g, d }); return d.promise; },
-      gen: () => gen.v, now: () => Date.now(), visible: () => true, errorText: (e) => String(e), onChange: (s) => states.push(s),
-    });
-    return { ctl, asked, states, gen };
+    const deps = {
+      address: 1, read: (_a: number, detail: boolean, g: number) => { const d = deferred<SnapshotRead>(); asked.push({ detail, gen: g, d }); return d.promise; },
+      gen: () => gen.v, now: () => Date.now(), visible: () => true, errorText: (e: unknown) => String(e),
+      definitive: (e: unknown) => String(e) === "fd-no-cap", onChange: (s: LiveState) => states.push(s),
+    };
+    const ctl = liveCtl(deps);
+    return { ctl, asked, states, gen, deps };
   };
   const answerLast = async (asked: ReturnType<typeof setup>["asked"], r: SnapshotRead) => { asked.at(-1)!.d.resolve(r); await vi.advanceTimersByTimeAsync(0); };
 
@@ -195,19 +268,67 @@ describe("the live panel's requests", () => {
     ctl.stop();
   });
 
-  it("asks with the generation of the moment, drops an answer after a reconnect, and says nothing after stop", async () => {
+  it("is pinned to its connection: after a reconnect it neither publishes nor asks again", async () => {
     const { ctl, asked, states, gen } = setup();
     ctl.start();
     expect(asked[0].gen).toBe(4);
-    gen.v = 5;
     await answerLast(asked, answer(true, Date.now()));
-    expect(ctl.state.read).toBeNull();
-    await vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS);
-    expect(asked.at(-1)!.gen).toBe(5);
-    ctl.stop();
+    expect(ctl.state.detail?.policy?.effective).toBe("active");
+    // generation 2 of the connection before the effect's cleanup: no snapshot-only read with the old details
+    gen.v = 5;
     const n = states.length;
-    await answerLast(asked, answer(true, Date.now(), { gen: 5 }));
     await vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS * 3);
-    expect([states.length, asked.length]).toEqual([n, 2]);
+    expect([asked.length, states.length]).toEqual([1, n]);
+    ctl.stop();
+  });
+
+  it("StrictMode: setup, cleanup, setup gives one running controller that a refresh reaches", async () => {
+    const { asked, deps } = setup();
+    let bound: ReturnType<typeof liveCtl> | null = null;
+    const bind = (c: typeof bound) => { bound = c; };
+    const clean1 = liveEffect(deps, bind);
+    clean1();
+    const clean2 = liveEffect(deps, bind);
+    expect(asked.length).toBe(2);
+    asked[0].d.resolve(answer(true, Date.now()));
+    await answerLast(asked, answer(true, Date.now()));
+    expect(bound!.state.read).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS);
+    // only the second controller polls
+    expect(asked.length).toBe(3);
+    await answerLast(asked, answer(false, Date.now()));
+    bound!.refresh();
+    expect(asked.at(-1)!.detail).toBe(true);
+    clean2();
+    expect(bound).toBeNull();
+  });
+
+  it("a definite loss of the snapshot drops the sample and the details; a transient failure keeps them", async () => {
+    const { ctl, asked } = setup();
+    ctl.start();
+    await answerLast(asked, answer(true, Date.now()));
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS);
+    asked.at(-1)!.d.reject("timeout");
+    await vi.advanceTimersByTimeAsync(0);
+    expect([ctl.state.read !== null, ctl.state.detail !== null, ctl.state.lost]).toEqual([true, true, false]);
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS);
+    asked.at(-1)!.d.reject("fd-no-cap");
+    await vi.advanceTimersByTimeAsync(0);
+    expect([ctl.state.read, ctl.state.detail, ctl.state.lost, ctl.state.error]).toEqual([null, null, true, "fd-no-cap"]);
+    ctl.stop();
+  });
+
+  it("tries an incomplete detail read of a Full pack again after a minute, not every tick", async () => {
+    const { ctl, asked } = setup();
+    ctl.start();
+    await answerLast(asked, answer(true, Date.now(), { policy: null }));
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS);
+    expect(asked.at(-1)!.detail).toBe(false);
+    await answerLast(asked, answer(false, Date.now()));
+    await vi.advanceTimersByTimeAsync(DETAIL_RETRY_MS);
+    await answerLast(asked, answer(false, Date.now()));
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_POLL_MS);
+    expect(asked.some((a, i) => i > 0 && a.detail)).toBe(true);
+    ctl.stop();
   });
 });

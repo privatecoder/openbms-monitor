@@ -76,7 +76,9 @@ export function whyNotFull(s: SocSnapshot, p: FdPolicy | null, cells: number | n
     case 0: break;
     case 1: out.push({ key: "fdl.why.inputs", tone: "warn" }); break;
     case 2:
-      out.push(p && p.setting.mode !== "oem" ? { key: "fdl.why.spread", params: { max: p.setting.spread_mv }, tone: "warn" } : { key: "fdl.why.spreadNoMax", tone: "warn" });
+      // the limit then is not known (the setting read now may be newer): the blocker alone, the current setting apart
+      out.push({ key: "fdl.why.spreadNoMax", tone: "warn" });
+      if (p && p.setting.mode !== "oem") out.push({ key: "fdl.why.spreadLimit", params: { max: p.setting.spread_mv } });
       break;
     case 3: out.push({ key: "fdl.why.discharge" }); break;
     case 4: out.push({ key: "fdl.why.blockWaiting" }); break;
@@ -90,7 +92,8 @@ export function whyNotFull(s: SocSnapshot, p: FdPolicy | null, cells: number | n
     case 6: {
       out.push({ key: "fdl.why.currentHold", params: { n: e.low, of: LOW_PASSES } });
       const latch = (s.status & 0x80) !== 0;
-      if (s.current_ca >= HIGH_CA || (latch && s.current_ca >= LATCH_CA)) out.push({ key: "fdl.why.currentHigh", params: { current: s.current_ca } });
+      if (s.current_ca >= HIGH_CA) out.push({ key: "fdl.why.currentHigh", params: { current: s.current_ca } });
+      else if (latch && s.current_ca >= LATCH_CA) out.push({ key: "fdl.why.currentHighLatch", params: { current: s.current_ca } });
       break;
     }
     case 7: out.push({ key: "fdl.why.nativeGates" }); break;
@@ -108,8 +111,9 @@ export interface Progress { key: string; n: number; of: number; done: boolean | 
  *  native voltage (> 1800), native low current (> 30), and with the Full tail the EXT counters (saturating at 1801, 31). */
 export function progress(s: SocSnapshot): Progress[] {
   const e = s.ext;
-  // the last evaluation got past the inputs (blocker not 1, Monitor/Active running): the gate was passed then
-  const past = !!e && e.blocker !== 1 && e.mode >= 1 && e.mode <= 2;
+  // the gate was passed then only where a documented path shows it: Monitor/Active running with a blocker after the
+  // inputs (2–7), or none with a candidate admitted; an unknown blocker or candidate proves nothing
+  const past = !!e && e.mode >= 1 && e.mode <= 2 && ((e.blocker >= 2 && e.blocker <= 7) || (e.blocker === 0 && (e.candidate === 1 || e.candidate === 2)));
   // a low byte ≥ 30 means a counter ≥ 30; below it the counter may be 256 more
   const rows: Progress[] = [
     { key: "fdl.p.validity", n: s.native_validity, of: VALIDITY, done: s.native_validity >= VALIDITY ? true : null, ext: false, lowByte: true, past },

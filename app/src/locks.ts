@@ -487,7 +487,8 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       if (!f.canReadParams) return lock("lock.notConnected");
       if (f.reading) return lock("lock.reading");
       if (f.editing != null) return lock("lock.editOpen");
-      return paramsWrite(f) || f.writes?.ctl ? lock("lock.writeRunning") : show();
+      // the full detection's save: a parameter read would refresh the pack under it (and the save locks against a read)
+      return paramsWrite(f) || f.writes?.ctl || f.writes?.fd ? lock("lock.writeRunning") : show();
     case "params.clear":
       if (f.reading) return lock("lock.reading");
       if (f.editing != null) return lock("lock.editOpen");
@@ -516,6 +517,8 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       if (otherWrite(f, f.section)) return lock("lock.writeRunning");
       // the pack's name comes from a parameter read: not while one runs
       if (f.section === "name" && f.reading) return lock("lock.reading");
+      // the full detection checks against the pack's fresh parameters: no save while they are being read
+      if (f.section === "fd" && f.reading) return lock("lock.reading");
       // Hard-Stop writes parameters of the pack whose editor is open
       if (f.section === "hs" && f.editing != null && f.editing === f.address) return lock("lock.editOpen");
       return show();

@@ -4,7 +4,12 @@ import { BatteryFull } from "lucide-react";
 import { api, isDemo, linkGeneration, type Bus, type FdMode, type FdViolation } from "../api";
 import { accessHint } from "../access";
 import { FD_SPREADS, FD_THRESHOLDS, effectiveView, fdKey, localCvlDv, offerOf, packCv, sameSetting, settingOf, validSetting, validate, violationText } from "../fullDetect";
-import { sectionCtl, type SectionState } from "../fullDetectCtl";
+import { sectionEffect, type sectionCtl, type SectionState } from "../fullDetectCtl";
+
+const EMPTY: SectionState = { read: null, busy: null, note: null };
+/** The backend's refusals after its 64/0B left (everything else from a write came before sending). */
+const AFTER_SEND = new Set(["fd-denied", "fd-invalid-fw", "fd-persist", "fd-unknown", "fd-readback-differs", "fd-readback-failed"]);
+const preWrite = (e: unknown) => { const k = uart1Error(e)?.error; return k !== undefined && !AFTER_SEND.has(k); };
 import { demoCaps } from "../demo/fullDetect";
 import { errorText, uart1Error } from "../control";
 import { decideUi, lockProps } from "../locks";
@@ -39,17 +44,31 @@ export function FullDetectSection({ address, known, connected, bus, installation
   const src = connected || isDemo ? "bus" : null;
   const facts = { source: src, chosen: installation, bus, connected, demo: isDemo, offered: offer === "config" } as const;
   const visible = address !== null && decideUi("fd.section", facts).visible;
-  const key = fdKey(linkKey, profile?.gen, address, caps, revision);
-  const [st, setSt] = useState<SectionState>({ read: null, busy: null, note: null });
+  // a new link, profile, pack or capability mask is another subject: a controller of its own; a new parameter state of
+  // the same pack only reads again (a save running keeps its outcome)
+  const key = fdKey(linkKey, profile?.gen, address, caps, visible ? "on" : "off");
+  const [held, setHeld] = useState<{ key: string; s: SectionState }>({ key, s: EMPTY });
   const ctl = useRef<ReturnType<typeof sectionCtl> | null>(null);
-  if (!ctl.current) {
-    ctl.current = sectionCtl({
-      read: (a, gen) => api.fullDetectRead(a, gen), write: api.fullDetectWrite, gen: linkGeneration,
-      errorText: (e) => errorText(e, t), violationsOf: (e) => uart1Error(e)?.violations, saved: t("fd.saved"), onChange: setSt,
-    });
-  }
-  // nothing after leaving the view: no late answer, no read after a failed save
-  useEffect(() => () => ctl.current?.dispose(), []);
+  // one controller per effect setup (StrictMode replays setups), disposed exactly in its own cleanup
+  useEffect(() => {
+    if (address === null || !visible) { ctl.current = null; return; }
+    setHeld({ key, s: EMPTY });
+    return sectionEffect({
+      address, gen: linkGeneration, read: (a, gen) => api.fullDetectRead(a, gen), write: api.fullDetectWrite,
+      errorText: (e) => errorText(e, t), violationsOf: (e) => uart1Error(e)?.violations, preWrite: (e) => preWrite(e),
+      texts: { saved: t("fd.saved"), otherBoard: t("fd.otherBoard"), nothingWritten: t("fd.nothingWritten") },
+      onChange: (s) => setHeld({ key, s }),
+    }, (c) => { ctl.current = c; });
+  }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the pack's parameters, switches or board changed, or a write ended: read again (the draft stays)
+  const lastRevision = useRef(revision);
+  useEffect(() => {
+    if (lastRevision.current === revision) return;
+    lastRevision.current = revision;
+    void ctl.current?.refresh();
+  }, [revision]);
+  // shown only for the subject it was read for: nothing of the previous pack during a switch
+  const st = held.key === key ? held.s : EMPTY;
   const { read, busy, note } = st;
   const [mode, setMode] = useState<FdMode>("oem");
   const [mv, setMv] = useState<number | null>(null);
@@ -59,19 +78,20 @@ export function FullDetectSection({ address, known, connected, bus, installation
   const volts = (mvx: number) => `${n(mvx / 1000, 3)} V`;
   const cv = (c: number) => `${n(c / 100, 2)} V`;
 
-  // the controls start from each confirmed read, never from defaults
+  // the controls start from each confirmed read, never from defaults; a draft stays while the stored setting is the one it
+  // started from (a re-read after an unrelated write), and is checked again against the new limits
+  const base = useRef<{ key: string; s: string } | null>(null);
   useEffect(() => {
-    const s = read?.policy.setting;
-    setMode(s?.mode ?? "oem");
-    setMv(s && s.mode !== "oem" ? s.threshold_mv : null);
-    setSpread(s && s.mode !== "oem" ? s.spread_mv : null);
-  }, [read]);
+    if (!read) return;
+    const s = read.policy.setting;
+    const id = `${s.mode}|${s.threshold_mv}|${s.spread_mv}`;
+    if (base.current?.key === key && base.current.s === id) return;
+    base.current = { key, s: id };
+    setMode(s.mode);
+    setMv(s.mode !== "oem" ? s.threshold_mv : null);
+    setSpread(s.mode !== "oem" ? s.spread_mv : null);
+  }, [read, key]);
   const load = () => void ctl.current?.load();
-  // a new link, profile, pack, capability mask or parameter state: what was shown belongs to before; read again
-  useEffect(() => {
-    ctl.current?.target(address);
-    if (visible) load();
-  }, [key, visible]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (address === null) return null;
   if (!visible) {
@@ -179,6 +199,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
       )}
       {read && !read.serial && <StatusLine tone="warn">{t("fd.noSerial")}</StatusLine>}
       {note && <StatusLine tone={note.tone}>{note.text}</StatusLine>}
+      {note?.after && <StatusLine tone="warn">{t("fd.refreshFailed", { err: note.after })}</StatusLine>}
       {note?.violations && note.violations.length > 0 && <ul className="ml-5 max-w-3xl list-disc text-alarm">{note.violations.map((x, i) => <li key={i}>{vt(x)}</li>)}</ul>}
       <StatusLine>{accessHint(t, "fd.hint")}</StatusLine>
     </div>

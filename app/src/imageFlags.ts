@@ -25,21 +25,28 @@ export function askBitsAgain(address: number, linkKey: string): Promise<ImageBit
  *  answer (worth asking again). */
 export type BitsPhase = "idle" | "asking" | "answered" | "failed";
 
+/** What the hook returns for its inputs right now: a supplied value at once, an asked one only for the link and
+ *  address it was asked for (never the previous pack's during a switch). */
+export function bitsNow<T>(address: number | null, known: T | null | undefined, key: string, state: { key: string; value: T | null; phase: BitsPhase }): { value: T | null; phase: BitsPhase } {
+  if (address === null) return { value: null, phase: "idle" };
+  if (known != null) return { value: known, phase: "answered" };
+  return state.key === key ? { value: state.value, phase: state.phase } : { value: null, phase: "asking" };
+}
+
 function useBitsState<T>(address: number | null, known: T | null | undefined, linkKey: string, pick: (b: ImageBits) => T, tick = 0): { value: T | null; phase: BitsPhase } {
-  const [state, setState] = useState<{ value: T | null; phase: BitsPhase }>({ value: known ?? null, phase: known != null ? "answered" : "idle" });
+  const key = `${linkKey}:${address}`;
+  const [state, setState] = useState<{ key: string; value: T | null; phase: BitsPhase }>({ key, value: known ?? null, phase: known != null ? "answered" : "idle" });
   useEffect(() => {
-    if (address === null) { setState({ value: null, phase: "idle" }); return; }
-    if (known != null) { setState({ value: known, phase: "answered" }); return; }
-    setState({ value: null, phase: "asking" });
-    const key = `${linkKey}:${address}`;
+    if (address === null || known != null) return;
+    setState({ key, value: null, phase: "asking" });
     let p = asked.get(key);
     if (!p) { p = ask(address); asked.set(key, p); }
     let alive = true;
-    p.then((a) => { if (alive) setState({ value: a.bits ? pick(a.bits) : null, phase: a.failed ? "failed" : "answered" }); });
+    p.then((a) => { if (alive) setState({ key, value: a.bits ? pick(a.bits) : null, phase: a.failed ? "failed" : "answered" }); });
     return () => { alive = false; };
     // `pick` is a fixed accessor per hook below
   }, [address, known, linkKey, tick]);
-  return state;
+  return bitsNow(address, known, key, state);
 }
 
 export const useImageFlags = (address: number | null, known: number | null | undefined, linkKey: string): number | null =>

@@ -30,7 +30,9 @@ describe("why a pack is not yet full", () => {
     expect(keys(snap({}, { blocker: 1 }), ACTIVE)).toEqual(["fdl.why.inputs"]);
     // the blocker is the last evaluation's: never set against the spread measured now (11 mV, limit 20 mV)
     const spread = whyNotFull(snap({ cell_max_mv: 3529, cell_min_mv: 3518 }, { blocker: 2 }), pol("active", "active", 3550, 20), 16);
-    expect(spread).toEqual([{ key: "fdl.why.spread", params: { max: 20 }, tone: "warn" }]);
+    // the then limit is not known; the limit set now is said apart (0 = off, the UI names it so)
+    expect(spread).toEqual([{ key: "fdl.why.spreadNoMax", tone: "warn" }, { key: "fdl.why.spreadLimit", params: { max: 20 } }]);
+    expect(whyNotFull(snap({}, { blocker: 2 }), pol("active", "active", 3550, 0), 16)[1]).toEqual({ key: "fdl.why.spreadLimit", params: { max: 0 } });
     // without the setting read: no limit named, no „?“
     expect(keys(snap({}, { blocker: 2 }), null)).toEqual(["fdl.why.spreadNoMax"]);
     expect(keys(snap({ current_ca: -500 }, { blocker: 3 }), ACTIVE)).toEqual(["fdl.why.discharge"]);
@@ -44,7 +46,9 @@ describe("why a pack is not yet full", () => {
     expect(keys(snap({ pack_cv: 5670 }, { blocker: 5, high: 0 }), ACTIVE, null)).toEqual(["fdl.why.voltageHold"]);
     // the low-current dwell; the current now ≥ 3.00 A (≥ 2.80 A with the latch) is said as a measurement
     expect(keys(snap({ current_ca: 300 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHold", "fdl.why.currentHigh"]);
-    expect(keys(snap({ current_ca: 290, status: 0x80 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHold", "fdl.why.currentHigh"]);
+    // 2.80–2.99 A after a high current (the latch): its own wording, not „from 3.00 A“
+    expect(keys(snap({ current_ca: 285, status: 0x80 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHold", "fdl.why.currentHighLatch"]);
+    expect(keys(snap({ current_ca: 285 }, { blocker: 6, low: 0 }), ACTIVE)).toEqual(["fdl.why.currentHold"]);
     expect(whyNotFull(snap({ current_ca: 250 }, { blocker: 6, low: 24 }), ACTIVE, 16)).toEqual([{ key: "fdl.why.currentHold", params: { n: 24, of: 31 } }]);
     expect(keys(snap({}, { blocker: 7 }), ACTIVE)).toEqual(["fdl.why.nativeGates"]);
     expect(keys(snap({}, { blocker: 8 }), ACTIVE)).toEqual(["fdl.why.unknown"]);
@@ -113,6 +117,11 @@ describe("the counters", () => {
     // blocker 1: no evidence of a pass either
     const q = progress(snap({ native_validity: 12 }, { blocker: 1, mode: 2 }))[0];
     expect([q.done, q.lowByte, q.past]).toEqual([null, true, false]);
+    // an unknown blocker proves no pass; a candidate admitted with no blocker does
+    expect(progress(snap({ native_validity: 2 }, { blocker: 255, mode: 2 }))[0].past).toBe(false);
+    expect(progress(snap({ native_validity: 2 }, { blocker: 0, candidate: 2, mode: 2 }))[0].past).toBe(true);
+    expect(progress(snap({ native_validity: 2 }, { blocker: 0, candidate: 0, mode: 2 }))[0].past).toBe(false);
+    expect(progress(snap({ native_validity: 2 }, { blocker: 3, mode: 9 }))[0].past).toBe(false);
     // Light: 2 and 258 look alike, so nothing decided, no past evidence
     const l = progress(snap({ native_validity: 2 }, null))[0];
     expect([l.done, l.past]).toEqual([null, false]);
