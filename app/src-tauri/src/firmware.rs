@@ -96,10 +96,31 @@ impl ImageResult {
     }
 }
 
-#[derive(Default, Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug)]
 struct ImageEvidence {
     ambiguous: bool,
     error: Option<String>,
+    /// what became of the version proof this attempt owes (`proof_state`)
+    proof: &'static str,
+}
+
+impl Default for ImageEvidence {
+    fn default() -> Self {
+        Self { ambiguous: false, error: None, proof: "none" }
+    }
+}
+
+/// The version proof of one attempt: "none" (nothing to store: an image without the patch functions, or a board with
+/// no stored place), "stored", "failed" (the database refused) or "absent" (owed but not stored: no confirmed
+/// identity, no serial read back, the bootloader record still open, or several places share the serial). Only a new
+/// flash or a confirmation stores one; a read-only re-read never does.
+pub fn proof_state(required: bool, stored: bool, failed: bool) -> &'static str {
+    match (required, stored, failed) {
+        (false, _, _) => "none",
+        (true, true, _) => "stored",
+        (true, false, true) => "failed",
+        (true, false, false) => "absent",
+    }
 }
 
 fn store_error(error: maint::MaintError) -> String {
@@ -475,6 +496,9 @@ fn log_result(done: &FirmwareDone, info: &ImageInfo) -> &'static str {
     if done.mismatch.is_some() {
         return "differs";
     }
+    if !proof_kept(&done.evidence) {
+        return "unverified";
+    }
     if done.recovery {
         return "unverified";
     }
@@ -484,6 +508,11 @@ fn log_result(done: &FirmwareDone, info: &ImageInfo) -> &'static str {
         (Some("same"), Some(_)) => "differs",
         _ => "unverified",
     }
+}
+
+/// The attempt's proof is in order: stored, or none owed.
+fn proof_kept(e: &ImageEvidence) -> bool {
+    matches!(e.proof, "none" | "stored")
 }
 
 /// 0x51 reports major.minor ("16.06"): it fits "16.06.13", not "16.06.1x" of another minor. An EMU1101-EXT name carries
@@ -778,8 +807,8 @@ pub async fn firmware_recheck(app: AppHandle, state: State<'_, AppState>, instal
     let _port_slot = crate::control::reserve_bus_wait(&state).ok_or("the port is busy with another operation")?;
     let key = maint::pack_key(&port).map_err(to_text)?;
     let inst = maint::installation(&state, &installation).map_err(to_text)?;
-    if crate::maint_store::pack_port(&inst).and_then(|p| maint::pack_key(p).ok()).as_deref() != Some(key.as_str()) {
-        return Err(to_text(maint::refused("no-port")));
+    if let Some(reason) = recheck_port(crate::maint_store::pack_port(&inst).and_then(|p| maint::pack_key(p).ok()).as_deref(), &key) {
+        return Err(to_text(maint::refused(reason)));
     }
     let main = state.main.lock().map_err(|e| e.to_string())?.clone();
     if maint::must_stop_monitor(main.as_ref(), &key) {
@@ -809,6 +838,16 @@ pub async fn firmware_recheck(app: AppHandle, state: State<'_, AppState>, instal
         _ => None,
     };
     Ok(Recheck { bus: "quiet", error: None, info, name, comparison, identity: checked.as_ref().map(ImageResult::key), mismatch })
+}
+
+/// The post-flash check reads only on the installation's own RS485-1/2 port: none set up any more ("no-port"), or another
+/// one since the check began ("port-changed": end the check and search again).
+pub fn recheck_port(now: Option<&str>, check: &str) -> Option<&'static str> {
+    match now {
+        None => Some("no-port"),
+        Some(p) if p != check => Some("port-changed"),
+        Some(_) => None,
+    }
 }
 
 /// „Nachkontrolle beenden“: the states pinned for that installation's port go; a later read compares with nothing.
@@ -982,7 +1021,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             (None, None) => vec![],
         };
         let now = crate::history::now_ms();
-        let pending = s.add_pending_with(&key, address, &info.release, target.as_deref(), now, |s| s.replace_image_evidence(&places, None, now))?;
+        let pending = s.add_pending_with(&key, address, &info.release, target.as_deref(), now, |s| s.replace_image_evidence(&places, None, now).map(|_| ()))?;
         Ok((pending, places))
     }).map_err(to_text)?;
     maint::event(&state, installation.as_deref(), &format!("flash start address={address} release={} custom={} bank={bank} marker={} places={} log={}", info.release, info.custom, marker.unwrap_or("-"), places.len(), log_path.display()));
@@ -1020,7 +1059,8 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         let mut answered = false;
         let mut mismatch: Option<String> = None;
         let mut identity = "unchecked";
-        let mut evidence = ImageEvidence { ambiguous: places.len() > 1, error: None };
+        let mut evidence = ImageEvidence { ambiguous: places.len() > 1, ..Default::default() };
+        let mut stored_proof = false;
         let mut board = None;
         if let Ok(Ok(r)) = &result {
             let serial_after = if in_series.is_some() { maint::canonical_string2(&mut link, address) } else { maint::string2(&mut link, address) };
@@ -1052,20 +1092,22 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             let update = maint::with_store_arc(&store, |s| s.atomic(|s| {
                 let now = crate::history::now_ms();
                 s.clear_pending(pending, how, now)?;
-                let Some(serial) = board.as_deref() else { return Ok(false) };
+                let Some(serial) = board.as_deref() else { return Ok((false, false)) };
                 let current = match &installation {
                     Some(_) => places.clone(),
                     None => crate::bench::places_of(s, serial)?,
                 };
                 let proof = patch_image.filter(|_| answered && !evidence.ambiguous).map(|r| (serial, r));
-                s.replace_image_evidence(&current, proof, now)?;
-                Ok(current.len() > 1)
+                let stored = s.replace_image_evidence(&current, proof, now)?;
+                Ok((current.len() > 1, stored))
             }));
             match update {
-                Ok(ambiguous) => { evidence.ambiguous |= ambiguous; kept = false; }
+                Ok((ambiguous, stored)) => { evidence.ambiguous |= ambiguous; stored_proof = stored; kept = false; }
                 Err(e) => evidence.error = Some(store_error(e)),
             }
         }
+        // owed by an image with the patch functions, for its place (a bench board known nowhere has none)
+        evidence.proof = proof_state(patch_image.is_some() && (installation.is_some() || !places.is_empty()), stored_proof, evidence.error.is_some());
         let pending = kept;
         drop(link);
         let log = log_path.display().to_string();
@@ -1081,7 +1123,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, result));
         }
         if let Some((run, info)) = &in_series {
-            let clean = answered && done.evidence.error.is_none() && series_clean(done.ok, done.pending, done.comparison.as_ref().map(|c| c.verdict), done.after.as_ref().map(|a| a.firmware_version.as_str()), info);
+            let clean = answered && done.evidence.error.is_none() && proof_kept(&done.evidence) && series_clean(done.ok, done.pending, done.comparison.as_ref().map(|c| c.verdict), done.after.as_ref().map(|a| a.firmware_version.as_str()), info);
             let goes_on = series_lock().after(*run, address, clean);
             maint::event(&state, installation.as_deref(), &format!("flash series {run} pack={address} clean={clean} goes_on={goes_on}"));
         }
@@ -1183,16 +1225,20 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
         let ok = matches!(result, Ok(Ok(_)));
         let mut evidence = ImageEvidence::default();
         let mut kept = true;
+        let (mut stored, mut placed) = (false, board.is_none());
         if let Some(how) = maint::recovery_record_after(ok, last) {
             let board = board.as_ref().map(|(address, serial, release)| (*address, serial.as_str(), *release));
             match maint::with_store_arc(&store, |s| s.finish_recovery(record, &key, board, how, crate::history::now_ms())) {
-                Ok(ambiguous) => {
+                Ok((ambiguous, s, p)) => {
                     evidence.ambiguous = ambiguous;
+                    (stored, placed) = (s, p || placed);
                     kept = false;
                 }
                 Err(e) => evidence.error = Some(store_error(e)),
             }
         }
+        // a recovered board with a stored place owes the proof of a patched image; one with no serial read back too
+        evidence.proof = proof_state(known::patch_image(&info.sha256).is_some() && ok && placed, stored, evidence.error.is_some());
         drop(link);
         let log = log_path.display().to_string();
         let done = match result {
@@ -1651,10 +1697,29 @@ mod tests {
         assert_eq!(log_result(&done(Some("differs"), "16.06"), &orig), "differs");
         assert_eq!(log_result(&done(Some("same"), "16.05"), &orig), "differs");
         assert_eq!(log_result(&FirmwareDone { mismatch: Some("?".into()), ..done(Some("same"), "16.06") }, &orig), "differs");
-        assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { ambiguous: false, error: Some("x".into()) }, ..done(Some("same"), "16.06") }, &orig), "unverified");
+        assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { ambiguous: false, error: Some("x".into()), proof: "failed" }, ..done(Some("same"), "16.06") }, &orig), "unverified");
+        // an owed proof that was not stored never reads as ok
+        assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { proof: "absent", ..Default::default() }, ..done(Some("same"), "16.06") }, &orig), "unverified");
+        assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { proof: "stored", ..Default::default() }, ..done(Some("same"), "16.06") }, &orig), "ok");
         assert_eq!(log_result(&FirmwareDone { recovery: true, recovered_at: Some(2), ..done(None, "16.06") }, &orig), "unverified");
         assert_eq!(log_result(&FirmwareDone { ok: false, pending: true, ..done(None, "16.06") }, &orig), "pending");
         assert_eq!(log_result(&FirmwareDone { ok: false, ..done(None, "16.06") }, &orig), "failed");
+    }
+
+    #[test]
+    fn each_attempt_says_what_became_of_its_proof() {
+        assert_eq!(proof_state(false, false, false), "none");
+        assert_eq!(proof_state(true, true, false), "stored");
+        assert_eq!(proof_state(true, false, true), "failed");
+        // a patched image whose identity was missing on the first check: owed, not stored
+        assert_eq!(proof_state(true, false, false), "absent");
+    }
+
+    #[test]
+    fn a_recheck_on_another_port_says_so() {
+        assert_eq!(recheck_port(None, "serial:/dev/a"), Some("no-port"));
+        assert_eq!(recheck_port(Some("serial:/dev/b"), "serial:/dev/a"), Some("port-changed"));
+        assert_eq!(recheck_port(Some("serial:/dev/a"), "serial:/dev/a"), None);
     }
 
     #[test]

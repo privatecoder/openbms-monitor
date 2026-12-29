@@ -103,6 +103,10 @@ struct AppState {
     connect_epoch: std::sync::atomic::AtomicU64,
     /// The installation of the monitor connection (None: „Nur ansehen“ or not connected).
     link: Arc<Mutex<Link>>,
+    /// The connection itself (the link generation it was set up with; 0: none). An add-on restart starts a new link
+    /// generation on the same broker connection (`mqtt_source.rs`, `NewBoot`) but keeps this one, so the UI can tell
+    /// „still the connection I opened“ from „another one“.
+    connection: std::sync::atomic::AtomicU64,
     /// Reserved packs and installations under a structural operation; see `control.rs`.
     ops: control::Ops,
     /// The unconfirmed packs of the connection (right bank before writing); see `bank.rs`.
@@ -269,7 +273,9 @@ pub(crate) fn polling_paused(state: &AppState) -> bool {
 
 /// One poll exchange; None once a parameter write over the CAN socket holds polling. Checked under the connection lock,
 /// so no poll frame starts between that write's frames.
-fn poll_exchange<T>(conn: &Shared, flashing: &AtomicBool, hold: &AtomicUsize, f: impl FnOnce(&mut Connection) -> openbms_transport::Result<T>) -> Option<Result<T, String>> {
+/// One exchange of the polling thread of link `gen`: under the connection lock, and refused once another link is
+/// current, so a poll never reaches the connection that replaced its own.
+fn poll_exchange<T>(conn: &Shared, flashing: &AtomicBool, hold: &AtomicUsize, links: &Mutex<Link>, gen: u64, f: impl FnOnce(&mut Connection) -> openbms_transport::Result<T>) -> Option<Result<T, String>> {
     if flashing.load(Ordering::SeqCst) {
         return Some(Err(FLASHING.into()));
     }
@@ -277,6 +283,9 @@ fn poll_exchange<T>(conn: &Shared, flashing: &AtomicBool, hold: &AtomicUsize, f:
         Ok(g) => g,
         Err(e) => return Some(Err(e)),
     };
+    if links.lock().map(|l| l.gen).ok() != Some(gen) {
+        return Some(Err(LINK_CHANGED.into()));
+    }
     if hold.load(Ordering::SeqCst) > 0 {
         return None;
     }
@@ -369,12 +378,25 @@ struct LinkTiming {
 struct LinkState {
     gen: u64,
     source: SourceKind,
+    /// the connection (`AppState::connection`): the same after an add-on restart, another after a new connect
+    connection: u64,
+    installation: Option<String>,
 }
 
 #[tauri::command]
 fn link_state(state: State<'_, AppState>) -> Option<LinkState> {
+    link_state_of(&state)
+}
+
+fn link_state_of(state: &AppState) -> Option<LinkState> {
     let source = state.source.lock().ok().and_then(|s| *s)?;
-    Some(LinkState { gen: link_now(&state).gen, source })
+    let link = link_now(state);
+    Some(LinkState { gen: link.gen, source, connection: state.connection.load(Ordering::SeqCst), installation: link.installation })
+}
+
+/// A connection is set up (bus or broker) at link generation `gen`, or none any more (0).
+pub(crate) fn set_connection(state: &AppState, gen: u64) {
+    state.connection.store(gen, Ordering::SeqCst);
 }
 
 /// A step the UI began for connection `gen` (a search, the polling after it): refused once another one is current.
@@ -512,6 +534,7 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     // the old connection is gone; control exchanges must not route through it, nothing more is stored for it
     *state.main.lock().map_err(|e| e.to_string())? = None;
     new_link(&state, None);
+    set_connection(&state, 0);
     if let Ok(mut h) = state.history.lock() {
         h.disconnected();
     }
@@ -568,6 +591,7 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
         return Err(CONNECT_CANCELLED.into());
     }
     *state.source.lock().map_err(|e| e.to_string())? = Some(SourceKind::Bus);
+    set_connection(&state, gen);
     Ok(Connected { linked, answered, system, gen, profile: profile::view(gen, &found), source: SourceKind::Bus })
 }
 
@@ -637,6 +661,7 @@ fn stop_monitor_as(state: &AppState, lost: bool) -> Result<(), String> {
         *m = None;
     }
     new_link(state, None);
+    set_connection(state, 0);
     wiring::unbind();
     if let Ok(mut h) = state.history.lock() {
         h.disconnected();
@@ -671,9 +696,17 @@ async fn disconnect(state: State<'_, AppState>, lost: Option<bool>) -> Result<()
     stop_monitor_as(&state, lost.unwrap_or(false))
 }
 
+/// The link a step of the UI belongs to: the one it began on (`gen`), else the one current now. Every exchange of the
+/// step is bound to it (`with_link`).
+fn step_link(state: &AppState, gen: Option<u64>) -> Result<Link, String> {
+    same_link(state, gen)?;
+    Ok(link_now(state))
+}
+
 #[tauri::command]
 async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting: Option<bool>, gen: Option<u64>) -> Result<Vec<(u8, DeviceInfo)>, String> {
-    same_link(&state, gen)?;
+    // every address is asked on the link the search began on: a reconnect between two addresses refuses the rest
+    let at = step_link(&state, gen)?;
     // without addresses every DIP address 0..=15 is asked; with a fixed pack count only those
     let addresses = addresses.unwrap_or_else(|| openbms_proto::address::DIP.collect());
     // only the search of a connect stops on its „Abbrechen“ (not e.g. the calibration's device query)
@@ -687,10 +720,10 @@ async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting
             break;
         }
         // a bus that never got quiet fails the whole query: an address not asked is no missing pack
-        found.extend(with_conn(&state.conn, &state.flashing, |c| c.scan([a]))?);
+        found.extend(with_link(&state.conn, &state.flashing, &state.link, &at, |c| c.scan([a]))?);
     }
-    // a search of connection `gen` that ended on another one is not that connection's answer
-    same_link(&state, gen)?;
+    // a search that ended on another connection is not that connection's answer
+    same_link(&state, Some(at.gen))?;
     Ok(found)
 }
 
@@ -855,25 +888,19 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
     if state.flashing.load(Ordering::SeqCst) {
         return Err(FLASHING.into());
     }
-    same_link(&state, gen)?;
+    let gen = step_link(&state, gen)?.gen;
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
-    let running = Arc::new(AtomicBool::new(true));
-    {
-        // stop the previous thread and install the new flag
-        let mut current = state.polling.lock().map_err(|e| e.to_string())?;
-        current.store(false, Ordering::SeqCst);
-        *current = running.clone();
-    }
+    let running = register_poll(&state, gen)?;
     std::thread::sleep(Duration::from_millis(50));
     let conn = state.conn.clone();
     let flashing = state.flashing.clone();
     let rec = state.history.clone();
     let paused = state.memory_busy.clone();
     let hold = state.params_pause.clone();
-    let (ops, links, gen) = (state.ops.clone(), state.link.clone(), link_now(&state).gen);
+    let (ops, links) = (state.ops.clone(), state.link.clone());
     let poll_pairs = state.poll_pairs.clone();
-    // answers of a connection replaced meanwhile are neither recorded nor shown
-    let current = move || links.lock().map(|l| l.gen == gen).unwrap_or(false);
+    // answers of a connection replaced meanwhile are neither recorded nor shown; its exchanges are refused
+    let current = { let links = links.clone(); move || links.lock().map(|l| l.gen == gen).unwrap_or(false) };
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         // CAN socket: the master's battery serial until it answers (the UI reads it once after connecting), every
@@ -889,7 +916,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
             }
             let started = std::time::Instant::now();
             if bus == Bus::CanSocketBus {
-                let Some(r) = poll_exchange(&conn, &flashing, &hold, |c| c.system_values()) else { continue };
+                let Some(r) = poll_exchange(&conn, &flashing, &hold, &links, gen, |c| c.system_values()) else { continue };
                 if !current() {
                     break;
                 }
@@ -901,7 +928,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 round += 1;
                 let inst = link_now(&state).installation.filter(|_| round >= master_at && control::pack_action(&ops, 0).is_none() && bank::can_master_unread(&state, gen));
                 if let Some(inst) = inst {
-                    let r = poll_exchange(&conn, &flashing, &hold, |c| c.serial_numbers(bus, 0));
+                    let r = poll_exchange(&conn, &flashing, &hold, &links, gen, |c| c.serial_numbers(bus, 0));
                     if !current() {
                         break;
                     }
@@ -942,7 +969,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 // the moment of the telemetry answer, for pairing two packs' readings (not the later status read)
                 let mut read_at = 0i64;
                 // held by a parameter write meanwhile: the rest of the round is skipped, no pack counts as silent
-                let Some(telemetry) = poll_exchange(&conn, &flashing, &hold, |c| {
+                let Some(telemetry) = poll_exchange(&conn, &flashing, &hold, &links, gen, |c| {
                     let asked = std::time::Instant::now();
                     let r = c.telemetry(address);
                     took = asked.elapsed();
@@ -958,7 +985,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                     let _ = app.emit("answer", ());
                 }
                 let status = if mute { Err(telemetry.as_ref().unwrap_err().clone()) }
-                    else { let Some(s) = poll_exchange(&conn, &flashing, &hold, |c| c.status(address)) else { break }; s };
+                    else { let Some(s) = poll_exchange(&conn, &flashing, &hold, &links, gen, |c| c.status(address)) else { break }; s };
                 let error = telemetry.as_ref().err().or(status.as_ref().err()).cloned();
                 // A dead link (gateway closed the socket, broken pipe) does not heal by retrying: drop it and
                 // stop polling. The UI reconnects on the "link-lost" event (or after its data timeout).
@@ -999,6 +1026,21 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
         }
     });
     Ok(())
+}
+
+/// The polling of link `gen` replaces the running one, checked under the connection lock: a reconnect counts up the
+/// generation before it puts in its connection, so a poll asked for an old link never starts on the new one.
+fn register_poll(state: &AppState, gen: u64) -> Result<Arc<AtomicBool>, String> {
+    let _conn = lock(&state.conn)?;
+    if link_now(state).gen != gen {
+        return Err(LINK_CHANGED.into());
+    }
+    let running = Arc::new(AtomicBool::new(true));
+    // stop the previous thread and install the new flag
+    let mut current = state.polling.lock().map_err(|e| e.to_string())?;
+    current.store(false, Ordering::SeqCst);
+    *current = running.clone();
+    Ok(running)
 }
 
 #[tauri::command]
@@ -1379,6 +1421,30 @@ mod port_reservation_tests {
     use super::*;
 
     #[test]
+    fn a_search_and_a_poll_stay_on_the_link_they_began_on() {
+        let state = AppState::default();
+        new_link(&state, Some("inst-a".into()));
+        let at = step_link(&state, None).unwrap();
+        // the first address: the same link reaches the connection (none in a test)
+        assert_eq!(with_link(&state.conn, &state.flashing, &state.link, &at, |_| Ok(())).unwrap_err(), "not connected");
+        // a disconnect and reconnect between two addresses: the rest of the search is refused, never sent
+        new_link(&state, None);
+        new_link(&state, Some("inst-a".into()));
+        assert_eq!(with_link(&state.conn, &state.flashing, &state.link, &at, |_| Ok(())).unwrap_err(), LINK_CHANGED);
+        assert_eq!(step_link(&state, Some(at.gen)).unwrap_err(), LINK_CHANGED);
+        // a poll asked for the old link: not registered, the running flag stays
+        let flag = state.polling.lock().unwrap().clone();
+        assert_eq!(register_poll(&state, at.gen).unwrap_err(), LINK_CHANGED);
+        assert!(Arc::ptr_eq(&flag, &state.polling.lock().unwrap()));
+        // the poll thread of the old link sends nothing on the new one
+        let hold = AtomicUsize::new(0);
+        assert_eq!(poll_exchange(&state.conn, &state.flashing, &hold, &state.link, at.gen, |_| Ok(())), Some(Err(LINK_CHANGED.to_string())));
+        let now = link_now(&state).gen;
+        assert!(register_poll(&state, now).is_ok());
+        assert_eq!(poll_exchange(&state.conn, &state.flashing, &hold, &state.link, now, |_| Ok(())), Some(Err("not connected".to_string())));
+    }
+
+    #[test]
     fn a_second_parameter_export_of_the_same_name_gets_its_own_file() {
         let dir = std::env::temp_dir().join(format!("openbms-param-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1475,10 +1541,10 @@ mod port_reservation_tests {
         drop(a);
         assert!(polling_paused(&state), "the other write still runs");
         // a poll exchange is skipped while held, not failed
-        assert!(poll_exchange(&state.conn, &state.flashing, &state.params_pause, |_| Ok(())).is_none());
+        assert!(poll_exchange(&state.conn, &state.flashing, &state.params_pause, &state.link, link_now(&state).gen, |_| Ok(())).is_none());
         drop(b);
         assert!(!polling_paused(&state));
-        assert_eq!(poll_exchange(&state.conn, &state.flashing, &state.params_pause, |_| Ok(())), Some(Err("not connected".to_string())));
+        assert_eq!(poll_exchange(&state.conn, &state.flashing, &state.params_pause, &state.link, link_now(&state).gen, |_| Ok(())), Some(Err("not connected".to_string())));
         // a history read pauses as before
         state.memory_busy.store(true, Ordering::SeqCst);
         assert!(polling_paused(&state));

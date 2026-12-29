@@ -1,4 +1,4 @@
-import type { HistorySettings, HistoryStatus } from "../api";
+import type { Bus, HistorySettings, HistoryStatus, Source } from "../api";
 
 /** What the recording takes of one installation: every pack (also ones found later), a selection, or no pack (only
  *  the master's values). Stored per installation in the recording settings (`history.rs`, `Target`), the master's
@@ -42,11 +42,37 @@ export const matchesNone = (packs: number[] | null, polled: number[]) => packs !
 /** Nothing at all is recorded: no pack chosen and no master values (off, or not on this bus). */
 export const recordsNothing = (packs: number[] | null, system: boolean) => packs !== null && packs.length === 0 && !system;
 
-/** What this connection saved for installation `site`: the packs with a row and those chosen and polled without one
- *  yet (silent or not due). Null when the status is of another installation's connection (or none). */
-export function savedHere(s: HistoryStatus, site: string | null, target: number[] | null, polled: number[]): { saved: number[]; waiting: number[]; system: boolean } | null {
+/** Whether the active source delivers the master's values: the RS485 connection on the CAN socket bus does, RS485-1/2
+ *  does not; the add-on's feed by the bus its meta names ("uart1": the CAN socket, "uart0": RS485-1/2). null: not known
+ *  (a feed whose meta has not come yet or names no bus). */
+export function systemCapability(source: Source | null, bus: Bus, feedBus: string | null | undefined): boolean | null {
+  if (source === "mqtt") return feedBus === "uart1" ? true : feedBus === "uart0" ? false : null;
+  return bus === "can";
+}
+
+/** What this connection saved for installation `site`: the packs with a row that answer now (`answering`), those with
+ *  a row that are silent now, those chosen and polled without one yet (silent or not due), and the master's values:
+ *  saved, or chosen (`system`: recorded here and delivered by the source) without a row yet. Null when the status is
+ *  of another installation's connection (or none). */
+export function savedHere(s: HistoryStatus, site: string | null, target: number[] | null, polled: number[], answering: number[] = polled, system = false): { saved: number[]; silent: number[]; waiting: number[]; system: boolean; systemWaiting: boolean } | null {
   if (!site || s.last_site !== site) return null;
-  const saved = s.saved_packs ?? [];
+  const all = s.saved_packs ?? [];
   const wanted = polled.filter((a) => target === null || target.includes(a));
-  return { saved, waiting: wanted.filter((a) => !saved.includes(a)), system: !!s.saved_system };
+  return {
+    saved: all.filter((a) => answering.includes(a)), silent: all.filter((a) => !answering.includes(a)),
+    waiting: wanted.filter((a) => !all.includes(a)), system: !!s.saved_system, systemWaiting: system && !s.saved_system,
+  };
+}
+
+/** The post-flash check's line on the recording since this connection began: still loading, off, connected for
+ *  another installation, set to record nothing here, waiting for its first row, or the time of that first row (the
+ *  recorder's own, kept across leaving the view). `systemAvailable`: the source's master values (`systemCapability`). */
+export type RecSince = "loading" | "off" | "other" | "nothing" | "waiting" | { first: number };
+export function recordingSince(s: HistoryStatus | null, site: string, connected: boolean, systemAvailable: boolean | null): RecSince {
+  if (!s) return "loading";
+  if (!s.settings.enabled) return "off";
+  if (!connected) return "waiting";
+  if (s.last_site !== site) return "other";
+  if (recordsNothing(targetOf(s.settings, site), systemOf(s.settings, site) && systemAvailable !== false)) return "nothing";
+  return s.first_row != null ? { first: s.first_row } : "waiting";
 }

@@ -106,6 +106,10 @@ describe("flash result", () => {
     expect(flashOutcome({ ...base, comparison: cmp("incomplete") }, image)).toEqual({ kind: "unverified", why: "incomplete" });
     expect(flashOutcome({ ...base, comparison: null }, image)).toEqual({ kind: "unverified", why: "missing" });
     expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: "full" } }, image)).toEqual({ kind: "unverified", why: "evidence" });
+    // a proof owed and not stored (or refused) is never green; none owed or stored is
+    expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "absent" } }, image)).toEqual({ kind: "unverified", why: "evidence" });
+    expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "stored" } }, image)).toEqual({ kind: "verified", unknownImage: false });
+    expect(flashOutcome({ ...base, evidence: { ambiguous: false, error: null, proof: "none" } }, image)).toEqual({ kind: "verified", unknownImage: false });
     for (const c of [cmp("incomplete"), null]) {
       const s = transferSummary({ ...base, comparison: c }, image, null, tr("de"));
       expect(s.tone).toBe("warn");

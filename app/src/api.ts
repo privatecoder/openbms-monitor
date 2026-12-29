@@ -206,6 +206,8 @@ export interface HistoryStatus { settings: HistorySettings; active: boolean; pat
   /** the latest row written on the current (or last) connection, that connection's installation, the packs it saved
    *  rows of and whether it saved master values */
   last_row?: number | null; last_site?: string | null; saved_packs?: number[]; saved_system?: boolean; preparing?: boolean; held?: boolean;
+  /** the first row written on that connection (kept until it ends) */
+  first_row?: number | null;
   /** why it waits: no read decided yet, only boards this installation does not know yet (until „Übernehmen“), a pack of another installation */
   held_reason?: "pending" | "confirm" | "foreign" | null; error: string | null }
 /** the frame capture under Diagnosis; `full`: it stopped itself at that limit */
@@ -311,7 +313,8 @@ export interface FirmwareDone {
   recovered_at?: number | null; recovery?: boolean;
   /** the board reports another identity than the image written (its version, "?" for an unknown format) */
   mismatch?: string | null;
-  evidence?: { ambiguous: boolean; error: string | null } }
+  /** `proof`: what became of the version proof this attempt owes (backend `proof_state`) */
+  evidence?: { ambiguous: boolean; error: string | null; proof?: "none" | "stored" | "failed" | "absent" } }
 /** SOC, remaining and learned full capacity, cycles (backend `flash_check::Charge`). */
 export interface Charge { soc: number; remaining_ah: number; full_ah: number; cycles: number }
 /** One side of the comparison before/after a flash (backend `flash_check::Side`); null: not read or not supported. */
@@ -562,7 +565,9 @@ export type Source = "bus" | "mqtt";
 /** `system`: the check was answered by the master's system values (CAN socket), not by a pack at `answered`. */
 export interface Connected { linked: boolean; answered: number; system?: boolean; gen: number; profile: ProfileView; source: Source }
 /** The link the backend holds now (null: none). */
-export interface LinkState { gen: number; source: Source }
+export interface LinkState { gen: number; source: Source;
+  /** the connection itself: the same after an add-on restart (which moves `gen`), another after a new connect; 0: none */
+  connection: number; installation: string | null }
 /** One pack's identity and parameters as the add-on last read them (feed meta). */
 export interface FeedPack { address: number; device: DeviceInfo | null; battery_serial: SerialValue | null; bms_serial: SerialValue | null;
   parameters: Parameters | null; parameters_at: number | null;
@@ -574,6 +579,8 @@ export interface FeedPack { address: number; device: DeviceInfo | null; battery_
  *  "offline" (the add-on reports itself gone), "broker" (the broker connection failed, `link_error`; it reconnects), "denied" (the broker refused the subscription).
  *  `skew_ms`: its clock minus the Monitor's. */
 export interface FeedState { state: "waiting" | "live" | "off" | "offline" | "broker" | "denied"; boot: string | null; boot_changed: boolean; skew_ms: number | null;
+  /** the bus the add-on polls (its meta): "uart1" the CAN socket (with the master's values), "uart0" RS485-1/2 */
+  bus?: string | null;
   version_error: string | null; link_error?: string | null; packs: FeedPack[] }
 
 /** A write's result from the backend: the value and whether the target had no serial to check the bank with. The

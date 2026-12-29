@@ -49,8 +49,10 @@ export function RecDot({ active, className }: { active: boolean; className?: str
 }
 
 /** Sidebar entry: opens the recording settings and shows at a glance whether the app records. */
-export function RecordingEntry({ scope, packs, systemAvailable, connected, nav, onOpenHistory, onOpenStorage }: {
-  scope: string | null; packs: number[]; systemAvailable: boolean; connected: boolean;
+export function RecordingEntry({ scope, packs, answering, systemAvailable, connected, nav, onOpenHistory, onOpenStorage }: {
+  /** `answering`: the packs with fresh values now; `systemAvailable`: whether the active source delivers the master's
+   *  values (`systemCapability`; null: not known yet) */
+  scope: string | null; packs: number[]; answering: number[]; systemAvailable: boolean | null; connected: boolean;
   /** the app's navigation decision: the links to History and storage say why they wait (a flash holds the port) */
   nav?: UiDecision; onOpenHistory: () => void; onOpenStorage: () => void;
 }) {
@@ -67,16 +69,18 @@ export function RecordingEntry({ scope, packs, systemAvailable, connected, nav, 
         aria-label={`${t("rec.title")}: ${state}`} title={`${t("rec.title")}: ${state}`}>
         <RecDot active={!!s?.active} />{t("rec.title")}
       </Button>
-      <RecordingSheet open={open} onOpenChange={setOpen} rec={rec} scope={scope} packs={packs} systemAvailable={systemAvailable} connected={connected} nav={nav}
+      <RecordingSheet open={open} onOpenChange={setOpen} rec={rec} scope={scope} packs={packs} answering={answering} systemKnown={systemAvailable} connected={connected} nav={nav}
         onOpenHistory={() => { setOpen(false); onOpenHistory(); }} onOpenStorage={() => { setOpen(false); onOpenStorage(); }} />
     </>
   );
 }
 
-function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable, connected, nav, onOpenHistory, onOpenStorage }: {
+function RecordingSheet({ open, onOpenChange, rec, scope, packs, answering, systemKnown, connected, nav, onOpenHistory, onOpenStorage }: {
   open: boolean; onOpenChange: (o: boolean) => void; rec: ReturnType<typeof useHistoryStatus>;
-  scope: string | null; packs: number[]; systemAvailable: boolean; connected: boolean; nav?: UiDecision; onOpenHistory: () => void; onOpenStorage: () => void;
+  scope: string | null; packs: number[]; answering: number[]; systemKnown: boolean | null; connected: boolean; nav?: UiDecision; onOpenHistory: () => void; onOpenStorage: () => void;
 }) {
+  const systemAvailable = systemKnown === true;
+  const systemUnknown = systemKnown === null;
   const { t } = useTranslation();
   const { groups } = useGroups(scope);
   const [err, setErr] = useState<string | null>(null);
@@ -90,7 +94,7 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
   const mode = modeOf(target, system);
   const chosen = target === null ? packs : target.filter((a) => packs.includes(a));
   // what this connection saved, only when the status is of this installation's connection
-  const here = savedHere(s, scope, target, packs);
+  const here = savedHere(s, scope, target, packs, answering, system && systemAvailable);
   const list = (xs: number[]) => xs.map((a) => String(a).padStart(2, "0")).join(", ");
 
   const update = async (next: HistorySettings) => {
@@ -104,7 +108,7 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
   const toggle = (list: number[], on: boolean) => setTarget(toggled(target, packs, list, on));
   const setMode = (m: string) => setTarget(m === "all" ? null : m === "system" ? [] : [...(target?.length ? target : packs)], m === "system" ? true : undefined);
   // „Nur Master“ needs the master's values: not offered on a connection that has none
-  const systemOnly = decideUi("recording.systemOnly", { source: null, chosen: scope, connected, available: systemAvailable });
+  const systemOnly = decideUi("recording.systemOnly", { source: null, chosen: scope, connected, available: systemAvailable, availableUnknown: systemUnknown });
 
   // ~125 bytes per pack row in the database (measured with 12 packs, index included); a polling round takes ~0.8 s per pack on the CAN socket bus
   const round = Math.max(2, packs.length * 0.8);
@@ -164,22 +168,27 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
             {scope ? <p className="text-sm text-muted">{t("rec.targetOwn")}</p> : <p className="text-sm text-muted">{t("rec.targetNeedsInstallation")}</p>}
             {scope && mode !== "all" && <PackPicker sections={sections} chosen={chosen} onToggle={toggle} count={(a, b) => t("rec.ofCount", { a, b })} />}
             {scope && connected && matchesNone(target, packs) && <p className="text-sm text-discharge">{t("rec.matchesNone")}</p>}
-            {scope && (connected || !system) && recordsNothing(target, system && systemAvailable) && <p className="text-sm text-discharge">{t("rec.nothing")}</p>}
+            {scope && (connected || !system) && recordsNothing(target, system && systemKnown !== false) && <p className="text-sm text-discharge">{t("rec.nothing")}</p>}
             {/* configured, polled and saved apart: a chosen pack that is polled but has no row yet is named */}
-            {here && s.active && (here.saved.length > 0 || here.waiting.length > 0) && (
+            {/* saved and answering, saved but silent now, polled without a row, the master's values: each on its own */}
+            {here && s.active && (here.saved.length > 0 || here.silent.length > 0 || here.waiting.length > 0 || here.system || here.systemWaiting) && (
               <p className="text-sm text-muted">
-                {here.saved.length > 0 && t("rec.savedPacks", { list: list(here.saved) })}
-                {here.saved.length > 0 && here.waiting.length > 0 && " · "}
-                {here.waiting.length > 0 && <span className="text-discharge">{t("rec.waitingPacks", { list: list(here.waiting) })}</span>}
+                {[
+                  here.saved.length > 0 && <span key="s">{t("rec.savedPacks", { list: list(here.saved) })}</span>,
+                  here.silent.length > 0 && <span key="q" className="text-discharge">{t("rec.silentPacks", { list: list(here.silent) })}</span>,
+                  here.waiting.length > 0 && <span key="w" className="text-discharge">{t("rec.waitingPacks", { list: list(here.waiting) })}</span>,
+                  here.system && <span key="m">{t("rec.systemSaved")}</span>,
+                  here.systemWaiting && <span key="mw" className="text-discharge">{t("rec.systemWaiting")}</span>,
+                ].filter(Boolean).flatMap((x, i) => (i ? [" · ", x] : [x]))}
               </p>
             )}
             {scope && connected && target !== null && target.length > 0 && packs.length === 0 && <p className="text-sm text-muted">{t("rec.nonePolled")}</p>}
-            <label className={cn("flex items-start gap-3 rounded-md border border-line p-3 text-sm", !systemAvailable && "opacity-50")}>
-              <Switch checked={system && systemAvailable} {...lockProps(decideUi("recording.system", { source: null, chosen: scope, available: systemAvailable }), t)}
+            <label className={cn("flex items-start gap-3 rounded-md border border-line p-3 text-sm", systemKnown === false && "opacity-50")}>
+              <Switch checked={system && systemKnown !== false} {...lockProps(decideUi("recording.system", { source: null, chosen: scope, available: systemAvailable, availableUnknown: systemUnknown }), t)}
                 onChange={(v) => (scope ? setTarget(target, v) : undefined)} />
               <span>
                 <span className="block font-medium">{t("rec.system")}</span>
-                <span className="text-muted">{systemAvailable ? t("rec.systemHint") : t("rec.systemUnavailable")}</span>
+                <span className="text-muted">{systemAvailable ? t("rec.systemHint") : systemUnknown ? t("rec.systemUnknown") : t("rec.systemUnavailable")}</span>
               </span>
             </label>
           </section>

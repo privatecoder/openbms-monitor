@@ -301,6 +301,8 @@ export interface UiFacts {
   enabled?: boolean;
   /** what the action works on is there (system values on the CAN socket) */
   available?: boolean;
+  /** whether it is there is not known yet (a feed whose meta has not come) */
+  availableUnknown?: boolean;
   /** there is something to act on (captured frames, loaded recording) */
   entries?: boolean;
   /** frame capture: its memory limit is reached */
@@ -547,7 +549,8 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       return f.loaded === false ? lock("lock.loading") : show();
     // the master's values are a choice of the installation („Nur ansehen“ records nothing)
     case "recording.system":
-      if (!f.available) return lock("rec.systemUnavailable");
+      // not known yet: the choice is the installation's and may be made before the source says
+      if (!f.available && !f.availableUnknown) return lock("rec.systemUnavailable");
       return f.chosen ? show() : lock("rec.targetNeedsInstallation");
     case "diag.zero":
       if (!f.diag?.fresh) return lock("lock.diagNoFresh");
@@ -559,6 +562,8 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       return f.diag.loaded > 0 ? show() : lock("lock.diagNoLoad");
     // not connected the bus is not known yet: the choice stays open for the next connection
     case "recording.systemOnly":
+      // only the master's values from a source that does not say yet whether it has them: never offered blind
+      if (f.connected && f.availableUnknown) return lock("rec.systemUnknown");
       return f.connected && !f.available ? lock("rec.systemUnavailable") : show();
     case "capture.toggle":
       if (f.demo) return lock("lock.demo");

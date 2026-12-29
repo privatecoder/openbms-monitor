@@ -60,6 +60,8 @@ pub struct MetaPack {
 pub struct FeedMeta {
     pub on: bool,
     pub boot: String,
+    /// the bus the add-on polls: "uart1" (CAN socket, with the master's system values) or "uart0" (RS485-1/2)
+    pub bus: Option<String>,
     pub packs: Vec<MetaPack>,
 }
 
@@ -168,6 +170,7 @@ pub fn decode_meta(v: &Value) -> Result<FeedMeta, String> {
     Ok(FeedMeta {
         on: v["on"].as_bool().unwrap_or(false),
         boot: text(v, "boot")?,
+        bus: v["bus"].as_str().map(str::to_owned),
         packs,
     })
 }

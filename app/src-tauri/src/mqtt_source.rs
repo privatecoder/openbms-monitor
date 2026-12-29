@@ -246,6 +246,8 @@ pub struct FeedView {
     pub skew_ms: Option<i64>,
     /// "feed version 2 not supported" and the like
     pub version_error: Option<String>,
+    /// the bus the add-on polls (its meta): "uart1" the CAN socket, with the master's values; "uart0" RS485-1/2
+    pub bus: Option<String>,
     pub packs: Vec<MetaPackView>,
 }
 
@@ -296,6 +298,7 @@ pub struct Feeder {
     link_error: Option<String>,
     /// the broker refused the feed subscription (ACL of the account)
     denied: bool,
+    bus: Option<String>,
     packs: BTreeMap<u8, MetaPackView>,
     skew: Option<i64>,
     sent_view: Option<FeedView>,
@@ -337,6 +340,7 @@ impl Feeder {
             skew_ms: self.skew,
             version_error: self.version_error.clone(),
             link_error: self.link_error.clone(),
+            bus: self.bus.clone(),
             packs: self.packs.values().cloned().collect(),
         }
     }
@@ -376,6 +380,7 @@ impl Feeder {
             self.master_sent = false;
         }
         self.on = m.on;
+        self.bus = m.bus.clone();
         for p in &m.packs {
             let entry = self.packs.entry(p.address).or_insert_with(|| MetaPackView { address: p.address, ..Default::default() });
             if let Some(d) = p.device.as_ref().and_then(|d| d.value.clone().ok()) {
@@ -605,6 +610,8 @@ pub(crate) fn take_over(state: &AppState, installation: Option<&str>) -> u64 {
     if let Ok(mut s) = state.source.lock() {
         *s = Some(SourceKind::Mqtt);
     }
+    // the broker connection: an add-on restart later moves the link generation, never this
+    crate::set_connection(state, gen);
     gen
 }
 
@@ -704,6 +711,22 @@ fn current(state: &AppState, stop_flag: &AtomicBool, gen: u64) -> bool {
     !stop_flag.load(Ordering::SeqCst) && link_now(state).gen == gen
 }
 
+/// The add-on restarted: like a reconnect, before any answer of the new boot: a new link generation, bank check,
+/// notifications and recording session. The broker connection stays the same (`AppState::connection`).
+fn new_boot(state: &AppState, installation: Option<&str>) -> u64 {
+    if let Ok(mut h) = state.history.lock() {
+        h.disconnected();
+    }
+    new_link(state, installation.map(str::to_owned));
+    let gen = link_now(state).gen;
+    bank::begin(state, gen, false, None);
+    notifications::begin(state, gen, installation);
+    if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
+        h.connected(id, "mqtt");
+    }
+    gen
+}
+
 fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installation: Option<&str>) {
     match e {
         Effect::Pack { ui, record_t, record } => {
@@ -728,19 +751,7 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
         Effect::Feed(v) => {
             let _ = app.emit("feed", v);
         }
-        Effect::NewBoot => {
-            // the add-on restarted: like a reconnect, before any answer of the new boot
-            if let Ok(mut h) = state.history.lock() {
-                h.disconnected();
-            }
-            new_link(state, installation.map(str::to_owned));
-            *gen = link_now(state).gen;
-            bank::begin(state, *gen, false, None);
-            notifications::begin(state, *gen, installation);
-            if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
-                h.connected(id, "mqtt");
-            }
-        }
+        Effect::NewBoot => *gen = new_boot(state, installation),
         Effect::MasterSerial(serial) => {
             if let Some(inst) = installation {
                 crate::can_master_check(state, *gen, inst, &serial);
@@ -891,6 +902,13 @@ mod tests {
     }
 
     #[test]
+    fn the_feed_names_the_bus_the_add_on_polls() {
+        let mut f = Feeder::new("seplos");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([])), 0, 0);
+        assert_eq!(feeds(&e)[0].bus.as_deref(), Some("uart1"));
+    }
+
+    #[test]
     fn availability_offline_sets_feed_offline() {
         let mut f = Feeder::new("seplos");
         f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([])), 0, 0);
@@ -1017,6 +1035,21 @@ mod tests {
         assert!(r.unwrap_err().contains("BadUserNamePassword"));
         assert_eq!(*state.source.lock().unwrap(), Some(SourceKind::Bus));
         assert_eq!(link_now(&state).gen, gen);
+    }
+
+    #[test]
+    fn an_add_on_restart_keeps_the_connection_a_failed_reconnect_finds() {
+        let state = AppState::default();
+        let (_, first) = connect_with(&state, Some("inst-a"), || Ok(())).unwrap();
+        let opened = crate::link_state_of(&state).unwrap();
+        assert_eq!((opened.gen, opened.connection), (first, first));
+        // the add-on publishes a new boot: a new link generation on the same broker connection
+        let boot = new_boot(&state, Some("inst-a"));
+        assert!(boot > first);
+        // a manual reconnect that fails at the broker leaves the running feed as it is
+        assert!(connect_with(&state, Some("inst-a"), || Err::<(), _>("refused".to_string())).is_err());
+        let now = crate::link_state_of(&state).unwrap();
+        assert_eq!((now.gen, now.connection, now.source, now.installation.as_deref()), (boot, first, SourceKind::Mqtt, Some("inst-a")));
     }
 
     #[test]
