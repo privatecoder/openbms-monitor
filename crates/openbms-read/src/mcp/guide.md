@@ -1,0 +1,43 @@
+# OpenBMS Monitor data guide
+
+This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery banks, and what the running app shows right now. It only reads: it never writes a file of the app and never talks to a BMS.
+
+## Ownership and labels
+- Everything belongs to an installation. Use `list_installations` first; pass its `id` to the other tools.
+- Labels are neutral (`Installation 2`, `Group 1`, `Device 1`, `User model 1`). The user sees in the app which label is which name; ask them if a name matters.
+- Serial numbers show only their last four characters unless the user switched full serials on.
+
+## Packs
+- A pack is addressed 0..15 (DIP switch). Pack 0 is the master on the CAN socket bus.
+
+## Recording: raw and minute rows
+- The recording keeps every answer ("raw rows") for some days, then merges them into one row per minute ("minute rows"), and deletes minute rows after a further period (`installation_overview` gives the retention). Where recording was off, there is no data: a gap is not a fault.
+- A raw row is one answer. A minute row carries means (current, SOC, voltage, remaining capacity) and extremes: its cell minimum and maximum can come from different moments; `spread_hi_mv` is the largest simultaneous cell spread seen in that minute. Balancing in a minute row is the OR of its answers.
+- Rows from before the range columns existed are marked `resolution: "uncertain"`.
+
+## Units and signs
+- Units are in the field names: `_a` ampere, `_v` volt, `_mv` millivolt, `_pct` percent, `_c` degree Celsius, `_ah` ampere-hours, `_s` seconds.
+- Current: charge positive, discharge negative.
+- Times: input RFC 3339; output `t` (local RFC 3339) and `t_ms` (Unix ms). Day-based tools use local days with their real length (23 or 25 h on a daylight-saving change) and return the boundaries.
+
+## Precision
+- Rest means |current| below 2 A at both ends of a row's range (and, for raw rows, in the row before).
+- `daily_summary` integrates charge and discharge from raw rows only; minute rows give only a net estimate (`ah_net_minute_est`).
+- `history_series` reduces rows into buckets and never fills gaps; `cell_range_mv` there is the bucket's highest cell maximum minus its lowest cell minimum, not a simultaneous spread (use `health_report` or `history_rows` for spreads).
+- Group0 switch bits 3..7 of a parameter block depend on the firmware it was read under; they are returned raw and marked `firmware_dependent`.
+
+## Which tool for which question
+- Current state: `live_state` (the running app, from memory) or `latest_values` (last recorded rows).
+- Development over days: `health_report` (spread, rest spread, cycles, temperature, pair shares) and `daily_summary` (Ah charged and discharged).
+- A closer look: `history_series` (charts), `history_rows` (single rows), `events` (alarms with start and end), `cell_analysis` (cells at top and bottom of charge, balancing).
+- Use the opaque snapshot id returned by `parameter_snapshots` or `installation_overview` for `parameter_snapshot` and `compare_to`. List again after a server restart or a scope change. Different references may identify the same snapshot.
+- Configuration: `installation_overview`, `parameter_snapshots`, `parameter_snapshot`, `cell_datasheet`.
+- The packs' own history archive: `bms_history`. Firmware updates: `firmware_logs`.
+- Background: `help_topic` with an id from the results (`help_id`) or from this guide's tools.
+
+## Limits
+- Results are capped at about 80 KB and 20 000 numbers; lists continue with `cursor` (a cursor belongs to its call: same tool, installation and filters). A page that would not fit gets fewer days; `range_too_large` means even a small one does not fit: ask for a shorter range, or fewer packs or metrics.
+- Ranges: `history_rows` at most 2 days, `cell_analysis` 31 days, `health_report` 366 days (default the last 30), `daily_summary` 400 days.
+- Labels follow creation order: after an installation is deleted or merged, the numbers of later ones can shift; the ids stay.
+- `sql_query` (expert): the views hold every installation; add `WHERE site = :site` for the given one.
+- If a tool answers `not_enabled`, the user has to switch AI access (or the expert SQL switch) on in the app, and reconnect the server after changing the expert switch.

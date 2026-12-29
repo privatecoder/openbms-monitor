@@ -131,6 +131,14 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - The post-flash check shows only what the latest read saw, and a port that could not be opened is not reported as a silent pack.
 - Parameter differences after a flash use the UI's number format; the master's address is shown as 00 everywhere.
 - After flashing a single pack the post-flash check only asks to connect again.
+- Added a read-only MCP server (`openbms-monitor --mcp`): an AI program such as Claude Code or Claude Desktop can read an installation's stored data (recording, health report, cell analysis, alarms, parameter states, the packs' archive, firmware logs, cell datasheets, help) and the running app's live values, without writing anything or causing a bus request.
+- About → AI access (MCP): switch access on, share all or chosen installations, full serial numbers (otherwise the last 4 characters), an expert switch for numeric read-only SQL on the recording, the neutral labels the AI sees, the client entry with the app's path, and a self-check.
+- The health report, cell analysis and charts are computed by a shared read-only module, the same one the MCP server uses.
+- AI access rejects stale edits from another window and clears old grants when an installation is restored. The live view keeps its bank check during polling and refreshes installation labels after an interrupted import.
+- MCP clients use installation-specific snapshot references for parameter comparisons. Archive entries no longer show database row numbers. The Windows live connection retries busy pipes and Check can restart a stopped listener.
+- After a failed update on Windows the app says to close AI programs with MCP access and try again.
+- AI access rejects stale edits from another window and clears old grants when an installation is restored. The live view keeps its bank check during polling and refreshes installation labels after an interrupted import.
+- MCP clients use installation-specific snapshot references for parameter comparisons. Archive entries no longer show database row numbers. The Windows live connection retries busy pipes and Check can restart a stopped listener.
 
 ## 0.4.6-beta — 2026-11-28
 

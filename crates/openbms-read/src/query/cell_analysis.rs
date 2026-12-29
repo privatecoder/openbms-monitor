@@ -16,7 +16,7 @@
 //! the heatmap, jumps and the order at the top. Medians come from fixed-bin histograms (half mV, 0.005 mΩ), so memory
 //! is bounded by the cell count, not by the length of the recording.
 
-use crate::balancer::{self, Activity, Devices, Ext, Periods, Row};
+use crate::query::balancer::{self, Activity, Devices, Ext, Periods, Row};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -276,12 +276,12 @@ fn median_f(v: &mut [f64]) -> Option<f64> {
 /// A raw row: one answer (n = 1, kept from an export's `samples` on import), without ranges that differ or balancing
 /// counts of more rows. The time on a minute boundary decides nothing: an answer polled on the full minute is raw. A row
 /// without cells (no spread) or from before the range columns is raw too: it is counted, not taken for a minute.
-pub(crate) fn raw(r: &Row) -> bool {
+pub fn raw(r: &Row) -> bool {
     r.n == 1 && r.bal_n.is_none_or(|n| n <= 1) && r.spread_lo == r.spread_hi && r.i_lo == r.i_hi
 }
 
 /// `raw` as an SQL expression over the pack table's columns (the health report's pair rows and spread days).
-pub(crate) const RAW_SQL: &str = "(n = 1 AND IFNULL(bal_n, 0) <= 1 AND spread_lo IS spread_hi AND i_lo IS i_hi)";
+pub const RAW_SQL: &str = "(n = 1 AND IFNULL(bal_n, 0) <= 1 AND spread_lo IS spread_hi AND i_lo IS i_hi)";
 
 /// Whether the BMS reported cell `k` (0-based) balancing in the row.
 fn bit(balancing: Option<i64>, k: usize) -> bool {
@@ -308,7 +308,7 @@ fn each_line(db: &Connection, site: &str, pack: u8, from: i64, to: i64, mut f: i
     let mut rows = st.query(params![site, pack, from, to]).map_err(|e| e.to_string())?;
     while let Some(r) = rows.next().map_err(|e| e.to_string())? {
         let row = balancer::read_row(r).map_err(|e| e.to_string())?;
-        let cells = r.get::<_, Option<Vec<u8>>>(13).map_err(|e| e.to_string())?.map(|b| crate::history::unblob_u16(&b)).filter(|c| !c.is_empty());
+        let cells = r.get::<_, Option<Vec<u8>>>(13).map_err(|e| e.to_string())?.map(|b| crate::query::series::unblob_u16(&b)).filter(|c| !c.is_empty());
         f(Line { row, cells });
     }
     Ok(())
@@ -646,7 +646,7 @@ pub fn analyse(db: &Connection, site: &str, pack: u8, from: i64, to: i64, device
                 r_mohm: r[k],
                 steps: cell_steps[k],
                 r_pct: r_rel.map(|x| x * 100.0),
-                order: (order_n > 0).then(|| order_sum[k] as f64 / order_n as f64),
+                order: (order_n > 0).then_some(order_sum[k] as f64 / order_n as f64),
                 jumps: jumps[k],
                 class,
                 reason,
@@ -788,7 +788,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openbms-cells-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("history.sqlite");
-        crate::history::History::default().open(&path).unwrap();
+        crate::fixture::history(&path);
         let c = Connection::open(&path).unwrap();
         c.execute_batch("INSERT INTO sites(id, site) VALUES(1, 'a'); INSERT INTO sessions(id, site, bus, source, first, last) VALUES(1, 'a', 'can', '', 0, 1), (2, 'a', 'can', '', 0, 1);").unwrap();
         let mut rec = Rec { c, t: T0, pack: 4 };
@@ -843,7 +843,7 @@ mod tests {
             "defs": [{ "id": "b", "name": "B", "kind": "active-balancer", "profile": null, "revs": [{ "from": 0, "trigger_mv": 25, "when": "always" }] }],
             "assign": { "4": [{ "from": bal_from, "device": "b" }, { "from": bal_to, "device": null }] },
         }));
-        let db = crate::history::reader(&path).unwrap();
+        let db = crate::fixture::reader(&path).unwrap();
         let a = analyse(&db, "a", 4, T0, end, &devices, 10).unwrap();
         assert_eq!(a.cell_count, CELLS);
         assert_eq!((a.rows, a.incomplete, a.minute_rows), (356, 4, 1));
@@ -886,7 +886,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openbms-cells-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("history.sqlite");
-        crate::history::History::default().open(&path).unwrap();
+        crate::fixture::history(&path);
         let c = Connection::open(&path).unwrap();
         c.execute_batch("INSERT INTO sites(id, site) VALUES(1, 'a'); INSERT INTO sessions(id, site, bus, source, first, last) VALUES(1, 'a', 'can', '', 0, 1);").unwrap();
         (path, c)
@@ -917,7 +917,7 @@ mod tests {
         rec.pack = 2;
         rec.t = T0;
         balancing_pack(&mut rec, true);
-        let db = crate::history::reader(&path).unwrap();
+        let db = crate::fixture::reader(&path).unwrap();
         // nothing known about balancing: cell 3's moves read as resistance, cell 5's switching as jumps
         let plain = analyse(&db, "a", 1, from, to, &Devices::default(), 0).unwrap();
         assert_eq!(plain.steps, 39);
@@ -957,7 +957,7 @@ mod tests {
             rec.row(1, ma, Some(cells(ma, if ma > 0 { 1 } else { 0 })), Some(0));
         }
         let to = rec.t;
-        let a = analyse(&crate::history::reader(&path).unwrap(), "a", 1, T0, to, &Devices::default(), 0).unwrap();
+        let a = analyse(&crate::fixture::reader(&path).unwrap(), "a", 1, T0, to, &Devices::default(), 0).unwrap();
         assert_eq!((a.cells[2].steps, a.cells[2].r_pct.map(f64::round)), (29, Some(150.0)));
         // against the pack's 100 A steps the bound would be 0.02 mΩ and cell 3 „Widerstand erhöht“
         assert_ne!(a.cells[2].class, Class::Resistance);
@@ -971,7 +971,7 @@ mod tests {
             rec.row(1, 0, Some(Rec::cells(3300, 0, &[])), Some(0));
             rec.t += MINUTE_MS - STEP;
         }
-        let a = analyse(&crate::history::reader(&path).unwrap(), "a", 7, 0, rec.t, &Devices::default(), 0).unwrap();
+        let a = analyse(&crate::fixture::reader(&path).unwrap(), "a", 7, 0, rec.t, &Devices::default(), 0).unwrap();
         assert_eq!((a.cell_count, a.rows, a.minute_rows, a.rest_rows), (CELLS, 40, 0, 39));
         assert_eq!(a.cells[0].class, Class::RestOk);
     }

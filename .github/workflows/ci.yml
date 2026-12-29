@@ -66,8 +66,13 @@ jobs:
       # includes the_ui_catalog_is_current: app/src/generated/access.json must match access.rs
       - name: Rust tests
         run: cargo test --workspace
+      # the MCP server over real stdio pipes (harness binary with the test-only --data-dir): privacy, scope, files
+      - name: MCP process tests
+        run: cargo test -p openbms-read --features test-harness
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p openbms-read --features test-harness --all-targets -- -D warnings
       - name: Help generator checks
         run: python3 -m unittest discover -s tools
       # help/ and the generated files must be what the generator writes from the committed sources
@@ -77,3 +82,29 @@ jobs:
           git status --porcelain -- help app/src/generated
           git diff --exit-code -- help app/src/generated
           test -z "$(git status --porcelain --untracked-files=all -- help app/src/generated)"
+
+  # the Windows-only code (the live endpoint's named pipe, the cfg(not(unix)) paths) compiled on every push; the
+  # release builds Windows too, so a compile error must show here first
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # the Tauri crate needs app/dist to compile
+      - name: Frontend build
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+      - name: Cargo check
+        run: cargo check --workspace --all-targets
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings

@@ -118,6 +118,28 @@ pub fn backups(path: &Path) -> Vec<String> {
     v
 }
 
+/// Tables and their columns (name, declared type), sorted: compares two files' layouts in tests.
+#[cfg(test)]
+pub fn layout_of(path: &Path) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+    let db = Connection::open(path).unwrap();
+    let tables: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    tables
+        .into_iter()
+        .map(|t| {
+            let mut cols: Vec<(String, String)> =
+                db.prepare(&format!("SELECT name, type FROM pragma_table_info('{t}')")).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            cols.sort();
+            (t, cols)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -85,7 +85,7 @@ pub(crate) fn marker_name(w: MarkerWord) -> &'static str {
     }
 }
 
-fn store_err(message: String) -> MaintError {
+pub(crate) fn store_err(message: String) -> MaintError {
     MaintError::Store { message }
 }
 

@@ -276,6 +276,19 @@ export interface HealthReport { from: number; to: number; packs: PackReport[]; p
 export interface ExportStats { rows: number; files: string[] }
 /** About view: the app's version and its data folder (databases, exports, logs) */
 export interface AppInfo { version: string; data_dir: string }
+/** AI access (MCP): the consent file `ai-access.json` (`ai_access.rs`); scope "all" or chosen installation ids */
+export interface AiPolicy { version: number; enabled: boolean; scope: "all" | { installations: string[] }; full_serials: boolean; sql: boolean }
+/** the policy, each installation's neutral label beside its name, the executable for the client entry (null with a reason) */
+export interface AiAccessView {
+  policy: AiPolicy;
+  labels: { label: string; id: string; name: string; archived: boolean }[];
+  /** the installation data could not be read: only switching off can be saved */
+  labels_unavailable: boolean;
+  executable: string | null;
+  executable_refused: string | null;
+}
+/** the self-check's codes (`--mcp --check`) */
+export type AiCheck = Record<string, unknown>;
 /** what the data folder holds (`storage.rs`); sizes in bytes */
 export type StorageKey = "recording" | "installations" | "firmware_logs" | "parameters" | "exports" | "backups" | "imports" | "other";
 export interface StorageCategory { key: StorageKey; bytes: number; files: number }
@@ -712,6 +725,9 @@ const tauriApi = {
   saveParameters: (name: string, content: string) => invoke<string>("save_parameters", { name, content }),
   revealParameters: (path: string | null) => invoke<void>("reveal_parameters", { path }),
   appInfo: () => invoke<AppInfo>("app_info"),
+  aiAccess: () => invoke<AiAccessView>("ai_access"),
+  setAiAccess: (policy: AiPolicy, expected: AiPolicy) => invoke<AiAccessView>("set_ai_access", { policy, expected }),
+  aiAccessCheck: () => invoke<AiCheck>("ai_access_check"),
   storageOverview: () => invoke<StorageOverview>("storage_overview"),
   /** one installation, or all with null; backup: a folder outside the data folder for the ZIPs first. Errors
    *  `busy:<why>`, `open-import`, `maint-missing`, `backup-inside-data` */
@@ -1001,6 +1017,10 @@ function demoApi(): typeof tauriApi {
     historyDirs: async () => ["", ""],
     revealHistory: async () => {},
     appInfo: async () => ({ version: pkg.version, data_dir: "" }),
+    // the preview shares nothing (the section is hidden there)
+    aiAccess: async () => ({ policy: { version: 1, enabled: false, scope: "all", full_serials: false, sql: false }, labels: [], labels_unavailable: false, executable: null, executable_refused: null }),
+    setAiAccess: async () => { throw new Error("preview"); },
+    aiAccessCheck: async () => { throw new Error("preview"); },
     storageOverview: async () => ({
       dir: "", total: 92_400_000, free: 180_000_000_000,
       categories: [

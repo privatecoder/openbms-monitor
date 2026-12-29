@@ -24,7 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 1;
+// the read side lives in the reader crate (shared with the MCP server); re-exported for the app's commands
+pub use openbms_read::query::series::{series, site_packs, unblob_u16, Series};
+use openbms_read::query::series::{pack_list, unblob_i16, Acc, IN_SITE};
+
+const SCHEMA_VERSION: i32 = openbms_read::schema::HISTORY_USER_VERSION;
 const DAY_MS: i64 = 86_400_000;
 const MINUTE_MS: i64 = 60_000;
 /// Source id of the master's system values in the interval bookkeeping.
@@ -892,13 +896,6 @@ fn blob_u16(vals: &[i64]) -> Vec<u8> {
 fn blob_i16(vals: &[i64]) -> Vec<u8> {
     vals.iter().flat_map(|&v| (v.clamp(i16::MIN as i64, i16::MAX as i64) as i16).to_le_bytes()).collect()
 }
-pub(crate) fn unblob_u16(b: &[u8]) -> Vec<i64> {
-    b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as i64).collect()
-}
-fn unblob_i16(b: &[u8]) -> Vec<i64> {
-    b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as i64).collect()
-}
-
 /// One pack row from a PackUpdate; false if the answer carries no telemetry.
 /// `keep_existing`: an import never overwrites what is already there (same pack and time).
 fn insert_pack(db: &Connection, site: i64, session: i64, t: i64, address: u8, update: &Value, keep_existing: bool) -> rusqlite::Result<bool> {
@@ -1122,27 +1119,8 @@ fn close_events(db: &Connection, open: &mut OpenEvents, at: impl Fn(u8) -> i64) 
 // ---------------------------------------------------------------------------------------------
 // retention
 
-/// Sum and count for a weighted mean, and the extremes.
-#[derive(Default, Clone)]
-struct Acc {
-    sum: f64,
-    n: f64,
-    max: Option<i64>,
-    min: Option<i64>,
-}
-impl Acc {
-    fn add(&mut self, v: Option<i64>, w: i64) {
-        if let Some(v) = v {
-            self.sum += v as f64 * w as f64;
-            self.n += w as f64;
-            self.max = Some(self.max.map_or(v, |m| m.max(v)));
-            self.min = Some(self.min.map_or(v, |m| m.min(v)));
-        }
-    }
-    fn mean(&self) -> Option<i64> {
-        (self.n > 0.0).then(|| (self.sum / self.n).round() as i64)
-    }
-}
+/// The highest pack address (DIP 0..=15); an imported line with another is skipped.
+const MAX_PACK_ADDRESS: u64 = openbms_proto::address::DIP_MAX as u64;
 
 fn maintain(db: &Connection, s: &Settings, now: i64) -> rusqlite::Result<()> {
     let cutoff = (now - s.keep_full_days as i64 * DAY_MS).div_euclid(MINUTE_MS) * MINUTE_MS;
@@ -1428,250 +1406,6 @@ pub fn sites(db: &Connection) -> Result<Vec<SiteSpan>, String> {
         .collect()
 }
 
-#[derive(Serialize, Default)]
-pub struct PackCols {
-    pub current: Vec<Option<f64>>,
-    pub soc: Vec<Option<f64>>,
-    pub voltage: Vec<Option<f64>>,
-    pub cell_max: Vec<Option<f64>>,
-    pub cell_min: Vec<Option<f64>>,
-    pub delta: Vec<Option<f64>>,
-    pub temp_max: Vec<Option<f64>>,
-    pub temp_min: Vec<Option<f64>>,
-}
-
-#[derive(Serialize, Default)]
-pub struct SystemCols {
-    pub current: Vec<Option<f64>>,
-    pub soc: Vec<Option<f64>>,
-    pub voltage: Vec<Option<f64>>,
-    pub ccl: Vec<Option<f64>>,
-    pub dcl: Vec<Option<f64>>,
-    pub cvl: Vec<Option<f64>>,
-    pub cell_max: Vec<Option<f64>>,
-    pub cell_min: Vec<Option<f64>>,
-}
-
-#[derive(Serialize)]
-pub struct Event {
-    pub pack: u8,
-    pub key: String,
-    pub severity: String,
-    pub start: i64,
-    pub end: Option<i64>,
-}
-
-#[derive(Serialize)]
-pub struct Series {
-    pub from: i64,
-    pub to: i64,
-    /// bucket width (ms) and bucket start times
-    pub step: f64,
-    pub x: Vec<i64>,
-    pub packs: BTreeMap<u8, PackCols>,
-    pub system: Option<SystemCols>,
-    /// all packs' cells of `cells_pack`: cells[i][bucket]
-    pub cells: Vec<Vec<Option<f64>>>,
-    pub events: Vec<Event>,
-}
-
-/// A time grid over [from, to] with at most `max` buckets, none finer than 1.5 × the typical interval.
-struct Grid {
-    from: i64,
-    step: f64,
-    n: usize,
-}
-impl Grid {
-    fn bucket(&self, t: i64) -> Option<usize> {
-        if t < self.from {
-            return None;
-        }
-        let b = ((t - self.from) as f64 / self.step) as usize;
-        Some(b.min(self.n - 1))
-    }
-}
-
-/// Bucketed values: weighted mean or extremes, then short holes bridged.
-struct Col {
-    acc: Vec<Acc>,
-}
-impl Col {
-    fn new(n: usize) -> Self {
-        Col { acc: vec![Acc::default(); n] }
-    }
-    fn finish(&self, how: Reduce, scale: f64, bridge: usize) -> Vec<Option<f64>> {
-        let mut out: Vec<Option<f64>> = self
-            .acc
-            .iter()
-            .map(|a| match how {
-                Reduce::Mean => (a.n > 0.0).then_some(a.sum / a.n / scale),
-                Reduce::Max => a.max.map(|v| v as f64 / scale),
-                Reduce::Min => a.min.map(|v| v as f64 / scale),
-            })
-            .collect();
-        // a run of up to `bridge` empty buckets between two values takes the previous value
-        let mut last: Option<f64> = None;
-        let mut run = 0;
-        for i in 0..out.len() {
-            match out[i] {
-                Some(v) => {
-                    if run > 0 && run <= bridge {
-                        if let Some(l) = last {
-                            for o in &mut out[i - run..i] {
-                                *o = Some(l);
-                            }
-                        }
-                    }
-                    last = Some(v);
-                    run = 0;
-                }
-                None if last.is_some() => run += 1,
-                None => {}
-            }
-        }
-        out
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Reduce {
-    Mean,
-    Max,
-    Min,
-}
-
-/// Value rows of the site `?1` (its key, so the primary key serves the query).
-const IN_SITE: &str = "site = (SELECT id FROM sites WHERE site = ?1)";
-/// The highest pack address (DIP 0..=15); an imported line with another is skipped.
-const MAX_PACK_ADDRESS: u64 = openbms_proto::address::DIP_MAX as u64;
-
-/// The data for the charts: every requested pack and the master on a common grid of at most `max_points`.
-pub fn series(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], cells_pack: Option<u8>, max_points: usize) -> Result<Series, String> {
-    let to = to.max(from + 1);
-    let sessions = "session IN (SELECT id FROM sessions WHERE site = ?1)";
-    let in_site = IN_SITE;
-    let in_packs = format!("pack IN ({})", pack_list(packs));
-
-    // typical interval: span per row of the busiest source
-    let busiest: i64 = db
-        .query_row(
-            &format!("SELECT COALESCE(MAX(c), 0) FROM (SELECT COUNT(*) AS c FROM pack WHERE {in_site} AND {in_packs} AND t >= ?2 AND t <= ?3 GROUP BY pack)"),
-            params![site, from, to],
-            |r| r.get(0),
-        )
-        .map_err(e2s)?;
-    let sys_rows: i64 = db
-        .query_row(&format!("SELECT COUNT(*) FROM system WHERE {in_site} AND t >= ?2 AND t <= ?3"), params![site, from, to], |r| r.get(0))
-        .map_err(e2s)?;
-    let per_source = busiest.max(sys_rows);
-    let span = (to - from) as f64;
-    let interval = if per_source > 1 { span / per_source as f64 } else { 1000.0 }.max(200.0);
-    let step = (span / max_points.max(1) as f64).max(interval * 1.5);
-    let n = ((span / step).ceil() as usize).max(1);
-    let grid = Grid { from, step, n };
-    let bridge = ((3.0 * interval).max(step) / step).floor() as usize;
-
-    let mut packs_out = BTreeMap::new();
-    {
-        // current, soc, voltage, cell max, cell min, cell difference, warmest, coldest
-        let mut cols: BTreeMap<u8, [Col; 8]> = BTreeMap::new();
-        let mut st = db
-            .prepare(&format!("SELECT pack, t, n, current, soc, voltage, cell_max, cell_min, temp_max, temp_min FROM pack WHERE {in_site} AND {in_packs} AND t >= ?2 AND t <= ?3"))
-            .map_err(e2s)?;
-        let mut q = st.query(params![site, from, to]).map_err(e2s)?;
-        while let Some(r) = q.next().map_err(e2s)? {
-            let p: u8 = r.get(0).map_err(e2s)?;
-            let Some(b) = grid.bucket(r.get(1).map_err(e2s)?) else { continue };
-            let w: i64 = r.get(2).map_err(e2s)?;
-            let mut v = [None; 7];
-            for (i, x) in v.iter_mut().enumerate() {
-                *x = r.get::<_, Option<i64>>(3 + i).map_err(e2s)?;
-            }
-            let [cur, soc, volt, cmax, cmin, tmax, tmin] = v;
-            let c = cols.entry(p).or_insert_with(|| std::array::from_fn(|_| Col::new(n)));
-            for (i, x) in [cur, soc, volt, cmax, cmin, cmax.zip(cmin).map(|(a, b)| a - b), tmax, tmin].into_iter().enumerate() {
-                c[i].acc[b].add(x, w);
-            }
-        }
-        for (p, c) in cols {
-            packs_out.insert(
-                p,
-                PackCols {
-                    current: c[0].finish(Reduce::Mean, 1000.0, bridge),
-                    soc: c[1].finish(Reduce::Mean, 10.0, bridge),
-                    voltage: c[2].finish(Reduce::Mean, 100.0, bridge),
-                    cell_max: c[3].finish(Reduce::Max, 1000.0, bridge),
-                    cell_min: c[4].finish(Reduce::Min, 1000.0, bridge),
-                    delta: c[5].finish(Reduce::Max, 1.0, bridge),
-                    temp_max: c[6].finish(Reduce::Max, 10.0, bridge),
-                    temp_min: c[7].finish(Reduce::Min, 10.0, bridge),
-                },
-            );
-        }
-    }
-
-    let system = if sys_rows > 0 {
-        let mut c: [Col; 8] = std::array::from_fn(|_| Col::new(n));
-        let mut st = db
-            .prepare(&format!("SELECT t, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE {in_site} AND t >= ?2 AND t <= ?3"))
-            .map_err(e2s)?;
-        let mut q = st.query(params![site, from, to]).map_err(e2s)?;
-        while let Some(r) = q.next().map_err(e2s)? {
-            let Some(b) = grid.bucket(r.get(0).map_err(e2s)?) else { continue };
-            let w: i64 = r.get(1).map_err(e2s)?;
-            for (i, col) in c.iter_mut().enumerate() {
-                col.acc[b].add(r.get(2 + i).map_err(e2s)?, w);
-            }
-        }
-        Some(SystemCols {
-            current: c[0].finish(Reduce::Mean, 1000.0, bridge),
-            soc: c[1].finish(Reduce::Mean, 10.0, bridge),
-            voltage: c[2].finish(Reduce::Mean, 100.0, bridge),
-            ccl: c[3].finish(Reduce::Min, 1000.0, bridge),
-            dcl: c[4].finish(Reduce::Min, 1000.0, bridge),
-            cvl: c[5].finish(Reduce::Min, 100.0, bridge),
-            cell_max: c[6].finish(Reduce::Max, 1000.0, bridge),
-            cell_min: c[7].finish(Reduce::Min, 1000.0, bridge),
-        })
-    } else {
-        None
-    };
-
-    let mut cells = vec![];
-    if let Some(p) = cells_pack {
-        let mut cols: Vec<Col> = vec![];
-        let mut st = db.prepare(&format!("SELECT t, n, cells FROM pack WHERE {in_site} AND pack = ?4 AND t >= ?2 AND t <= ?3")).map_err(e2s)?;
-        let mut q = st.query(params![site, from, to, p]).map_err(e2s)?;
-        while let Some(r) = q.next().map_err(e2s)? {
-            let Some(b) = grid.bucket(r.get(0).map_err(e2s)?) else { continue };
-            let w: i64 = r.get(1).map_err(e2s)?;
-            let vals = unblob_u16(&r.get::<_, Option<Vec<u8>>>(2).map_err(e2s)?.unwrap_or_default());
-            while cols.len() < vals.len() {
-                cols.push(Col::new(n));
-            }
-            for (c, v) in cols.iter_mut().zip(vals) {
-                c.acc[b].add(Some(v), w);
-            }
-        }
-        cells = cols.iter().map(|c| c.finish(Reduce::Mean, 1000.0, bridge)).collect();
-    }
-
-    let mut events = vec![];
-    {
-        let mut st = db
-            .prepare(&format!("SELECT pack, key, severity, start, end FROM events WHERE start <= ?3 AND COALESCE(end, ?3) >= ?2 AND {sessions} ORDER BY start LIMIT 5000"))
-            .map_err(e2s)?;
-        let rows = st
-            .query_map(params![site, from, to], |r| Ok(Event { pack: r.get(0)?, key: r.get(1)?, severity: r.get(2)?, start: r.get(3)?, end: r.get(4)? }))
-            .map_err(e2s)?;
-        for e in rows {
-            events.push(e.map_err(e2s)?);
-        }
-    }
-
-    Ok(Series { from, to, step, x: (0..n).map(|i| from + (i as f64 * step) as i64).collect(), packs: packs_out, system, cells, events })
-}
-
 // ---------------------------------------------------------------------------------------------
 // export and import
 
@@ -1707,11 +1441,6 @@ pub fn iso(ms: i64) -> String {
 
 fn f(v: Option<i64>, scale: f64) -> Value {
     v.map_or(Value::Null, |v| json!(v as f64 / scale))
-}
-
-/// `pack IN (…)` for a list of addresses; an empty list matches no row (never pack 00).
-fn pack_list(packs: &[u8]) -> String {
-    if packs.is_empty() { "NULL".to_string() } else { packs.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",") }
 }
 
 /// The CSV files of an export: the packs' file (`None` without packs) and the master's (`None` without its rows).
@@ -1961,13 +1690,6 @@ pub fn export_events(db: &Connection, site: &str, out: &Path) -> Result<u64, Str
     }
     w.flush().map_err(io)?;
     Ok(n)
-}
-
-/// The packs a site has data of (for an export of everything).
-pub fn site_packs(db: &Connection, site: &str) -> Result<Vec<u8>, String> {
-    let mut stmt = db.prepare("SELECT pack FROM site_packs WHERE site = ?1 ORDER BY pack").map_err(e2s)?;
-    let rows = stmt.query_map([site], |r| r.get(0)).map_err(e2s)?.collect::<rusqlite::Result<Vec<u8>>>().map_err(e2s);
-    rows
 }
 
 fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&Path>, site: &str) -> Result<ImportStats, String> {
@@ -2514,7 +2236,7 @@ mod tests {
                 h.pack(t + 500, 1, &pack_update(1, 0.0, &[3.31, 3.31], &[]));
             }
         }
-        let s = series(&reader(&path).unwrap(), "gw", 0, 600_000, &[0, 1], Some(0), 60).unwrap();
+        let s = series(&reader(&path).unwrap(), "gw", 0, 600_000, &[0, 1], Some(0), 60, true).unwrap();
         assert_eq!(s.x.len(), 40); // step 15 s (1.5 × 10 s)
         let p0 = &s.packs[&0];
         assert!(p0.current.iter().all(Option::is_some));
@@ -2585,13 +2307,13 @@ mod tests {
         assert!(text.starts_with("time_utc,pack,samples,current_a"));
         assert!(text.lines().nth(1).unwrap().starts_with("1970-01-01T00:00:00.000Z,2,1,-12.5,50,53.2,140,78,25,26,3.25,3.26,3.27,20,22.5"));
 
-        let a = series(&db, "gw", 0, 5000, &[2], Some(2), 100).unwrap();
+        let a = series(&db, "gw", 0, 5000, &[2], Some(2), 100, true).unwrap();
         // importing what is already there adds nothing
         assert_eq!(h.import(&out, "gw").unwrap().rows, 0);
         h.clear(None).unwrap();
         let im = h.import(&out, "gw").unwrap();
         assert_eq!((im.rows, im.from, im.to), (10, Some(0), Some(4300)));
-        let b = series(&db, "gw", 0, 5000, &[2], Some(2), 100).unwrap();
+        let b = series(&db, "gw", 0, 5000, &[2], Some(2), 100, true).unwrap();
         assert_eq!(serde_json::to_value(&a.packs).unwrap(), serde_json::to_value(&b.packs).unwrap());
         assert_eq!(serde_json::to_value(&a.cells).unwrap(), serde_json::to_value(&b.cells).unwrap());
         assert_eq!(b.system.unwrap().ccl[0], Some(150.0));
@@ -2643,7 +2365,7 @@ mod tests {
         assert_eq!((st.rows, st.files.clone()), (1, vec![dir.join("sys.csv").display().to_string()]));
         assert!(std::fs::read_to_string(dir.join("sys.csv")).unwrap().starts_with("time_utc,current_a"));
         // the series without packs has no pack 00 either
-        assert!(series(&db, "gw", 0, 10_000, &[], None, 100).unwrap().packs.is_empty());
+        assert!(series(&db, "gw", 0, 10_000, &[], None, 100, true).unwrap().packs.is_empty());
     }
 
     #[test]
@@ -2854,7 +2576,7 @@ mod tests {
         let db = reader(&path).unwrap();
         let sys: Vec<(i64, i64)> = db.prepare("SELECT current, ccl FROM system ORDER BY current").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(sys, vec![(2000, 100000), (8000, 50000)]);
-        let s = series(&db, "site-b", 10 * DAY_MS, 10 * DAY_MS + MINUTE_MS, &[3], None, 10).unwrap();
+        let s = series(&db, "site-b", 10 * DAY_MS, 10 * DAY_MS + MINUTE_MS, &[3], None, 10, true).unwrap();
         assert_eq!(s.packs[&3].current.iter().flatten().copied().collect::<Vec<_>>(), vec![9.0]);
         assert_eq!(s.events.len(), 1);
         let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
@@ -3076,6 +2798,58 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_crate_knows_this_layout() {
+        assert_eq!(openbms_read::schema::HISTORY_MIGRATIONS, MIGRATIONS.len());
+        assert_eq!(openbms_read::schema::HISTORY_USER_VERSION, SCHEMA_VERSION);
+    }
+
+    /// The reader crate's fixture builder creates what this writer creates, column for column, so its tests read the
+    /// real layout.
+    #[test]
+    fn the_reader_fixture_matches_the_writer() {
+        let (path, h) = temp_db("fixture-layout");
+        drop(h);
+        let fx = std::env::temp_dir().join(format!("openbms-fixture-layout-{}", std::process::id())).join("history.sqlite");
+        let _ = std::fs::remove_dir_all(fx.parent().unwrap());
+        drop(openbms_read::fixture::history(&fx));
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fx));
+    }
+
+    #[test]
+    fn the_timeline_splits_both_lanes_over_the_span() {
+        let dir = std::env::temp_dir().join(format!("openbms-balancer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = crate::history::History::default();
+        h.open(&dir.join("history.sqlite")).unwrap();
+        h.set_settings(crate::history::Settings { enabled: true, ..Default::default() }).unwrap();
+        h.connected("inst", "can");
+        // 10 answers 10 s apart: spread 12 mV for the first five (cells 1 and 2 balancing), then 2 mV; the last without status
+        for i in 0..10 {
+            let top = if i < 5 { 3.312 } else { 3.302 };
+            let status = match i {
+                0..5 => serde_json::json!({ "alarms": [], "balancing": 0b11 }),
+                9 => serde_json::Value::Null,
+                _ => serde_json::json!({ "alarms": [], "balancing": 0 }),
+            };
+            h.pack(1_000_000 + i * 10_000, 2, &serde_json::json!({ "address": 2, "telemetry": { "cell_voltages": [3.300, top], "current": 0.0 }, "status": status }));
+        }
+        let db = crate::history::reader(&dir.join("history.sqlite")).unwrap();
+        let devices = crate::balancer::Devices::parse(&serde_json::json!({
+            "defs": [{ "id": "a", "name": "Balancer A", "kind": "active-balancer", "profile": null, "revs": [{ "from": 0, "trigger_mv": 10, "when": "always" }] }],
+            "assign": { "2": [{ "from": 1_020_000, "device": "a" }] },
+        }));
+        let tl = crate::balancer::timeline(&db, "inst", 2, 1_000_000, 1_100_000, &devices, 10).unwrap();
+        // before the assignment at 1 020 000 nothing is computed; the last row covers one poll period
+        assert_eq!((tl.total.unassigned, tl.total.active, tl.total.inactive, tl.total.unknown), (20_000, 30_000, 50_000, 0));
+        assert_eq!((tl.total.bal, tl.total.idle, tl.total.no_status, tl.total.cells), (50_000, 40_000, 10_000, 2));
+        assert_eq!(tl.slices.len(), 10);
+        assert_eq!((tl.slices[0].unassigned, tl.slices[2].active, tl.slices[5].inactive), (10_000, 10_000, 10_000));
+        assert_eq!(tl.devices, vec!["Balancer A".to_string()]);
+        assert_eq!((tl.first_assigned, tl.measured), (Some(1_020_000), false));
+        assert_eq!(tl.slices.iter().map(|s| s.active + s.inactive + s.unassigned).sum::<i64>(), 100_000);
+    }
+
+    #[test]
     fn a_fresh_file_needs_no_migration() {
         let (path, mut h) = temp_db("fresh");
         assert!(crate::migrate::backups(&path).is_empty());
@@ -3138,7 +2912,7 @@ mod real {
         let db = reader(&path).unwrap();
         let s = &sites(&db).unwrap()[0];
         let t0 = std::time::Instant::now();
-        let r = series(&db, "real", s.from.unwrap(), s.to.unwrap(), &s.packs, Some(1), 1500).unwrap();
+        let r = series(&db, "real", s.from.unwrap(), s.to.unwrap(), &s.packs, Some(1), 1500, true).unwrap();
         println!("series: {} buckets of {:.1} s, {} packs, {} events in {:?}", r.x.len(), r.step / 1000.0, r.packs.len(), r.events.len(), t0.elapsed());
         // everything older than now becomes minute values
         h.set_settings(Settings { keep_full_days: 0, ..Settings::default() }).unwrap();

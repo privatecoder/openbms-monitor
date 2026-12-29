@@ -16,13 +16,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const MINUTE_MS: i64 = 60_000;
 /// |current| (mA) of the `when` conditions: charging above +1 A, discharging below −1 A
-pub(crate) const CHARGE_MA: i64 = 1_000;
+pub const CHARGE_MA: i64 = 1_000;
 /// a gap of more than this many poll periods ends the carried state
-pub(crate) const GAP_PERIODS: i64 = 3;
+pub const GAP_PERIODS: i64 = 3;
 /// poll period of a session without two single answers to measure it
-pub(crate) const DEFAULT_PERIOD_MS: i64 = 10_000;
+pub const DEFAULT_PERIOD_MS: i64 = 10_000;
 /// rows this long before the span only carry the state into it
-pub(crate) const WARMUP_MS: i64 = 6 * 3_600_000;
+pub const WARMUP_MS: i64 = 6 * 3_600_000;
 /// spread (mV) from which a definition without a readable trigger starts (the UI's default)
 const DEFAULT_TRIGGER_MV: i64 = 5;
 
@@ -395,10 +395,10 @@ pub struct Timeline {
 }
 
 /// The columns of a `Row`, in the order `read_row` takes them.
-pub(crate) const ROW_COLS: &str = "t, session, n, current, cell_max, cell_min, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n";
+pub const ROW_COLS: &str = "t, session, n, current, cell_max, cell_min, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n";
 
 /// A `Row` from the first 13 columns of a query that selects ROW_COLS first.
-pub(crate) fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
+pub fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     Ok(Row {
         t: r.get(0)?,
         session: r.get(1)?,
@@ -609,40 +609,6 @@ mod tests {
         rows.iter().for_each(|r| p.add(r));
         let p = p.finish();
         assert_eq!((p[&1], p[&2]), (5_000, 2_000));
-    }
-
-    #[test]
-    fn the_timeline_splits_both_lanes_over_the_span() {
-        let dir = std::env::temp_dir().join(format!("openbms-balancer-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut h = crate::history::History::default();
-        h.open(&dir.join("history.sqlite")).unwrap();
-        h.set_settings(crate::history::Settings { enabled: true, ..Default::default() }).unwrap();
-        h.connected("inst", "can");
-        // 10 answers 10 s apart: spread 12 mV for the first five (cells 1 and 2 balancing), then 2 mV; the last without status
-        for i in 0..10 {
-            let top = if i < 5 { 3.312 } else { 3.302 };
-            let status = match i {
-                0..5 => json!({ "alarms": [], "balancing": 0b11 }),
-                9 => Value::Null,
-                _ => json!({ "alarms": [], "balancing": 0 }),
-            };
-            h.pack(1_000_000 + i * 10_000, 2, &json!({ "address": 2, "telemetry": { "cell_voltages": [3.300, top], "current": 0.0 }, "status": status }));
-        }
-        let db = crate::history::reader(&dir.join("history.sqlite")).unwrap();
-        let devices = Devices::parse(&json!({
-            "defs": [{ "id": "a", "name": "Balancer A", "kind": "active-balancer", "profile": null, "revs": [{ "from": 0, "trigger_mv": 10, "when": "always" }] }],
-            "assign": { "2": [{ "from": 1_020_000, "device": "a" }] },
-        }));
-        let tl = timeline(&db, "inst", 2, 1_000_000, 1_100_000, &devices, 10).unwrap();
-        // before the assignment at 1 020 000 nothing is computed; the last row covers one poll period
-        assert_eq!((tl.total.unassigned, tl.total.active, tl.total.inactive, tl.total.unknown), (20_000, 30_000, 50_000, 0));
-        assert_eq!((tl.total.bal, tl.total.idle, tl.total.no_status, tl.total.cells), (50_000, 40_000, 10_000, 2));
-        assert_eq!(tl.slices.len(), 10);
-        assert_eq!((tl.slices[0].unassigned, tl.slices[2].active, tl.slices[5].inactive), (10_000, 10_000, 10_000));
-        assert_eq!(tl.devices, vec!["Balancer A".to_string()]);
-        assert_eq!((tl.first_assigned, tl.measured), (Some(1_020_000), false));
-        assert_eq!(tl.slices.iter().map(|s| s.active + s.inactive + s.unassigned).sum::<i64>(), 100_000);
     }
 
     #[test]

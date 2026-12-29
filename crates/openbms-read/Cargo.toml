@@ -1,0 +1,42 @@
+[package]
+name = "openbms-read"
+description = "Read-only access to the OpenBMS Monitor data folder and the MCP server on top of it (no GUI, transport or writer)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Allowed direct dependencies only (checked by tests/deps.rs): no tauri, transport, flash, MQTT, HTTP or serial crates.
+[dependencies]
+rusqlite = { version = "0.40", features = ["bundled", "hooks", "functions", "limits"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+openbms-proto = { path = "../openbms-proto" }
+rmcp = { version = "~3.17", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "1", features = ["rt", "io-std", "macros", "net", "time", "sync"] }
+dirs = "7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# the live endpoint's named pipe client and the user SID checks
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_IO"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-std", "macros", "net", "time", "sync"] }
+
+[features]
+# --data-dir and the fixture builder, for tests only; never in a release build
+test-harness = []
+
+# The MCP server with --data-dir / --live-dir, for the process-level tests only (never in a release build).
+[[bin]]
+name = "openbms-mcp-harness"
+path = "src/bin/harness.rs"
+required-features = ["test-harness"]
+test = false
+
+[[test]]
+name = "process"
+required-features = ["test-harness"]

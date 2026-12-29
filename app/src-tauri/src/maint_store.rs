@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 mod transfer;
-pub use transfer::{BmsRecordData, ImportRow, InstallationData, Into as ImportInto, LogPlan};
+pub use transfer::{BmsRecordData, ImportRow, InstallationData, Into as ImportInto, ImportPlan};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS installations(id TEXT PRIMARY KEY, name TEXT NOT NULL, control TEXT, created INTEGER NOT NULL);
@@ -1047,30 +1047,13 @@ pub struct StoredSnapshot {
     pub patch: Option<String>,
 }
 
-/// The function switches of a parameter block (bytes 151..159), None for a block too short.
-fn switches_of(block: &[u8]) -> Option<&[u8]> {
-    block.get(151..159)
-}
-
 /// `read` (newest first, `older` after it, same board only): it follows a refused write with no write in between, it
 /// shows the refused block's switches, and they differ from the read right before the refusal (the stored state then;
 /// unknown counts as differing). Once a restart brought back the stored switches, or they changed otherwise, no flag.
+/// The rule itself lives in the reader crate, so the MCP server marks the same blocks.
 fn switches_unconfirmed(read: &StoredSnapshot, older: &[StoredSnapshot]) -> bool {
-    let mut same = older.iter().filter(|x| x.bms_serial == read.bms_serial);
-    while let Some(x) = same.next() {
-        match x.kind.as_str() {
-            "written" => return false,
-            "refused" => {
-                if switches_of(&x.block) != switches_of(&read.block) {
-                    return false;
-                }
-                let stored = same.find(|y| y.kind == "read");
-                return stored.is_none_or(|y| switches_of(&y.block) != switches_of(&read.block));
-            }
-            _ => {}
-        }
-    }
-    false
+    let snap = |x: &StoredSnapshot| openbms_read::store::Snap { id: x.id, address: x.address, bms_serial: x.bms_serial.clone(), at: x.at, kind: x.kind.clone(), block: x.block.clone() };
+    openbms_read::store::switches_unconfirmed(&snap(read), &older.iter().map(snap).collect::<Vec<_>>())
 }
 
 /// A firmware log in the index.
@@ -1996,6 +1979,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("maintenance.sqlite")
+    }
+
+    #[test]
+    fn the_reader_crate_knows_this_layout() {
+        assert_eq!(openbms_read::schema::MAINT_USER_VERSION, MIGRATIONS.len() as i64);
+    }
+
+    /// The reader reads the cell model of a place as the app stores it (an assignment as JSON, `installations.rs`).
+    #[test]
+    fn the_reader_reads_the_stored_cell_assignment() {
+        let s = Store::open(&temp("reader-cells")).unwrap();
+        let i = s.create_installation("A", None, vec![]).unwrap();
+        s.set_cell_type(&i.id, 1, Some(&serde_json::json!({ "cell": "model-a", "parallel": 2 }).to_string())).unwrap();
+        assert_eq!(openbms_read::store::cell_types(&s.db, &i.id).unwrap(), vec![(1, "model-a".to_string())]);
+    }
+
+    /// Every table of the reader crate's fixture exists here with the same columns, so its tests read the real layout.
+    #[test]
+    fn the_reader_fixture_matches_the_writer() {
+        let path = temp("fixture-layout");
+        drop(Store::open(&path).unwrap());
+        let fx = temp("fixture-layout-reader");
+        drop(openbms_read::fixture::maintenance(&fx));
+        let (real, ours) = (crate::migrate::layout_of(&path), crate::migrate::layout_of(&fx));
+        for (table, cols) in &ours {
+            assert_eq!(real.get(table), Some(cols), "table {table}");
+        }
     }
 
     #[test]

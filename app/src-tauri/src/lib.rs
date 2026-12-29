@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use openbms_read::query::{balancer, cell_analysis, health};
+mod ai_access;
+mod ai_live;
 mod feed;
 mod mqtt_source;
-mod balancer;
 mod bench;
 mod marker;
 mod bank;
@@ -17,13 +19,11 @@ mod bundle;
 mod capture;
 mod ccl;
 mod full_detect;
-mod cell_analysis;
 mod control;
 mod diagnosis;
 mod installation_bundle;
 mod firmware;
 mod flash_check;
-mod health;
 mod history;
 mod installations;
 mod maint;
@@ -116,6 +116,8 @@ struct AppState {
     /// Notifications from the poll answers (`notify.rs`) and their wording from the UI.
     notify: Mutex<notify::Notifier>,
     notify_texts: Mutex<notify::Texts>,
+    /// The live values the MCP server may copy (`ai_live.rs`), written where `pack` and `system` are emitted.
+    ai_live: Arc<ai_live::Cache>,
 }
 
 /// The installation a connection belongs to. `gen` counts connects and disconnects: an answer that arrives after one is
@@ -135,6 +137,22 @@ pub(crate) fn new_link(state: &AppState, installation: Option<String>) {
     if let Ok(mut l) = state.link.lock() {
         l.gen += 1;
         l.installation = installation;
+        // the live values of the link before are gone, also for the MCP server
+        state.ai_live.begin(l.gen, l.installation.clone(), None);
+    }
+}
+
+/// Publish the verdict on identity and roster changes. Lock order is bank, then cache.
+pub(crate) fn ai_live_refresh(state: &AppState, gen: u64) {
+    bank::refresh_live(state, gen);
+}
+
+/// The live cache's writes of link `gen` (`ai_live.rs`), with the installation's label looked up once per link.
+pub(crate) fn ai_live_label(state: &AppState, gen: u64) {
+    if let Some((inst, rev)) = state.ai_live.needs_label(gen) {
+        // the label number: creation order, as the reader numbers them
+        let label = maint::with_store(state, |s| s.installations()).ok().and_then(|all| all.iter().position(|i| i.id == inst)).map(|i| i + 1);
+        state.ai_live.begin_label(gen, rev, label);
     }
 }
 
@@ -736,7 +754,10 @@ async fn system_once(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     if link_now(&state).gen != before.gen {
         return Err("the connection changed".into());
     }
-    let _ = app.emit("system", SystemUpdate { values: r.as_ref().ok().cloned(), error: r.err() });
+    let update = SystemUpdate { values: r.as_ref().ok().cloned(), error: r.err() };
+    ai_live_label(&state, before.gen);
+    state.ai_live.system(before.gen, None, "can", update.values.as_ref(), std::time::Instant::now());
+    let _ = app.emit("system", update);
     if ok { Ok(()) } else { Err("no system values".into()) }
 }
 
@@ -874,7 +895,13 @@ pub(crate) fn can_master_check(state: &AppState, gen: u64, inst: &str, battery: 
         return;
     }
     let stored = maint::with_store(state, |s| Ok(s.current_board(inst, 0)?.and_then(|b| b.battery_serial))).ok().flatten();
-    bank::can_master_read(state, gen, notify::master_matches(stored.as_deref(), battery));
+    let matches = notify::master_matches(stored.as_deref(), battery);
+    bank::can_master_read(state, gen, matches);
+    // a positive conflict only: a usable serial that differs from the stored one, or one that identifies another
+    // installation's master; no serial stored or no usable answer is missing evidence (unverifiable)
+    let differs = stored.is_some() && maint_store::real(battery).is_some() && !matches;
+    let other = maint::with_store(state, |s| bank::can_hint(s, inst, battery)).ok().flatten().is_some();
+    bank::can_master_conflict(state, gen, differs || other);
 }
 
 /// Poll the given packs in a loop and emit "pack" (and on the CAN socket bus "system") events.
@@ -886,6 +913,8 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
     let gen = step_link(link_now(&state), gen)?.gen;
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
     let running = register_poll(&state, gen)?;
+    let poll = state.ai_live.roster(gen, &addresses);
+    ai_live_refresh(&state, gen);
     std::thread::sleep(Duration::from_millis(50));
     let conn = state.conn.clone();
     let flashing = state.flashing.clone();
@@ -919,6 +948,8 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 if let (Ok(mut rec), Ok(v)) = (rec.lock(), serde_json::to_value(&update)) {
                     rec.system(history::now_ms(), &v);
                 }
+                ai_live_label(&state, gen);
+                state.ai_live.system(gen, Some(poll), "can", update.values.as_ref(), std::time::Instant::now());
                 let _ = app.emit("system", update);
                 round += 1;
                 let inst = link_now(&state).installation.filter(|_| round >= master_at && control::pack_action(&ops, 0).is_none() && bank::can_master_unread(&state, gen));
@@ -1010,6 +1041,8 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 if let (Ok(mut rec), Ok(v)) = (rec.lock(), serde_json::to_value(&update)) {
                     rec.pack(history::now_ms(), address, &v);
                 }
+                ai_live_label(&state, gen);
+                state.ai_live.pack(gen, Some(poll), ai_live::kind_of(bus), address, update.telemetry.as_ref(), update.status.as_ref(), None, std::time::Instant::now());
                 let _ = app.emit("pack", update);
             }
             turn = turn.wrapping_add(quiet_asked);
@@ -1120,7 +1153,7 @@ async fn history_series(
     max_points: usize,
 ) -> Result<history::Series, String> {
     let path = history_path(&state)?;
-    tauri::async_runtime::spawn_blocking(move || history::series(&history::reader(&path)?, &site, from, to, &packs, cells_pack, max_points))
+    tauri::async_runtime::spawn_blocking(move || history::series(&history::reader(&path)?, &site, from, to, &packs, cells_pack, max_points, true))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1385,6 +1418,9 @@ pub fn run() {
                 }
                 Err(e) => eprintln!("maintenance: {e}"),
             }
+            // the MCP server's live endpoint, while AI access is on
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || ai_access::policy_changed(&handle));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1396,7 +1432,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![diagnosis::pack_diagnosis, diagnosis::pack_image_flags, diagnosis::pack_calibration, diagnosis::pack_soc_store, diagnosis::firmware_soc_store, ccl::ccl_step_read, ccl::ccl_step_write, list_ports, connect, connect_cancel, probe_other_bus, disconnect, scan, system_once, telemetry, serial_numbers, start_polling, stop_polling, set_poll_pairs, load_user_cells, save_user_cells, history_status, history_settings, history_sites, history_series, health_report, balancer_timeline, cell_analysis, history_export, history_import, history_dirs, storage::storage_overview, storage::storage_clear, storage::storage_delete_backups, storage::storage_empty, storage::storage_empty_retry, storage::storage_empty_drop, reveal_history, app_info, open_link, updater::update_check, updater::update_install, parameters, save_parameters, reveal_parameters, bms_memory::bms_clock, bms_memory::set_bms_clock, bms_memory::pack_live, bms_memory::pack_full_capacity, bms_memory::bms_calibrate, bms_memory::set_can_protocol, bms_memory::write_parameters, bms_memory::param_history, bms_memory::set_serial, bms_memory::write_name, uart1_id::bank_mark_gone, bms_memory::bms_history, bms_memory::bms_history_cancel, bms_memory::bms_archive_packs, bms_memory::bms_archive, bms_memory::save_bms_history, bank::bank_confirm, bank::bank_reads_done, control::pack_restart, control::pack_on_off, control::pack_heater, control::pack_clear_history, control::pack_set_remaining, control::pack_set_learned_full, marker::marker_read, marker::marker_set, firmware::firmware_check_image, bench::bench_scan, firmware::firmware_start, firmware::firmware_series_begin, firmware::firmware_series_end, firmware::firmware_series_end_idle, firmware::firmware_recovery_probe, firmware::firmware_recovery_start, firmware::firmware_group0, firmware::firmware_recheck, firmware::firmware_post_end, firmware::reveal_firmware_logs, maint::maint_installations, maint::maint_installations_of, maint::maint_save_installation, maint::maint_create_installation, installations::installations_migrate, installations::installation_settings, installations::set_installation_setting, installations::installation_packs_init, installations::set_installation_cell_types, installations::installation_overview, installations::installation_merge, installations::installation_archive, installations::installation_rename, installations::installation_delete, installations::installation_snapshots, installations::logs_unassigned, installations::installation_export, installations::installation_import_inspect, installations::installation_import_apply, installations::installation_imports_open, installations::installation_import_discard, installations::installation_import_abandon, maint::maint_adopt_master_serial, maint::maint_alerts, maint::maint_clear_pending, maint::maint_discard_latent_marker, maint::maint_live, maint::maint_scan_packs, maint::maint_scan_cancel, maint::maint_halt, maint::maint_release, maint::maint_expected_slaves, profile::firmware_profile, profile::firmware_profile_check, profile::hard_stops, profile::pack_probe, profile::pack_probes, profile::access_view, profile::patch_proof_confirm, profile::patch_proof_revoke, capture::capture_start, capture::capture_stop, capture::capture_clear, capture::capture_status, link_timing, link_state, capture::capture_export, notifications::notify_texts, notifications::notify_test, notifications::notify_status, wiring::set_wiring, mqtt_source::connect_mqtt, mqtt_source::load_mqtt_settings, mqtt_source::save_mqtt_settings, full_detect::soc_snapshot_read, full_detect::full_detect_read, full_detect::full_detect_write])
+        .invoke_handler(tauri::generate_handler![diagnosis::pack_diagnosis, diagnosis::pack_image_flags, diagnosis::pack_calibration, diagnosis::pack_soc_store, diagnosis::firmware_soc_store, ccl::ccl_step_read, ccl::ccl_step_write, list_ports, connect, connect_cancel, probe_other_bus, disconnect, scan, system_once, telemetry, serial_numbers, start_polling, stop_polling, set_poll_pairs, load_user_cells, save_user_cells, history_status, history_settings, history_sites, history_series, health_report, balancer_timeline, cell_analysis, history_export, history_import, history_dirs, storage::storage_overview, storage::storage_clear, storage::storage_delete_backups, storage::storage_empty, storage::storage_empty_retry, storage::storage_empty_drop, reveal_history, app_info, open_link, updater::update_check, updater::update_install, parameters, save_parameters, reveal_parameters, bms_memory::bms_clock, bms_memory::set_bms_clock, bms_memory::pack_live, bms_memory::pack_full_capacity, bms_memory::bms_calibrate, bms_memory::set_can_protocol, bms_memory::write_parameters, bms_memory::param_history, bms_memory::set_serial, bms_memory::write_name, uart1_id::bank_mark_gone, bms_memory::bms_history, bms_memory::bms_history_cancel, bms_memory::bms_archive_packs, bms_memory::bms_archive, bms_memory::save_bms_history, bank::bank_confirm, bank::bank_reads_done, control::pack_restart, control::pack_on_off, control::pack_heater, control::pack_clear_history, control::pack_set_remaining, control::pack_set_learned_full, marker::marker_read, marker::marker_set, firmware::firmware_check_image, bench::bench_scan, firmware::firmware_start, firmware::firmware_series_begin, firmware::firmware_series_end, firmware::firmware_series_end_idle, firmware::firmware_recovery_probe, firmware::firmware_recovery_start, firmware::firmware_group0, firmware::firmware_recheck, firmware::firmware_post_end, firmware::reveal_firmware_logs, maint::maint_installations, maint::maint_installations_of, maint::maint_save_installation, maint::maint_create_installation, installations::installations_migrate, installations::installation_settings, installations::set_installation_setting, installations::installation_packs_init, installations::set_installation_cell_types, installations::installation_overview, installations::installation_merge, installations::installation_archive, installations::installation_rename, installations::installation_delete, installations::installation_snapshots, installations::logs_unassigned, installations::installation_export, installations::installation_import_inspect, installations::installation_import_apply, installations::installation_imports_open, installations::installation_import_discard, installations::installation_import_abandon, maint::maint_adopt_master_serial, maint::maint_alerts, maint::maint_clear_pending, maint::maint_discard_latent_marker, maint::maint_live, maint::maint_scan_packs, maint::maint_scan_cancel, maint::maint_halt, maint::maint_release, maint::maint_expected_slaves, profile::firmware_profile, profile::firmware_profile_check, profile::hard_stops, profile::pack_probe, profile::pack_probes, profile::access_view, profile::patch_proof_confirm, profile::patch_proof_revoke, capture::capture_start, capture::capture_stop, capture::capture_clear, capture::capture_status, link_timing, link_state, capture::capture_export, notifications::notify_texts, notifications::notify_test, notifications::notify_status, wiring::set_wiring, mqtt_source::connect_mqtt, mqtt_source::load_mqtt_settings, mqtt_source::save_mqtt_settings, full_detect::soc_snapshot_read, full_detect::full_detect_read, full_detect::full_detect_write, ai_access::ai_access, ai_access::set_ai_access, ai_access::ai_access_check])
         .build(tauri::generate_context!())
         .expect("error while running OpenBMS Monitor")
         .run(|app, event| {

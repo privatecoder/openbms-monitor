@@ -182,6 +182,16 @@ export type UiAction =
   | "file.reveal"
   /** an action on the cell database or the datasheet choice: once it is loaded (`loaded`) */
   | "cells.act"
+  /** About → AI access (MCP): the section (not in the preview); its switches and scope (`loaded`, not while saving:
+   *  `busy`); the SQL switch also needs access on (`enabled`) and the full scope (`restricted`: chosen installations
+   *  only); the self-check (not while it runs: `busy`) */
+  | "ai.section"
+  | "ai.switch"
+  | "ai.enable"
+  | "ai.sql"
+  | "ai.check"
+  /** About: after a failed update on Windows, the hint to close AI programs with MCP access (`windows`) */
+  | "update.mcpHint"
   /** About: look for an update (not while one is looked for or installed: `busy`); install one found (`available`) */
   | "update.check"
   | "update.install"
@@ -346,6 +356,10 @@ export interface UiFacts {
   invalid?: boolean;
   /** the full detection: the limits of a fresh read of this link are not known */
   unknownLimits?: boolean;
+  /** AI access: only chosen installations are shared */
+  restricted?: boolean;
+  /** the app runs on Windows */
+  windows?: boolean;
 }
 
 export interface UiReason { key: string; params?: Record<string, unknown> }
@@ -674,6 +688,31 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       return f.demo ? hide : show();
     case "cells.act":
       return f.loaded === false ? lock("lock.loading") : show();
+    case "ai.section":
+      return f.demo ? hide : show();
+    case "ai.switch":
+      if (f.demo) return hide;
+      if (f.loaded === false) return lock("lock.loading");
+      if (f.busy) return lock("lock.busy");
+      // without the installation data nothing may be widened (switching off stays possible: ai.enable)
+      return f.available === false ? lock("lock.aiNoStore") : show();
+    case "ai.enable":
+      if (f.demo) return hide;
+      if (f.loaded === false) return lock("lock.loading");
+      if (f.busy) return lock("lock.busy");
+      return !f.enabled && f.available === false ? lock("lock.aiNoStore") : show();
+    case "ai.sql":
+      if (f.demo) return hide;
+      if (f.loaded === false) return lock("lock.loading");
+      if (f.busy) return lock("lock.busy");
+      if (f.available === false) return lock("lock.aiNoStore");
+      if (!f.enabled) return lock("lock.aiOff");
+      return f.restricted ? lock("lock.aiSqlRestricted") : show();
+    case "ai.check":
+      if (f.demo) return hide;
+      return f.busy ? lock("lock.busy") : show();
+    case "update.mcpHint":
+      return f.windows ? show() : hide;
     case "update.check":
       return f.available ? hide : f.busy ? lock("lock.busy") : show();
     case "update.install":
