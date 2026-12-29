@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RULES, afterUart1Write, keepProof, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, verified, violations, fullRequests } from "./paramWrite";
+import { RULES, afterUart1Write, keepProof, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, reconcile, holds, violations, fullRequests, type Requested } from "./paramWrite";
 import { KEYS, UNITS, type Parameters, type Source } from "./params";
 
 /** A synthetic, plausible configuration (display values, P0..P86). */
@@ -337,15 +337,33 @@ describe("a write whose read-back failed", () => {
   const read = (raws: number[], switches: number[]): Parameters => ({ address: 1, device_name: "SYN", function_switches: switches,
     parameters: raws.map((raw, index) => ({ index, key: KEYS[index], raw: raw < 0 ? raw + 0x10000 : raw, value: 0, unit: UNITS[index] })) });
   const SW = [2, 0, 0, 0, 0, 0, 0, 0];
-  it("the next read compares with what was sent and the mark goes", () => {
-    const sent = set({ 0: 3500 });
-    const was: Source = { id: "pack-1", kind: "pack", address: 1, label: "01", requested: { raws: sent, switches: SW } };
-    const landed = verified(was, { id: "pack-1", kind: "pack", address: 1, label: "01", read: read(sent, SW) });
-    expect(landed.requested).toBeUndefined();
-    expect([...landed.notTaken!.params, ...landed.notTaken!.switches]).toEqual([]);
-    const missed = verified(was, { id: "pack-1", kind: "pack", address: 1, label: "01", read: read(good(), [0, 0, 0, 0, 0, 0, 0, 0]) });
-    expect([[...missed.notTaken!.params], [...missed.notTaken!.switches]]).toEqual([[0], [0]]);
-    // a column without an open write is left as read
-    expect(verified({ id: "pack-1", kind: "pack", label: "01" }, { id: "pack-1", kind: "pack", label: "01", read: read(good(), SW) }).notTaken).toBeUndefined();
+  const sent = set({ 0: 3500 });
+  const req = (serial: string | null = null): Requested => ({ raws: sent, switches: SW, link: "L1", serial, at: 100 });
+  const withSerial = (p: Parameters, s: string | null) => ({ ...p, bms_serial: s });
+  it("a later read on the same connection compares with what was sent", () => {
+    const landed = reconcile(req(), read(sent, SW), "L1", 200);
+    expect(landed.kind === "match" && [...landed.notTaken.params, ...landed.notTaken.switches]).toEqual([]);
+    const missed = reconcile(req(), read(good(), [0, 0, 0, 0, 0, 0, 0, 0]), "L1", 200);
+    expect(missed.kind === "match" && [[...missed.notTaken.params], [...missed.notTaken.switches]]).toEqual([[0], [0]]);
+  });
+  it("a read from before the write's answer, or none at all, keeps it open", () => {
+    expect(reconcile(req(), read(sent, SW), "L1", 100).kind).toBe("wait");
+    expect(reconcile(req(), read(sent, SW), "L1", undefined).kind).toBe("wait");
+  });
+  it("another board at the address never confirms it", () => {
+    expect(reconcile(req("SYN-A"), withSerial(read(sent, SW), "SYN-B"), "L1", 200).kind).toBe("otherBoard");
+    expect(reconcile(req("SYN-A"), withSerial(read(sent, SW), "SYN-B"), "L2", 200).kind).toBe("otherBoard");
+  });
+  it("another connection compares only with the same known board", () => {
+    expect(reconcile(req(), read(sent, SW), "L2", 200).kind).toBe("unchecked");
+    expect(reconcile(req("SYN-A"), read(sent, SW), "L2", 200).kind).toBe("unchecked");
+    expect(reconcile(req("SYN-A"), withSerial(read(sent, SW), "SYN-A"), "L2", 200).kind).toBe("match");
+  });
+  it("it holds the pack only on its own connection and board", () => {
+    expect(holds(req(), "L1")).toBe(true);
+    expect(holds(req(), "L2")).toBe(false);
+    expect(holds({ ...req(), stale: "otherBoard" }, "L1")).toBe(false);
+    expect(holds({ ...req(), stale: "unchecked" }, "L1")).toBe(true);
+    expect(holds(undefined, "L1")).toBe(false);
   });
 });

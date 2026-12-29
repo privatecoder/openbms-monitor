@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { actLocked, decideUi } from "../locks";
 import { useTranslation } from "react-i18next";
 import { Hash } from "lucide-react";
-import { api, type SerialNumbers } from "../api";
+import { api, linkNow, type SerialNumbers, type SerialValue } from "../api";
 import { refusal } from "../calibration";
 import { errorText, writeError } from "../control";
 import { serialInputOk, serialSetResult, serialText } from "../serial";
@@ -13,7 +13,8 @@ import { useCurrent } from "./Calibration";
 import { confirmIdentity } from "../identity";
 
 type Which = "battery" | "bms";
-type Note = { text: string; error: boolean; unread?: boolean } | null;
+/** `unread`: written without a read-back; `sent` is what went out, the next read of the serials settles the note. */
+type Note = { text: string; error: boolean; unread?: boolean; sent?: string } | null;
 
 /** Battery (String 1, 0xA2/0xA3) and BMS serial number (String 2, 0xA4/0xA5) of the chosen pack, each with a write. */
 export function SerialLine({ address, usable, locked, onBusy, linkKey }: { address: number | null; usable: boolean; locked?: boolean; onBusy?: (busy: boolean) => void; linkKey: string }) {
@@ -35,7 +36,28 @@ export function SerialLine({ address, usable, locked, onBusy, linkKey }: { addre
     setRead(null);
     if (address === null || !usable) return;
     let alive = true;
-    api.serialNumbers(address).then((r) => { if (alive) { setRead(r); setReadAt(new Date()); } }, (e) => alive && setRead({ error: errorText(e, t) }));
+    const a = address, l = linkNow();
+    api.serialNumbers(a).then((r) => {
+      if (!alive) return;
+      setRead(r); setReadAt(new Date());
+      // what the pack reports now is also the pack view's (on the connection it was asked on)
+      const answered = (v: SerialValue) => v.kind !== "no_answer" && v.kind !== "unavailable";
+      confirmIdentity(a, { ...(answered(r.battery) ? { battery: r.battery } : {}), ...(answered(r.bms) ? { bms: r.bms } : {}) }, l);
+      // a write without a read-back: this read says whether it arrived
+      setNote((n) => {
+        let next = n;
+        for (const which of ["battery", "bms"] as Which[]) {
+          const sent = n[which]?.sent;
+          if (sent === undefined) continue;
+          const res = serialSetResult(sent, r[which]);
+          if (res === "unread") continue;
+          next = { ...next, [which]: res === "done" ? { text: t("snw.done"), error: false }
+            : { text: t("snw.mismatch", { text: serialText(r[which], which, "pack", a === 0, t).text }), error: true } };
+          if (res === "done") setInput((i) => ({ ...i, [which]: "" }));
+        }
+        return next;
+      });
+    }, (e) => alive && setRead({ error: errorText(e, t) }));
     return () => { alive = false; };
   }, [address, usable, reload, linkKey]); // eslint-disable-line react-hooks/exhaustive-deps
   if (address === null || !decideUi("pack.section", { source: null, chosen: null, address, connected: usable, offered: true }).visible) return null;
@@ -54,7 +76,7 @@ export function SerialLine({ address, usable, locked, onBusy, linkKey }: { addre
       const board = r.board_unchecked ? ` ${t("snw.boardUnchecked")}` : "";
       setNote((n) => ({ ...n, [which]: {
         text: (res === "done" ? t("snw.done") : res === "mismatch" ? t("snw.mismatch", { text: r.value ? serialText(r.value, which, "pack", a === 0, t).text : "" }) : t("snw.unread", { err: r.read_error ?? "" })) + extra + board,
-        error: res === "mismatch" || r.master_unchecked || r.board_unchecked, unread: res === "unread",
+        error: res === "mismatch" || r.master_unchecked || r.board_unchecked, unread: res === "unread", ...(res === "unread" ? { sent: text } : {}),
       } }));
       if (res === "done") { setInput((i) => ({ ...i, [which]: "" })); if (which === "battery") setFillNote(null); }
     } catch (e) {

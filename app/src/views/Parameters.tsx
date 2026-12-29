@@ -9,8 +9,8 @@ import { Panel } from "../components/ui/card";
 import { InfoIcon, helpTitle, useHelpEntry } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
-import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, otherBank, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
-import { afterUart1Write, verified, capacityResets, blockers, keepProof, capacityEffects, changeFor, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, retained, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Change, type Raws, type TargetPlan, type Wire } from "../paramWrite";
+import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, otherBank, unlinked, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
+import { afterUart1Write, reconcile, holds, capacityResets, blockers, keepProof, capacityEffects, changeFor, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, retained, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Change, type Raws, type Requested, type TargetPlan, type Wire } from "../paramWrite";
 import { attemptAgain, failure, outcomeOf, runSeries, unclearWrites, RETRY_PAUSE_MS, type Outcome, type PackResult, type SeriesEnd } from "../multiWrite";
 import { EditBar, EditCell, EditSwitch, RefusedPanel, badInput, type Edit, type Full, type Note, type Refused } from "../components/ParamEdit";
 import { MultiConfirm, SeriesPanel, TargetPicker, type Row } from "../components/MultiWrite";
@@ -48,10 +48,10 @@ let kept: Source[] = [];
 let keptLink = "";
 // refusals whose switches are still live, per site and address (see Refused); they outlive a view switch
 const keptRefused = new Map<string, Refused>();
-/** Pack columns of another connection to the same installation: values stay, nothing to edit or undo from. */
-// a pack column without an answer says nothing about the next connection's packs: it goes
-const unlink = (s: Source[]) => s.filter((x) => !(x.kind === "pack" && x.error && !x.values))
-  .map((x) => (x.kind === "pack" ? { ...x, read: undefined, link: undefined, previous: undefined, lastWritten: undefined, notTaken: undefined } : x));
+// writes without a read-back, per site and address, until a read of the same board compared them (`reconcile`); apart
+// from the columns, so a failed or full read keeps them
+const keptRequested = new Map<string, Requested>();
+const unlink = unlinked;
 /** A pack column from a read, tagged with the link it was read on and, over the CAN socket, its path. */
 // a stored or file column without a patch proof: its Group0 patch bits are shown raw, never with a function name
 const rawGate = (c: Source) => c.kind !== "pack" && !c.read?.patch;
@@ -215,8 +215,38 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   };
   /** A read of a pack with a pending refusal: once it shows the stored block again (restart), the pack is free. */
   const seen = (a: number, p: Parameters) => { const r = refusedOf(a); if (r && sameBlock(p, r.stored)) setRefused(a, null); };
+  const requestOf = (a: number | undefined) => (a === undefined ? undefined : keptRequested.get(`${site}|${a}`));
+  const setRequested = (a: number, r: Requested | null) => {
+    if (r) keptRequested.set(`${site}|${a}`, r); else keptRequested.delete(`${site}|${a}`);
+    rerender((n) => n + 1);
+  };
+  // the pack's last write is open on this connection: no edit, copy, target or second write until a read compared it
+  const held = (a: number | undefined) => holds(requestOf(a), linkNow());
+  // every read of a pack with an open write compares, whichever path brought it (read all, one column, a re-read after
+  // a name write or ein/aus, a retry); a read of another board or of an unchecked one on another connection does not
+  useEffect(() => {
+    for (const c of sources) {
+      if (c.kind !== "pack" || c.address === undefined || !c.read || c.error) continue;
+      const a = c.address, req = requestOf(a);
+      if (!req) continue;
+      const r = reconcile(req, c.read, c.link, c.at);
+      if (r.kind === "wait") continue;
+      if (r.kind !== "match") {
+        // this read is looked at once (its time becomes the bar for the next one)
+        setRequested(a, { ...req, stale: r.kind, at: c.at! });
+        if (r.kind === "otherBoard") setNote({ address: a, note: { text: t("pw.unverifiedOtherBoard"), error: true } });
+        continue;
+      }
+      setRequested(a, null);
+      setSources((s) => s.map((x) => (x.id === c.id && x.at === c.at ? { ...x, notTaken: x.notTaken ?? r.notTaken } : x)));
+      const n = r.notTaken.params.size + r.notTaken.switches.size;
+      setNote({ address: a, note: { text: n ? t("pw.verifyMissed", { count: n }) : t("pw.verifyDone"), error: n > 0 } });
+      // an edit left open moves onto what the pack holds now
+      rebaseEdit(a, c.read);
+    }
+  }, [sources]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const replace = (next: Source) => setSources((s) => s.map((x) => (x.id === next.id ? verified(x, { ...keepProof(x, next), lastWritten: x.lastWritten, previous: x.previous }) : x)));
+  const replace = (next: Source) => setSources((s) => s.map((x) => (x.id === next.id ? { ...keepProof(x, next), lastWritten: x.lastWritten, previous: x.previous } : x)));
   // last write and the parameters it replaced, kept per installation and pack in the history database
   // the answer belongs to the link it was asked on (`withHistory`): a late one after a change is dropped
   const loadHistory = (address: number) => {
@@ -268,29 +298,21 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   };
 
   /** „Neu lesen“ of one column: that pack alone, its column replaced in place (also one of an earlier read or error).
-   *  After a write whose read-back failed it compares the read with what was sent. */
+   *  After a write whose read-back failed the read is compared with what was sent (the effect above). */
   const readOne = async (address: number) => {
     setSaved(null);
     const id = `pack-${address}`, l = linkNow();
-    const was = sources.find((x) => x.id === id);
     setSources((s) => s.map((x) => (x.id === id ? { id, kind: "pack" as const, address, label: packNo(address) } : x)));
     setReading({ address, n: 1, of: 1 });
-    const read = await readPack(address, l);
-    const next = read && was?.requested ? verified(was, read) : read;
+    const next = await readPack(address, l);
     if (next) setSources((s) => s.map((x) => (x.id === id ? next : x)));
-    if (next?.read && was?.requested) {
-      const n = (next.notTaken?.params.size ?? 0) + (next.notTaken?.switches.size ?? 0);
-      setNote({ address, note: { text: n ? t("pw.verifyMissed", { count: n }) : t("pw.verifyDone"), error: n > 0 } });
-    }
     setReading(null);
     refreshStored();
     return next;
   };
-  /** „Ziel jetzt lesen“ in the multi-write picker: that pack alone; once readable it is picked. The edit stays open. */
-  const readTarget = async (address: number) => {
-    const next = await readOne(address);
-    if (next?.read && !next.error) setTargets((ts) => (ts.includes(address) ? ts : [...ts, address].sort((x, y) => x - y)));
-  };
+  /** „Ziel jetzt lesen“ in the multi-write picker: that pack alone, only read (the user ticks it then, so a late answer
+   *  never changes the selection). The edit stays open; writing waits while the read runs. */
+  const readTarget = (address: number) => void readOne(address);
 
   /** After a restart (a refused write's live switches are gone then) or ein/aus (the lock state, Group0 bit 5): the pack's column, if shown, is read again. */
   const rereadPack = (address: number) => {
@@ -389,6 +411,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
    *  another link is left alone. */
   const send = async (a: number, base: Wire, raws: Raws, switches: number[], restore: boolean, l: string, hardStop = false): Promise<{ r?: ParamWrite; error?: unknown; out: Outcome }> => {
     let r: ParamWrite;
+    if (held(a)) return { error: t("lock.unconfirmed"), out: failure(t("lock.unconfirmed")) };
     // the board the column was read from: a write over the CAN socket must find the same one
     const serial = sources.find((x) => x.id === `pack-${a}`)?.read?.bms_serial ?? null;
     try { r = await api.writeParameters(a, base, toWire(raws, switches), restore, serial, hardStop); }
@@ -410,9 +433,9 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         void loadHistory(a);
         if (r.read_back) replace(col(r.read_back));
       }
-      // sent, not confirmed: the column keeps the state before, marked, and the next read compares with what was sent
+      // sent, not confirmed: the column keeps the state before, marked, and the next read of the same board compares
       if ((r.kind === "written" || r.kind === "unclear") && !r.read_back)
-        setSources((s) => s.map((x) => (x.id === `pack-${a}` ? { ...x, requested: { raws: [...raws], switches: [...switches] } } : x)));
+        setRequested(a, { raws: [...raws], switches: [...switches], link: l, serial, at: Date.now() });
     }
     return { r, out: outcomeOf(r, raws, switches) };
   };
@@ -510,7 +533,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   const targetRead = (a: number) => {
     const c = sources.find((x) => x.id === `pack-${a}`);
     // a column whose last write is unconfirmed no longer says what the pack holds
-    return c?.kind === "pack" && c.read && !c.error && !c.requested && c.link === linkNow() ? c.read : undefined;
+    return c?.kind === "pack" && c.read && !c.error && !held(a) && c.link === linkNow() ? c.read : undefined;
   };
 
   /** Before a run over several packs: the change applied to every picked pack and checked there (skipped with the
@@ -526,7 +549,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
       if (!read) continue;
       // the Group0 bits this target keeps by its own proof (e.g. bit 4 of a Light pack, the hard stop) are not carried over
       const keep = keepMask(read.patch, path === "uart1", read.function_switches[0]);
-      const p = { ...planTarget(changeFor(c, keep), a, rawsOf(read), read.function_switches, e.seriesUnlocked), patch: read.patch, kept: retained(all, keep) };
+      const p = { ...planTarget(changeFor(c, keep), a, rawsOf(read), read.function_switches, e.seriesUnlocked), patch: read.patch, kept: retained(all, keep, read.function_switches[0]) };
       if (refusedOf(a)) skipped.push({ address: a, out: { kind: "skipped", why: "pending" } });
       else if (p.blockers.length) skipped.push({ address: a, out: { kind: "skipped", why: "blocked", blockers: p.blockers } });
       else if (!p.changes.length) skipped.push({ address: a, out: { kind: "skipped", why: "same" } });
@@ -584,7 +607,17 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
       // the same parameter read the view uses; its column shows the pack now
       again: (a) => attemptAgain(a, changeOn(a), e.seriesUnlocked, {
         scope: scopeOf(a),
-        read: async (x) => { const p = await api.parameters(x); if (linkNow() === l) { replace(packCol(p, x, l, path)); seen(x, p); } return p; },
+        // the retry compares this read itself (confirmed, or sent again within the run): an open write of this run on
+        // the same board is settled by it
+        read: async (x) => {
+          const p = await api.parameters(x);
+          if (linkNow() === l) {
+            const req = requestOf(x);
+            if (req && req.link === l && !(req.serial && p.bms_serial && p.bms_serial !== req.serial)) setRequested(x, null);
+            replace(packCol(p, x, l, path)); seen(x, p);
+          }
+          return p;
+        },
         stop: stopped, send: (p) => sendPlan(a, p),
         confirmed: (p) => {
           const before = unclear.take(a);
@@ -669,8 +702,11 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     const level = c.kind === "param" ? findings[editCol].get(c.index) : undefined, l = c.kind === "param" ? limits.get(c.index) : undefined;
     return c.kind === "param" && level && l ? [{ index: c.index, level, limit: limitText(t, l, c.index, lang) }] : [];
   }) : [];
-  const takeOverSources = cols.filter((c) => c.id !== editId && c.values && c.switches && !c.error && !c.requested && (c.suspectFrom === undefined || c.suspectFrom === null))
-    .map((c) => ({ id: c.id, label: c.kind === "pack" ? t(c.link === linkNow() ? "par.pack" : "par.packBefore", { n: c.label }) : c.kind === "stored" ? t("par.storedCol", { n: c.label }) : c.label }));
+  const shortAt = (at: number | undefined) => (at ? new Date(at).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" }) : null);
+  const takeOverSources = cols.filter((c) => c.id !== editId && c.values && c.switches && !c.error && !(c.kind === "pack" && held(c.address)) && (c.suspectFrom === undefined || c.suspectFrom === null))
+    // a column of an earlier connection names its read time and that its board is not checked now
+    .map((c) => ({ id: c.id, label: c.kind === "pack" ? (c.link === linkNow() ? t("par.pack", { n: c.label }) : `${t("par.packBefore", { n: c.label })} · ${shortAt(c.at) ? t("par.beforeAt", { at: shortAt(c.at) }) : t("par.beforeShort")}`)
+      : c.kind === "stored" ? t("par.storedCol", { n: c.label }) : c.label }));
   // the edited column's patch: switching its CAN socket write release off explains the way back first
   const editSource = cols.find((c) => c.id === editId);
   const editPatch = editSource?.read?.patch;
@@ -679,7 +715,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     : selfLock(editPatch, edit.baseSwitches[0], edit.switches[0])
       ? `${t("pw.gate.selfLock")}${(edit.address === 0 ? (edit.switches[0] & 4) === 0 : getProfile()?.gates?.start === false) ? ` ${t("pw.gate.selfLockBoth")}` : ""}`
     : null;
-  const editable = (c: Source) => !lockedFor("params.editStart", { columnWritable: paramWritable && c.kind === "pack" && !!c.read && !c.requested });
+  const editable = (c: Source) => !lockedFor("params.editStart", { columnWritable: paramWritable && c.kind === "pack" && !!c.read && !held(c.address) });
   const candidates = edit ? packs.filter((a) => a !== edit.address).map((a) => ({ address: a, readable: !!targetRead(a), failed: !!sources.find((x) => x.id === `pack-${a}`)?.error })) : [];
   const readTargetLock = lockProps(decideUi("params.readTarget", pf), t);
   const chosenTargets = targets.filter((a) => candidates.some((c) => c.address === a && c.readable));
@@ -835,7 +871,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
           )}
           {edit && editCol >= 0 && (
             <EditBar e={edit} pack={packNo(edit.address)} changes={editChanges} blockers={editBlockers} sheet={editSheet} full={full}
-              note={note?.address === edit.address ? note.note : null} refused={refusedOf(edit.address)} busy={writing.params} locked={restoreLocked(edit.address)} held={writing.multi}
+              note={note?.address === edit.address ? note.note : null} refused={refusedOf(edit.address)} unconfirmed={held(edit.address)} reading={!!reading} busy={writing.params} locked={restoreLocked(edit.address)} held={writing.multi}
               sources={takeOverSources}
               writeLabel={chosenTargets.length ? t("pw.multi.write", { pack: packNo(edit.address), count: chosenTargets.length }) : undefined}
               more={candidates.length > 0 && (
@@ -843,7 +879,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
               )}
               extra={<>
                 {picking && <TargetPicker candidates={candidates} chosen={chosenTargets} disabled={lockedFor("params.editField")} onChange={setTargets}
-                  onRead={(a) => void readTarget(a)} readLock={readTargetLock} readingAt={reading?.address ?? null} />}
+                  onRead={readTarget} readLock={readTargetLock} readingAt={reading?.address ?? null} />}
                 {confirm && <MultiConfirm changes={editChanges} packs={[edit.address, ...confirm.plans.map((p) => p.address)]} skipped={confirm.skipped}
                   targets={confirm.plans.map((p) => ({ address: p.address, changes: p.changes, kept: p.kept }))}
                   capacity={confirm.capacity} reading={confirm.reading} onConfirm={run} onCancel={cancelPrepare} />}
@@ -893,7 +929,9 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                   )}
                   {cols.map((c) => (
                     <ColumnHead key={c.id} c={c} onRead={c.kind === "pack" && c.address !== undefined && canRead && packs.includes(c.address) ? () => void readOne(c.address!) : undefined}
-                      onVerify={c.requested && c.address !== undefined && c.link === linkNow() && !lockedFor("params.readTarget") ? () => void readOne(c.address!) : undefined} twin={c.kind === "pack" && !!c.read && !c.lockUnclear && c.link === linkNow() && cols.some((x) => x.kind === "stored" && x.address === c.address)} busy={lockedFor("params.reread")} onSave={() => save(c)} onRemove={() => setSources((s) => s.filter((x) => x.id !== c.id))}
+                      requested={c.kind === "pack" ? requestOf(c.address) : undefined} holding={c.kind === "pack" && held(c.address)}
+                      onVerify={c.kind === "pack" && held(c.address) && packs.includes(c.address!) && !lockedFor("params.readTarget") ? () => void readOne(c.address!) : undefined}
+                      onDismiss={c.kind === "pack" && requestOf(c.address) && !held(c.address) ? () => setRequested(c.address!, null) : undefined} twin={c.kind === "pack" && !!c.read && !c.lockUnclear && c.link === linkNow() && cols.some((x) => x.kind === "stored" && x.address === c.address)} busy={lockedFor("params.reread")} onSave={() => save(c)} onRemove={() => setSources((s) => s.filter((x) => x.id !== c.id))}
                       onTakeNewer={c.newer ? () => { setSources((s) => takeNewer(s, c.id)); setStoredNote(null); } : undefined}
                       onConfirmPatch={c.kind === "pack" && c.path === "uart1" && !c.read?.patch && c.read?.bms_serial && installation && c.link === linkNow() ? () => void confirmPatch(c) : undefined}
                       onRevokePatch={c.kind === "pack" && installation && (c.read?.patch?.source === "flash" || c.read?.patch?.source === "user") ? () => void revokePatch(c) : undefined}
@@ -1003,7 +1041,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   );
 }
 
-function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPrevious, onConfirmPatch, onRevokePatch, onTakeNewer, onVerify }: {
+function ColumnHead({ c, twin, busy, requested, holding, onSave, onRemove, onRead, onEdit, onPrevious, onConfirmPatch, onRevokePatch, onTakeNewer, onVerify, onDismiss }: {
   c: Source; busy: boolean; onSave: () => void; onRemove: () => void;
   /** set when this pack can be read alone now (connected, on the bus, nothing else running) */
   onRead?: () => void;
@@ -1015,13 +1053,15 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
   onConfirmPatch?: () => void; onRevokePatch?: () => void;
   /** a stored column with a newer block noted since it was loaded: „Neuer Stand verfügbar“ takes it */
   onTakeNewer?: () => void;
-  /** a write whose read-back failed: „Erneut lesen und vergleichen“ (nothing is sent again) */
-  onVerify?: () => void;
+  /** a write whose read-back failed (`requested`); `holding`: on this connection and board, „Erneut lesen und
+   *  vergleichen“ (nothing is sent again); otherwise a note that can be dismissed */
+  requested?: Requested; holding?: boolean;
+  onVerify?: () => void; onDismiss?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const pending = c.kind === "pack" && !c.values && !c.error && !c.notRead;
   // a read of an earlier connection: its board at this address is not checked now
-  const before = c.kind === "pack" && !!c.read && c.link !== linkNow();
+  const before = c.kind === "pack" && (!!c.earlier || (!!c.read && c.link !== linkNow()));
   return (
     <th className="min-w-24 border-b border-l border-line bg-surface px-3 py-2 text-right align-bottom font-normal">
       <div className="flex items-center justify-end gap-1">
@@ -1076,10 +1116,12 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
         <button className="text-xs whitespace-nowrap text-charge underline" onClick={onTakeNewer}
           title={t("par.newerHint", { at: new Date(c.newer.at).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" }) })}>{t("par.newer")}</button>
       )}
-      {c.requested && (
-        <div className="flex flex-col items-end text-xs whitespace-nowrap text-discharge" title={t("pw.unverifiedHint")}>
-          {t("pw.unverified")}
+      {requested && (
+        <div className="flex flex-col items-end text-xs whitespace-nowrap text-discharge"
+          title={t(holding ? "pw.unverifiedHint" : requested.stale === "otherBoard" ? "pw.unverifiedOtherBoard" : "pw.unverifiedUnchecked")}>
+          {t(holding ? "pw.unverified" : "pw.unverifiedOld")}
           {onVerify && <button className="underline" onClick={onVerify}>{t("pw.verify")}</button>}
+          {onDismiss && <button className="underline" onClick={onDismiss}>{t("pw.dismiss")}</button>}
         </div>
       )}
       {c.stored?.unconfirmed && (

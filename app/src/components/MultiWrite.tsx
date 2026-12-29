@@ -57,7 +57,11 @@ export function MultiConfirm({ changes, packs, skipped, capacity, reading, onCon
   onConfirm: (retries: number) => void; onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const { fmt, pname, swLine } = useWriteTexts();
+  const { fmt, pname, swLine, line } = useWriteTexts();
+  // a target whose plan is not the source's change list (a value it has already, a bit it keeps): its own lines
+  const key = (c: Change) => (c.kind === "param" ? `p${c.index}` : `s${c.group}.${c.bit}`);
+  const own = new Set(changes.map(key));
+  const differs = (x: { changes: Change[]; kept: Change[] }) => x.kept.length > 0 || x.changes.length !== changes.length || x.changes.some((c) => !own.has(key(c)));
   // per run, starting at the default every time (no stored setting)
   const [retries, setRetries] = useState(RETRIES.initial);
   const list = (xs: number[]) => xs.map(no).join(", ");
@@ -69,12 +73,13 @@ export function MultiConfirm({ changes, packs, skipped, capacity, reading, onCon
           {c.kind === "param" ? `${pname(c.index)} → ${fmt(c.index, c.to)}` : swLine(c.group, c.bit, c.on)}
         </li>)}
       </ul>
-      {targets.some((x) => x.kept.length || x.changes.length !== changes.length) && (
-        <ul className="space-y-0.5 text-muted">
-          {targets.filter((x) => x.kept.length || x.changes.length !== changes.length).map((x) => (
+      {targets.some(differs) && (
+        <ul className="space-y-1 text-muted">
+          {targets.filter(differs).map((x) => (
             <li key={x.address}>
               {t("pw.multi.effective", { pack: no(x.address), count: x.changes.length })}
               {x.kept.length > 0 && ` · ${t("pw.multi.retained", { pack: no(x.address), list: x.kept.map((c) => (c.kind === "switch" ? swLine(c.group, c.bit, c.on) : "")).join(", ") })}`}
+              <ul className="list-disc pl-5 tabular-nums">{x.changes.map((c) => <li key={key(c)}>{line(c)}</li>)}</ul>
             </li>
           ))}
         </ul>

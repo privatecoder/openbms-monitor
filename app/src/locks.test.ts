@@ -270,6 +270,12 @@ describe("the rest: BMS history, notifications, capture, recording export", () =
     expect(s("notifications.field", { chosen: null, enabled: false })).toBe("locked:lock.noInstallation");
     expect(s("notifications.field", { loaded: false })).toBe("locked:lock.loading");
     expect(s("recording.system", { available: false })).toBe("locked:rec.systemUnavailable");
+    expect(s("recording.system", { available: true })).toBe("open");
+    expect(s("recording.system", { available: true, chosen: null })).toBe("locked:rec.targetNeedsInstallation");
+    // „Nur Master“ is not offered on a connection without master values; offline it stays open for the next one
+    expect(s("recording.systemOnly", { connected: true, available: false })).toBe("locked:rec.systemUnavailable");
+    expect(s("recording.systemOnly", { connected: false, available: false })).toBe("open");
+    expect(s("recording.systemOnly", { connected: true, available: true })).toBe("open");
   });
   it("capture and the recording's export/import", () => {
     expect(s("capture.toggle", { loaded: true })).toBe("open");
@@ -367,6 +373,8 @@ describe("the rest, all of it: navigation, offers, broker fields, parameter writ
     expect(s("params.write", {})).toBe("open");
     expect(s("params.write", { refused: true })).toBe("locked:lock.refused");
     expect(s("params.write", { held: true })).toBe("locked:lock.writeRunning");
+    expect(s("params.write", { unconfirmed: true })).toBe("locked:lock.unconfirmed");
+    expect(s("params.write", { reading: true })).toBe("locked:lock.reading");
     expect(s("pack.power", { loaded: false, available: true })).toBe("locked:lock.cutoffUnread");
     expect(s("pack.power", { loaded: true, available: true })).toBe("open");
     expect(s("pack.power", { available: false })).toBe("locked:lock.noStatus");

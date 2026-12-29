@@ -12,7 +12,9 @@ import { Button } from "./ui/button";
 import { useCurrent } from "./Calibration";
 import { confirmIdentity } from "../identity";
 
-type Note = { text: string; tone: "ok" | "warn" | "error"; unclear?: boolean } | null;
+/** `verify`: a write acknowledged without a read-back, the name sent and the read it was sent against; the next read of
+ *  the pack (a new one) settles the note. */
+type Note = { text: string; tone: "ok" | "warn" | "error"; unclear?: boolean; verify?: { name: string; against: Parameters | undefined } } | null;
 
 /** The device name of the chosen pack (bytes 159–168 of the parameter block): written with the block read fresh, only
  *  over RS485-1/2. `read`: the parameter column of this connection, its name is what the pack must still hold. */
@@ -37,6 +39,13 @@ export function NameLine({ address, usable, locked, onBusy, linkKey, read, pendi
   useEffect(() => { setInput(""); setNote(null); setAsk(null); }, [address, linkKey]);
   // a refusal left switches live meanwhile: a confirmation asked before must not send now
   useEffect(() => { if (pending) setAsk(null); }, [pending]);
+  // „Erneut lesen“ after an unconfirmed write: the new read says whether the name arrived
+  useEffect(() => {
+    const v = note?.verify;
+    if (!v || !read || read === v.against) return;
+    setNote(read.device_name === v.name ? { text: t("nmw.done"), tone: "ok" } : { text: t("nmw.mismatch", { name: read.device_name }), tone: "error" });
+    if (read.device_name === v.name) setInput("");
+  }, [read]); // eslint-disable-line react-hooks/exhaustive-deps
   if (address === null || !decideUi("pack.section", { source: null, chosen: null, address, connected: usable, offered: true }).visible) return null;
 
   const nf = new Intl.NumberFormat(i18n.language, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -65,7 +74,7 @@ export function NameLine({ address, usable, locked, onBusy, linkKey, read, pendi
         const back = r.read_back?.device_name;
         // the name the pack reports now: also the pack view's header
         if (back !== undefined) confirmIdentity(a, { name: back });
-        setNote(back === undefined ? { text: t("nmw.unread", { err: r.read_error ?? "" }), tone: "warn", unclear: true }
+        setNote(back === undefined ? { text: t("nmw.unread", { err: r.read_error ?? "" }), tone: "warn", unclear: true, verify: { name, against: read } }
           : back === name ? { text: t("nmw.done"), tone: "ok" }
           : { text: t("nmw.mismatch", { name: back }), tone: "error" });
         if (back === name) setInput("");
