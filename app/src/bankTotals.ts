@@ -22,14 +22,19 @@ export function bankTotals(live: Telemetry[], listed: number, s: SystemValues | 
   };
 }
 
-/** Whether the fresh packs are the bank the master's limits are for: every listed pack answered, and as many packs as
- *  the master polls (`expected`: its slave count + 1, when its profile tells) are listed. Without that count, their
- *  full capacities must add up to the master's total (within 3 %; a heuristic). A selection of one address under a
- *  master of several packs does not cover the bank, so their cell limits are not compared with the bank's. */
-export function coversBank(live: Telemetry[], listed: number, s: SystemValues, expected?: number | null): boolean {
-  if (!live.length || live.length < listed) return false;
-  if (expected != null) return listed >= expected;
+/** Whether the fresh packs (`live`, by address) are the bank the master's limits are for: every listed pack answered,
+ *  and when the master's profile tells its slave count (`expected` = count + 1) the listed and fresh addresses are
+ *  exactly the ones it polls, 00 and its slaves 01…N: an extra, a missing or a substituted address is not its bank.
+ *  Without that count, their full capacities must add up to the master's total (within 3 %; a heuristic). A selection
+ *  of one address under a master of several packs does not cover the bank, so their cell limits are not compared. */
+export function coversBank(live: { address: number; telemetry: Telemetry }[], listed: number[], s: SystemValues, expected?: number | null): boolean {
+  if (!live.length || listed.some((a) => !live.some((p) => p.address === a))) return false;
+  if (expected != null) {
+    const roster = Array.from({ length: expected }, (_, a) => a);
+    const same = (xs: number[]) => xs.length === roster.length && roster.every((a) => xs.includes(a));
+    return same(listed) && same(live.map((p) => p.address));
+  }
   if (!(s.total_capacity_ah > 0)) return false;
-  const sum = live.reduce((x, t) => x + t.full_capacity_ah, 0);
+  const sum = live.reduce((x, p) => x + p.telemetry.full_capacity_ah, 0);
   return Math.abs(sum - s.total_capacity_ah) <= s.total_capacity_ah * 0.03;
 }
