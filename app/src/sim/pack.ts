@@ -54,7 +54,8 @@ export class SimPack {
     this.battery = s.battery === undefined ? `SIM-BAT-${String(s.address + 1).padStart(4, "0")}` : real(s.battery);
     this.placeholder = { bms: s.bms === "placeholder", battery: s.battery === "placeholder" };
     const preset = typeof s.params === "string" ? s.params : "default";
-    const values = DEMO_PARAMS.map((v, i) => PRESET_RAWS[preset]?.[i] ?? v);
+    // P14 (pack overvoltage protection) at 57.6 V: the preview's 56.0 V would leave no full detection threshold valid
+    const values = DEMO_PARAMS.map((v, i) => PRESET_RAWS[preset]?.[i] ?? (i === 14 ? 57.6 : v));
     this.raws = values.map((v, i) => toRaw(i, v));
     if (s.params && typeof s.params === "object") for (const [i, raw] of Object.entries(s.params)) if (raw !== undefined) this.raws[Number(i)] = raw;
     this.switches = [...SWITCHES];

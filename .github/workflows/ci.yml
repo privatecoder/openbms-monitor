@@ -40,13 +40,29 @@ jobs:
         run: npm run build
       # the simulated bank (app/src/sim/) is dev-server only: its marker must not reach the production bundle
       - name: No simulator in the bundle
-        run: "! grep -rq OPENBMS_SIM_BUNDLE app/dist"
+        run: sh tools/check_sim_bundle.sh
       - name: Type check
         working-directory: app
         run: npx tsc --noEmit -p .
       - name: Frontend tests
         working-directory: app
         run: npx vitest run
+      - name: Walkthrough harness type check
+        working-directory: app
+        run: npx tsc --noEmit -p e2e
+      # the simulated bank's walkthroughs in DE and EN, in the runner's Google Chrome (no browser download)
+      - name: Walkthroughs (simulated bank)
+        working-directory: app
+        env:
+          CI: "1"
+        run: npx playwright test -c e2e/playwright.config.ts --reporter=line
+      - name: Walkthrough shots on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-out
+          path: app/e2e-out/
+          if-no-files-found: ignore
       # includes the_ui_catalog_is_current: app/src/generated/access.json must match access.rs
       - name: Rust tests
         run: cargo test --workspace
