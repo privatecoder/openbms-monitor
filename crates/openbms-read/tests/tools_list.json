@@ -546,11 +546,12 @@
             "type": "string"
           },
           "compare_to": {
-            "description": "Another snapshot id",
-            "type": "integer"
+            "description": "Another snapshot reference",
+            "type": "string"
           },
           "id": {
-            "type": "integer"
+            "description": "Opaque snapshot reference from parameter_snapshots or installation_overview in this server process and scope",
+            "type": "string"
           },
           "installation": {
             "description": "Installation id from list_installations",

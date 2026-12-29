@@ -5,7 +5,7 @@
 
 use crate::bundle::{self, Manifest, Writer, BMS_HISTORY, EVENTS, INSTALLATION, MANIFEST, RECORDING};
 use crate::history::{self, History};
-use crate::maint_store::{BmsRecordData, ImportInto, ImportRow, InstallationData, LogPlan, Store};
+use crate::maint_store::{BmsRecordData, ImportInto, ImportRow, InstallationData, ImportPlan, Store};
 use std::io::{BufRead, Write};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -151,11 +151,6 @@ pub struct Preview {
     /// this export id was imported before (completed) or is unfinished (target)
     pub completed: Option<i64>,
     pub open_into: Option<Named>,
-}
-
-/// The installation id an unpacked bundle carries (the id an import into a new installation reuses).
-pub fn bundle_installation(imports: &Path, export_id: &str) -> Result<String, String> {
-    Ok(read_data(&bundle::unpack_dir(imports, export_id)?)?.id)
 }
 
 fn read_data(dir: &Path) -> Result<InstallationData, String> {
@@ -317,7 +312,7 @@ pub struct Applied {
 
 /// Write an inspected import (folder `imports/<export_id>`): store, recording, log files, each step once; then the
 /// import counts as completed and its folder goes. A resume uses the stored target, `into` is ignored then.
-pub fn apply(store: &Shared<Option<Store>>, history: &Shared<History>, imports: &Path, logs_dir: &Path, export_id: &str, into: &ImportInto) -> Result<Applied, String> {
+pub fn apply(store: &Shared<Option<Store>>, history: &Shared<History>, imports: &Path, logs_dir: &Path, export_id: &str, into: &ImportInto, access: (&crate::ai_access::Held, &crate::ai_live::Cache)) -> Result<Applied, String> {
     if let Some(r) = store_do(store, |s| s.import_row(export_id))? {
         if r.completed.is_some() {
             if let Ok(dir) = bundle::unpack_dir(imports, export_id) {
@@ -347,7 +342,12 @@ pub fn apply(store: &Shared<Option<Store>>, history: &Shared<History>, imports: 
         if bundle::safe_name(n) && p.is_file() { bundle::file_sha256(&p).ok() } else { None }
     };
     let now = history::now_ms();
-    let mut state = store_do(store, |s| s.import_maint(&data, export_id, &sha, into, &LogPlan { bundle_hash: &bundle_hash, disk: &disk }, now))?;
+    let (policy, cache) = access;
+    let before_create = |id: &str| policy.revoke(id).map_err(|_| "ai-access-unsaved".to_string());
+    let plan = ImportPlan { before_create: &before_create, bundle_hash: &bundle_hash, disk: &disk };
+    let mut state = store_do(store, |s| s.import_maint(&data, export_id, &sha, into, &plan, now))?;
+    // The store is committed. A later recording or log failure leaves a resumable installation.
+    policy.positions_changed(cache);
     let (mut rows, mut events) = (0, 0);
     if !state.recording {
         let values = m.files.contains_key(RECORDING).then(|| dir.join(RECORDING));
@@ -421,6 +421,11 @@ mod tests {
         Env { logs: dir.join("logs"), imports: dir.join("imports"), store, history: Arc::new(Mutex::new(h)), dir }
     }
 
+    fn apply(store: &Shared<Option<Store>>, history: &Shared<History>, imports: &Path, logs_dir: &Path, export_id: &str, into: &ImportInto) -> Result<Applied, String> {
+        let lock = crate::ai_access::hold_dir(imports.parent().unwrap()).unwrap();
+        super::apply(store, history, imports, logs_dir, export_id, into, (&lock, &Default::default()))
+    }
+
     fn seeded(e: &Env) -> String {
         let id = store_do(&e.store, |s| {
             let i = s.create_installation("Bank", None, vec!["serial:/dev/x".into()])?;
@@ -433,6 +438,32 @@ mod tests {
         .unwrap();
         std::fs::write(e.logs.join("f_pack0.log"), b"flash log").unwrap();
         id
+    }
+
+    #[test]
+    fn actual_import_target_loses_its_grant_before_insert_and_labels_change_before_log_failure() {
+        use openbms_read::policy::{Policy, Scope};
+        let a = env("grant-source");
+        let id = seeded(&a);
+        let zip = a.dir.join("out.zip");
+        export(&a.store, None, &a.logs, &id, &zip, false, 1000).unwrap();
+        let b = env("grant-target");
+        let p = inspect(&b.store, &b.imports, &zip).unwrap();
+        let lock = crate::ai_access::hold_dir(&b.dir).unwrap();
+        let cache = crate::ai_live::Cache::default();
+        cache.begin(1, Some("other".into()), Some(1));
+        let blocked = b.dir.join("file-not-log-dir");
+        std::fs::write(&blocked, b"").unwrap();
+        let import = || super::apply(&b.store, &b.history, &b.imports, &blocked, &p.export_id, &ImportInto::New { copy: false }, (&lock, &cache));
+        std::fs::write(b.dir.join(openbms_read::schema::POLICY_FILE), b"invalid").unwrap();
+        assert_eq!(import().unwrap_err(), "ai-access-unsaved");
+        assert!(store_do(&b.store, |s| s.installation(&id)).is_err());
+        let policy = Policy { enabled: true, scope: Scope::Only { installations: [id.clone()].into() }, ..Policy::default() };
+        crate::ai_access::write(&lock, &b.dir, &policy).unwrap();
+        assert!(import().is_err());
+        assert!(store_do(&b.store, |s| s.installation(&id)).is_ok());
+        assert!(!crate::ai_access::current(&b.dir).scope.allows(&id));
+        assert_eq!(cache.copy().label, None);
     }
 
     #[test]
@@ -563,7 +594,7 @@ mod tests {
         let data = read_data(&dir).unwrap();
         let m = bundle::recheck(&dir).unwrap();
         let bh: BTreeMap<String, String> = m.files.iter().filter_map(|(n, f)| Some((n.strip_prefix("logs/")?.to_string(), f.sha256.clone()))).collect();
-        store_do(&b.store, |s| s.import_maint(&data, &p.export_id, &manifest_sha(&dir).unwrap(), &ImportInto::New { copy: false }, &LogPlan { bundle_hash: &bh, disk: &|_| None }, 5))
+        store_do(&b.store, |s| s.import_maint(&data, &p.export_id, &manifest_sha(&dir).unwrap(), &ImportInto::New { copy: false }, &ImportPlan { before_create: &|_| Ok(()), bundle_hash: &bh, disk: &|_| None }, 5))
             .unwrap();
         assert_eq!(open_imports(&b.store).unwrap().len(), 1);
         // resumed with another choice: the stored target wins
@@ -599,7 +630,7 @@ mod tests {
         let p = inspect(&b.store, &b.imports, &zip).unwrap();
         let dir = b.imports.join(&p.export_id);
         let data = read_data(&dir).unwrap();
-        store_do(&b.store, |s| s.import_maint(&data, &p.export_id, &manifest_sha(&dir).unwrap(), &ImportInto::New { copy: false }, &LogPlan { bundle_hash: &BTreeMap::from([("f_pack0.log".to_string(), "x".to_string())]), disk: &|_| None }, 5)).unwrap();
+        store_do(&b.store, |s| s.import_maint(&data, &p.export_id, &manifest_sha(&dir).unwrap(), &ImportInto::New { copy: false }, &ImportPlan { before_create: &|_| Ok(()), bundle_hash: &BTreeMap::from([("f_pack0.log".to_string(), "x".to_string())]), disk: &|_| None }, 5)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(apply(&b.store, &b.history, &b.imports, &b.logs, &p.export_id, &ImportInto::Same).unwrap_err().starts_with("bundle-missing"));
         assert_eq!(store_do(&b.store, |s| s.delete_installation(&id)).unwrap_err(), "installation-busy");

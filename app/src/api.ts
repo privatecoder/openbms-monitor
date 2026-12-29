@@ -726,7 +726,7 @@ const tauriApi = {
   revealParameters: (path: string | null) => invoke<void>("reveal_parameters", { path }),
   appInfo: () => invoke<AppInfo>("app_info"),
   aiAccess: () => invoke<AiAccessView>("ai_access"),
-  setAiAccess: (policy: AiPolicy) => invoke<AiAccessView>("set_ai_access", { policy }),
+  setAiAccess: (policy: AiPolicy, expected: AiPolicy) => invoke<AiAccessView>("set_ai_access", { policy, expected }),
   aiAccessCheck: () => invoke<AiCheck>("ai_access_check"),
   storageOverview: () => invoke<StorageOverview>("storage_overview"),
   /** one installation, or all with null; backup: a folder outside the data folder for the ZIPs first. Errors

@@ -142,8 +142,7 @@ pub(crate) fn new_link(state: &AppState, installation: Option<String>) {
     }
 }
 
-/// The live bank verdict of link `gen` for its polling set (`bank::live_verdict`), set in the cache; called on every
-/// identity transition and polling-set change. The locks are taken one after the other, never nested.
+/// Publish the verdict on identity and roster changes. Lock order is bank, then cache.
 pub(crate) fn ai_live_refresh(state: &AppState, gen: u64) {
     bank::refresh_live(state, gen);
 }
@@ -1420,7 +1419,8 @@ pub fn run() {
                 Err(e) => eprintln!("maintenance: {e}"),
             }
             // the MCP server's live endpoint, while AI access is on
-            ai_access::policy_changed(app.handle());
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || ai_access::policy_changed(&handle));
             Ok(())
         })
         .on_window_event(|window, event| {

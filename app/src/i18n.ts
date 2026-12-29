@@ -57,6 +57,8 @@ const resources = {
           result: { data_root: "Datenordner", history: "Aufzeichnung", maintenance: "Anlagendaten", discover: "MCP-Antwort", guide: "Werkzeugaufruf", live: "Live-Werte" },
           code: { ok: "in Ordnung", found: "gefunden", missing: "fehlt", failed: "fehlgeschlagen", no_recording: "keine Aufzeichnung", no_data: "keine Daten", not_enabled: "Zugriff aus", app_not_running: "nicht erreichbar", layout_older: "App einmal starten", layout_newer: "KI-Programm neu starten", layout_unknown: "unbekanntes Format", busy: "App schreibt gerade", restart_required: "KI-Programm neu starten", no_answer: "keine Antwort" },
           saveFailed: "Nicht gespeichert: {{err}}",
+          changed: "Die Freigabe wurde inzwischen geändert. Die Einstellungen werden neu geladen. Bitte erneut prüfen.",
+          unreadable: "Die gespeicherte Freigabe konnte nicht gelesen werden. Datenordner und App-Version prüfen.",
           checkedPolicy: "Geprüft mit: Zugriff {{on}}", on: "an", off: "aus",
         },
         update: {
@@ -1679,6 +1681,8 @@ const resources = {
           result: { data_root: "Data folder", history: "Recording", maintenance: "Installation data", discover: "MCP answer", guide: "Tool call", live: "Live values" },
           code: { ok: "fine", found: "found", missing: "missing", failed: "failed", no_recording: "no recording", no_data: "no data", not_enabled: "access off", app_not_running: "not reachable", layout_older: "start the app once", layout_newer: "restart the AI program", layout_unknown: "unknown format", busy: "the app is writing", restart_required: "restart the AI program", no_answer: "no answer" },
           saveFailed: "Not saved: {{err}}",
+          changed: "Access changed elsewhere. The settings are reloading. Review them before trying again.",
+          unreadable: "The stored access settings could not be read. Check the data folder and app version.",
           checkedPolicy: "Checked with: access {{on}}", on: "on", off: "off",
         },
         update: {

@@ -110,6 +110,16 @@ pub struct DayPage {
     pub packs: Vec<u8>,
 }
 
+/// Page one and a continuation must accept exactly the same timestamp range.
+pub fn day_bounds(from: i64, to: i64) -> Res<()> {
+    for (field, t) in [("from", from), ("to", to)] {
+        if !(0..=7_258_118_400_000).contains(&t) {
+            return Err(Fail::arg(field));
+        }
+    }
+    Ok(())
+}
+
 impl DayPage {
     pub fn key(&self) -> Vec<i64> {
         let mut k = vec![self.from, self.to, self.day, self.pack_off as i64];
@@ -124,8 +134,7 @@ impl DayPage {
         let bad = || Fail::arg("cursor");
         let (from, to, day, off) = (c.key[0], c.key[1], c.key[2], c.key[3]);
         // plausible times only (1970 … 2200), then a span that cannot overflow
-        let t_ok = |t: i64| (0..=7_258_118_400_000).contains(&t);
-        if !t_ok(from) || !t_ok(to) || to <= from || to.checked_sub(from).is_none_or(|s| s > max_span) {
+        if day_bounds(from, to).is_err() || to <= from || to.checked_sub(from).is_none_or(|s| s > max_span) {
             return Err(bad());
         }
         let packs: Vec<u8> = c.key[4..].iter().map(|p| u8::try_from(*p).ok().filter(|p| *p <= openbms_proto::address::DIP_MAX)).collect::<Option<_>>().ok_or_else(bad)?;

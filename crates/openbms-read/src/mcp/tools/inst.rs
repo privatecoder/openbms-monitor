@@ -30,10 +30,20 @@ pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
     let mut items = vec![];
     {
         let m = ctx.maint()?;
+        // Charge the maintenance portion before retaining it. Recording fields can only add to it.
+        let mut budget = Budget::new(256);
         for i in ctx.in_scope(&m)?.into_iter().filter(|i| archived || !i.archived) {
+            m.deadline.check()?;
             let types: Value = store::cell_types(&m.conn, &i.id)?.into_iter().map(|(a, t)| (a.to_string(), json!(cells::type_label(&t, &bundled, &user)))).collect::<serde_json::Map<_, _>>().into();
             let (groups, pairs) = layout_json(&m, &i.id)?;
-            items.push((i, types, groups, pairs));
+            let item = json!({
+                "id": i.id, "label": sanitize::installation_label(i.n), "archived": i.archived,
+                "cell_types": types, "groups": groups, "pairs": pairs,
+            });
+            if !budget.take(&item) {
+                return Err(Fail::new(Code::RangeTooLarge, 79));
+            }
+            items.push((i.id, item));
         }
     }
     let history = match ctx.history() {
@@ -44,21 +54,19 @@ pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
     let mut out = vec![];
     let mut ids = vec![];
     let mut budget = Budget::new(256);
-    for (i, types, groups, pairs) in items {
+    for (id, mut item) in items {
         let (packs, first, last) = match &history {
             Some(h) => {
-                let packs = crate::query::series::site_packs(&h.conn, &i.id).map_err(|e| h.fail_of(&e))?;
-                let (f, l): (Option<i64>, Option<i64>) = h.conn.query_row("SELECT MIN(first), MAX(last) FROM sessions WHERE site = ?1", [&i.id], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?;
+                let packs = crate::query::series::site_packs(&h.conn, &id).map_err(|e| h.fail_of(&e))?;
+                let (f, l): (Option<i64>, Option<i64>) = h.conn.query_row("SELECT MIN(first), MAX(last) FROM sessions WHERE site = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?;
                 (packs, f, l)
             }
             None => (vec![], None, None),
         };
-        ids.push(i.id.clone());
-        let item = json!({
-            "id": i.id, "label": sanitize::installation_label(i.n), "archived": i.archived, "packs": packs,
-            "recording_first_t": out::t_opt(first), "recording_last_t": out::t_opt(last),
-            "cell_types": types, "groups": groups, "pairs": pairs,
-        });
+        ids.push(id);
+        item["packs"] = json!(packs);
+        item["recording_first_t"] = out::t_opt(first);
+        item["recording_last_t"] = out::t_opt(last);
         // charged per item: stop as soon as the answer cannot fit (no paging for this list)
         if !budget.take(&item) {
             return Err(Fail::new(Code::RangeTooLarge, 79));
@@ -74,6 +82,18 @@ fn retention(h: &crate::db::ReadTxn) -> Res<Value> {
     let raw: Option<String> = h.conn.query_row("SELECT value FROM meta WHERE key = 'settings'", [], |r| r.get(0)).optional().or_fail()?;
     let s: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
     Ok(json!({ "enabled": s["enabled"].as_bool().unwrap_or(false), "keep_full_days": s["keep_full_days"].as_u64(), "keep_minutes_days": s["keep_minutes_days"].as_u64(), "interval_s": s["interval_s"].as_u64() }))
+}
+
+// Snapshot references use the cursor envelope under a distinct tool name. Global row numbers
+// never leave the process, and a reference cannot be moved to another owner or scope.
+fn snapshot_ref(ctx: &Ctx, inst: &str, id: i64) -> String {
+    Cursor { tool: "parameter_snapshot".into(), inst: inst.into(), scope: ctx.policy.scope_tag(), filter: 0, key: vec![id], hwm: 0 }.encode()
+}
+
+fn referenced(ctx: &Ctx, db: &rusqlite::Connection, owner: &str, token: &str) -> Res<store::Snap> {
+    let missing = || Fail::new(Code::NotFound, 71);
+    let c = Cursor::resume(Some(token), "parameter_snapshot", owner, ctx.policy.scope_tag(), 0, 1..=1).ok().flatten().ok_or_else(missing)?;
+    store::snapshot(db, owner, c.key[0])?.ok_or_else(missing)
 }
 
 pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -99,7 +119,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
                         "first_seen_t": out::t(b.first_seen), "last_seen_t": out::t(b.last_seen) })
                 })
                 .collect();
-            let snap = latest.iter().find(|s| s.address == a).map(|s| json!({ "id": s.id, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) }));
+            let snap = latest.iter().find(|s| s.address == a).map(|s| json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) }));
             let log = store::last_log(&m.conn, &inst.id, a)?.map(|l| {
                 json!({ "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS), "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS), "t": out::t(l.at) })
             });
@@ -147,38 +167,41 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
     let shown: Vec<(i64, bool)> = store::latest_per_place(&m.conn, &inst.id, &boards)?.into_iter().map(|(s, f)| (s.id, f)).collect();
     let mut items = vec![];
     let mut next = None;
+    let mut budget = Budget::new(2304);
     for (i, s) in rows.iter().enumerate() {
-        if i == limit {
+        m.deadline.check()?;
+        let current = boards.iter().find(|b| b.address == s.address && b.current);
+        let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
+        let item = json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
+            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?, "switches_unconfirmed": unconfirmed });
+        if i == limit || !budget.take(&item) {
+            if i == 0 {
+                return Err(Fail::new(Code::RangeTooLarge, 86));
+            }
             next = Some(Cursor { tool: "parameter_snapshots".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![rows[i - 1].at, rows[i - 1].id], hwm }.encode());
             break;
         }
-        let current = boards.iter().find(|b| b.address == s.address && b.current);
-        let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
-        items.push(json!({ "id": s.id, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
-            "board": store::board_of(s.bms_serial.as_deref(), current), "switches_unconfirmed": unconfirmed }));
+        items.push(item);
     }
     Ok(Out { value: json!({ "snapshots": items, "cursor": next }), insts: vec![inst.id], live: false })
 }
 
 /// One block decoded; `compare_to` another (both owners in scope).
 pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
-    let id = args.get("id").and_then(Value::as_i64).ok_or(Fail::arg("id"))?;
+    let id = crate::mcp::ctx::opt_str(args, "id")?.ok_or(Fail::arg("id"))?;
     let inst_id = str_arg(args, "installation")?;
-    let compare = match args.get("compare_to") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_i64().ok_or(Fail::arg("compare_to"))?),
-    };
+    let compare = crate::mcp::ctx::opt_str(args, "compare_to")?;
     let compare_inst = crate::mcp::ctx::opt_str(args, "compare_installation")?.unwrap_or(inst_id);
     let m = ctx.maint()?;
     // both owners first: an excluded one is refused before anything about its blocks is looked at
     let inst = ctx.resolve(&m, inst_id)?;
     let other_inst = compare.map(|_| ctx.resolve(&m, compare_inst)).transpose()?;
-    let snap = store::snapshot(&m.conn, &inst.id, id)?.ok_or(Fail::new(Code::NotFound, 71))?;
+    let snap = referenced(ctx, &m.conn, &inst.id, id)?;
     let mut insts = vec![inst.id.clone()];
     let other = match (compare, &other_inst) {
         (Some(cid), Some(o)) => {
             insts.push(o.id.clone());
-            Some(store::snapshot(&m.conn, &o.id, cid)?.ok_or(Fail::new(Code::NotFound, 72))?)
+            Some(referenced(ctx, &m.conn, &o.id, cid)?)
         }
         _ => None,
     };
@@ -226,9 +249,9 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
             switches.push(v);
         }
     }
-    let head = |s: &store::Snap| json!({ "id": s.id, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) });
+    let head = |s: &store::Snap, token: &str| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) });
     Ok(Out {
-        value: json!({ "snapshot": head(&snap), "compare_to": other.as_ref().map(head), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
+        value: json!({ "snapshot": head(&snap, id), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
             "note": "Group0 bits 3..7 depend on the firmware the block was read under; no name is given for them." }),
         insts,
         live: false,
@@ -257,7 +280,7 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
             Ok(r) => {
                 let t = &r.time;
                 let valid = (2000..=2099).contains(&t.year) && (1..=12).contains(&t.month) && (1..=31).contains(&t.day) && t.hour < 24 && t.minute < 60 && t.second < 60;
-                json!({ "id": rid, "read_t": out::t(*read_at),
+                json!({ "read_t": out::t(*read_at),
                     "clock": { "y": t.year, "m": t.month, "d": t.day, "h": t.hour, "mi": t.minute, "s": t.second }, "clock_valid": valid,
                     "events": r.alarms.iter().map(|a| catalog::alarm_key(&a.id)).collect::<Vec<_>>(),
                     "system_status": r.system_status,
@@ -267,7 +290,7 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
                     "temps_c": r.cell_temperatures.iter().map(|v| out::f(Some(*v), 1)).collect::<Vec<_>>(),
                     "ambient_c": out::f(Some(r.ambient_temperature), 1), "mosfet_c": out::f(Some(r.power_temperature), 1), "port_voltage_v": out::f(Some(r.port_voltage), 3) })
             }
-            Err(_) => json!({ "id": rid, "read_t": out::t(*read_at), "undecodable": true }),
+            Err(_) => json!({ "read_t": out::t(*read_at), "undecodable": true }),
         };
         if i == limit || !budget.take(&item) {
             if items.is_empty() {

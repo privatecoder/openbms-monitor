@@ -19,6 +19,7 @@ pub struct Cache {
     gen: RwLock<Generation>,
     /// counts `relabel` calls: a lookup started before one is not stored
     labels: std::sync::atomic::AtomicU64,
+    label_stamp: Mutex<Option<std::time::SystemTime>>,
 }
 
 impl Cache {
@@ -61,6 +62,17 @@ impl Cache {
         if let Ok(mut g) = self.gen.write() {
             g.label = None;
             g.labelled = false;
+        }
+    }
+
+    /// Other GUI processes can also change the order. The endpoint only needs file metadata,
+    /// never a database connection. A later poll fills the new label in as usual.
+    pub(crate) fn sync_labels(&self, data: &std::path::Path) {
+        let stamp = std::fs::metadata(data.join(crate::ai_access::LOCK_FILE)).and_then(|m| m.modified()).ok();
+        let mut last = self.label_stamp.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != stamp {
+            *last = stamp;
+            self.relabel();
         }
     }
 
@@ -115,7 +127,7 @@ impl Cache {
             return;
         }
         g.source_kind = Some(kind);
-        if !g.packs.contains_key(&address) {
+        if g.roster.is_empty() && !g.packs.contains_key(&address) {
             // a pack the verdict did not cover yet (a feed): the verdict must be computed again
             g.rev += 1;
             g.bank = Bank::Unconfirmed;
@@ -188,26 +200,26 @@ static SERVER: Mutex<Option<Running>> = Mutex::new(None);
 const MAX_CLIENTS: usize = 4;
 const MAX_PER_SECOND: usize = 4;
 
-/// Serve while `on`, stop otherwise (`ai_access::policy_changed` decides from the policy file in `data`).
-pub fn serve_while(on: bool, cache: Arc<Cache>, data: PathBuf) {
+/// Reconcile under the same lock as start/stop so concurrent checks cannot apply an older policy.
+pub fn serve_while(cache: Arc<Cache>, data: PathBuf) {
     let mut s = SERVER.lock().unwrap_or_else(|e| e.into_inner());
-    // a listener that ended by itself is no listener: it is cleared and started again while access is on
-    if s.as_ref().is_some_and(|r| !r.alive()) {
-        if let Some(r) = s.take() {
+    let on = crate::ai_access::current(&data).enabled;
+    cache.sync_labels(&data);
+    reconcile(&mut s, on, Running::alive, stop, || start(cache, data, openbms_read::live::endpoint_dir()));
+}
+
+/// Used on Check too, so a failed instance creation does not require another settings change.
+fn reconcile<T>(slot: &mut Option<T>, on: bool, alive: impl FnOnce(&T) -> bool, stop: impl FnOnce(T), start: impl FnOnce() -> Result<T, String>) {
+    if slot.as_ref().is_some_and(|r| !on || !alive(r)) {
+        if let Some(r) = slot.take() {
             stop(r);
         }
     }
-    match (on, s.is_some()) {
-        (true, false) => match start(cache, data, openbms_read::live::endpoint_dir()) {
-            Ok(r) => *s = Some(r),
+    if on && slot.is_none() {
+        match start() {
+            Ok(r) => *slot = Some(r),
             Err(e) => eprintln!("ai live: not serving ({e})"),
-        },
-        (false, true) => {
-            if let Some(r) = s.take() {
-                stop(r);
-            }
         }
-        _ => {}
     }
 }
 
@@ -367,6 +379,7 @@ fn pipe_loop(mut pending: usize, cache: Arc<Cache>, data: PathBuf, stop: Arc<std
             unsafe { CloseHandle(h) };
             return;
         }
+        let read_until = Instant::now() + std::time::Duration::from_secs(1);
         // the next instance before this one is served, so one is always pending
         let next = match pipe_instance(false) {
             Ok(n) => n as usize,
@@ -390,7 +403,7 @@ fn pipe_loop(mut pending: usize, cache: Arc<Cache>, data: PathBuf, stop: Arc<std
             let file = unsafe { std::fs::File::from_raw_handle(h) };
             let (cache, data, active, recent) = (cache.clone(), data.clone(), active.clone(), recent.clone());
             std::thread::spawn(move || {
-                serve_pipe(file, &cache, &data, &recent);
+                serve_pipe(file, &cache, &data, &recent, read_until);
                 active.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -417,44 +430,52 @@ pub(crate) fn cancel_and_join(worker: std::thread::JoinHandle<()>, abort: &std::
 /// 2 s more. Pipe I/O has no timeouts: the supervisor cancels the worker's I/O when a phase runs out, and the worker
 /// starts no I/O once aborted (a request completed after its second is not answered).
 #[cfg(windows)]
-fn serve_pipe(file: std::fs::File, cache: &Arc<Cache>, data: &std::path::Path, recent: &Arc<Mutex<std::collections::VecDeque<Instant>>>) {
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+fn serve_pipe(file: std::fs::File, cache: &Arc<Cache>, data: &std::path::Path, recent: &Arc<Mutex<std::collections::VecDeque<Instant>>>, read_until: Instant) {
+    use std::sync::atomic::AtomicBool;
     let (cache, data, recent) = (cache.clone(), data.to_path_buf(), recent.clone());
     let abort = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    let (tx, rx) = std::sync::mpsc::channel::<Instant>();
     let stop = abort.clone();
     let worker = std::thread::spawn(move || {
-        let mut f = file;
-        let mut buf = vec![];
-        let mut chunk = [0u8; 64];
-        while !buf.contains(&b'\n') && buf.len() <= openbms_read::live::MAX_REQUEST {
-            if stop.load(Ordering::SeqCst) {
-                return;
-            }
-            match f.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        }
-        if stop.load(Ordering::SeqCst) || buf.strip_suffix(b"\n").unwrap_or(&buf) != openbms_read::live::REQUEST.as_bytes() {
+        pipe_exchange(file, read_until, &stop, |write_until| {
+            let _ = tx.send(write_until);
+            if rate_full(&recent) { "{\"error\":\"busy\"}".to_string() } else { response(&cache, &data) }
+        });
+    });
+    // The channel closes when the worker exits. The worker supplies the absolute end of
+    // the write phase, so a late supervisor never grants another two seconds.
+    if let Ok(end) = rx.recv_timeout(read_until.saturating_duration_since(Instant::now())) {
+        let _ = rx.recv_timeout(end.saturating_duration_since(Instant::now()));
+    }
+    cancel_and_join(worker, &abort);
+}
+
+/// The worker checks the same absolute phase ends even when the supervisor has not run.
+#[cfg(any(windows, test))]
+fn pipe_exchange(mut f: impl std::io::Read + std::io::Write, read_until: Instant, abort: &std::sync::atomic::AtomicBool, body: impl FnOnce(Instant) -> String) {
+    let open = |end: Instant| !abort.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end;
+    let mut buf = vec![];
+    let mut chunk = [0u8; 64];
+    while !buf.contains(&b'\n') && buf.len() <= openbms_read::live::MAX_REQUEST {
+        if !open(read_until) {
             return;
         }
-        let _ = tx.send(1);
-        let body = if rate_full(&recent) { "{\"error\":\"busy\"}".to_string() } else { response(&cache, &data) };
-        if !stop.load(Ordering::SeqCst) {
-            let _ = f.write_all(body.as_bytes());
+        match f.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
-        let _ = tx.send(2);
-    });
-    let phase = |limit: Duration| rx.recv_timeout(limit).is_ok();
-    // the request within 1 s, then the answer within 2 s; a worker that ended early ends the wait at once
-    let ok = phase(Duration::from_secs(1)) && phase(Duration::from_secs(2));
-    if ok {
-        let _ = worker.join();
-    } else {
-        cancel_and_join(worker, &abort);
+    }
+    if !open(read_until) || buf.strip_suffix(b"\n") != Some(openbms_read::live::REQUEST.as_bytes()) {
+        return;
+    }
+    let write_until = Instant::now() + std::time::Duration::from_secs(2);
+    let response = body(write_until);
+    let mut rest = response.as_bytes();
+    while !rest.is_empty() && open(write_until) {
+        match f.write(rest) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => rest = &rest[n..],
+        }
     }
 }
 
@@ -566,6 +587,7 @@ pub fn response(cache: &Cache, data: &std::path::Path) -> String {
     let root = openbms_read::db::DataRoot::at(data);
     let off = || "{\"error\":\"not_enabled\"}".to_string();
     let Ok(p) = openbms_read::policy::load(root.as_ref()) else { return off() };
+    cache.sync_labels(data);
     let g = cache.copy();
     let body = openbms_read::live::snapshot(&g, &p, Instant::now()).to_string();
     // the policy read again before sending: switched off or narrowed meanwhile, the snapshot is built again under it
@@ -622,6 +644,68 @@ mod tests {
         let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         for word in [concat!("App", "State"), concat!("crate::", "control"), concat!("crate::", "bms_memory"), concat!("crate::", "firmware"), concat!("crate::", "ccl"), concat!("crate::", "maint"), concat!("crate::", "history"), concat!("with_", "conn")] {
             assert!(!code.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn check_replaces_an_exited_listener_and_retries_a_failed_start() {
+        let mut slot = Some(false);
+        reconcile(&mut slot, true, |r| *r, |r| assert!(!r), || Err("instance unavailable".into()));
+        assert!(slot.is_none());
+        reconcile(&mut slot, true, |r| *r, |_| unreachable!(), || Ok(true));
+        assert_eq!(slot, Some(true));
+    }
+
+    #[test]
+    fn pipe_worker_refuses_a_late_request_without_supervisor_intervention() {
+        struct SlowRequest;
+        impl std::io::Read for SlowRequest {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(10));
+                let line = format!("{}\n", openbms_read::live::REQUEST);
+                buf[..line.len()].copy_from_slice(line.as_bytes());
+                Ok(line.len())
+            }
+        }
+        impl std::io::Write for SlowRequest {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { panic!("late write") }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        pipe_exchange(SlowRequest, Instant::now() + Duration::from_millis(3), &Default::default(), |_| panic!("late response"));
+    }
+
+    #[test]
+    fn another_process_changing_positions_invalidates_the_cached_label() {
+        let dir = openbms_read::fixture::temp_dir("live-positions");
+        let c = Cache::default();
+        let stamp = dir.join(crate::ai_access::LOCK_FILE);
+        let lock = std::fs::File::create_new(stamp).unwrap();
+        lock.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(10)).unwrap();
+        drop(lock);
+        c.sync_labels(&dir);
+        c.begin(1, Some("b".into()), Some(2));
+        let other = crate::ai_access::hold_dir(&dir).unwrap();
+        other.positions_changed(&Cache::default());
+        drop(other);
+        c.sync_labels(&dir);
+        assert_eq!(c.copy().label, None);
+        assert!(c.needs_label(1).is_some());
+    }
+
+    #[test]
+    fn first_poll_of_a_rostered_pack_keeps_the_verdict_even_if_silent() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), None);
+        let policy = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        for bank in [Bank::Confirmed, Bank::Unverifiable, Bank::Foreign] {
+            let poll = c.roster(1, &[0, 1]);
+            let (_, rev) = c.packs_of(1).unwrap();
+            c.set_bank(1, rev, bank);
+            c.pack(1, Some(poll), "can", 0, Some(&telemetry(1.0)), None, None, Instant::now());
+            c.pack(1, Some(poll), "can", 1, None, None, None, Instant::now());
+            let g = c.copy();
+            assert_eq!((g.bank, g.rev), (bank, rev));
+            assert_eq!(openbms_read::live::snapshot(&g, &policy, Instant::now())["live"] == "ok", bank != Bank::Foreign);
         }
     }
 

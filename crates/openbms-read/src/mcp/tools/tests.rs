@@ -12,13 +12,6 @@ use std::time::{Duration, Instant};
 
 const POLICY: &str = "{\"version\":1,\"enabled\":true,\"scope\":\"all\",\"full_serials\":false,\"sql\":true}";
 
-/// The heap-limit test lowers SQLite's process-wide limit: the other tests here wait while it runs.
-static HEAP: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
-    HEAP.read().unwrap_or_else(|e| e.into_inner())
-}
-
 fn ctx(dir: &std::path::Path, secs: u64) -> Ctx {
     Ctx { root: DataRoot::at(dir), policy: Policy { enabled: true, sql: true, ..Policy::default() }, deadline: Deadline::after(Duration::from_secs(secs)), shown: Default::default(), live: None, interrupts: Default::default(), overran: Default::default() }
 }
@@ -28,8 +21,52 @@ fn t(ms: i64) -> String {
 }
 
 #[test]
+fn long_snapshot_references_round_trip_only_in_their_owner_and_scope() {
+    let dir = crate::fixture::temp_dir("tools-refs");
+    crate::fixture::rich(&dir, POLICY);
+    let owner = format!("inst-{}-123", "a".repeat(90));
+    let db = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    db.execute("UPDATE installations SET id=?1 WHERE id='inst-a'", [&owner]).unwrap();
+    db.execute("UPDATE param_snapshots SET installation=?1 WHERE installation='inst-a'", [&owner]).unwrap();
+    let mut c = ctx(&dir, 10);
+    let list = inst::parameter_snapshots(&c, &json!({"installation":owner})).unwrap().value;
+    let id = &list["snapshots"][0]["id"];
+    assert!(id.as_str().unwrap().len() > 256);
+    let detail = json!({"installation":owner, "id":id});
+    assert_eq!(inst::parameter_snapshot(&c, &detail).unwrap().value["snapshot"]["id"], *id);
+    assert_eq!(inst::parameter_snapshot(&c, &json!({"installation":"inst-b", "id":id})).err().unwrap().code, Code::NotFound);
+    c.policy.scope = crate::policy::Scope::Only { installations: [owner].into() };
+    assert_eq!(inst::parameter_snapshot(&c, &detail).err().unwrap().code, Code::NotFound);
+}
+
+#[test]
+fn reject_unresumable_dates_on_the_first_page() {
+    let dir = crate::fixture::temp_dir("tools-day-bounds");
+    crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 10);
+    for (from, to) in [(-86_400_000, 0), (7_258_118_400_000, 7_258_204_800_000)] {
+        let args = json!({ "installation":"inst-a", "from": t(from), "to": t(to), "packs":[0,1,2,3,4] });
+        for f in [rec::daily_summary, analysis::health_report] {
+            assert_eq!(f(&c, &args).err().unwrap().code, Code::InvalidArgument);
+        }
+    }
+}
+
+#[test]
+fn oversize_first_layout_stops_before_querying_the_second() {
+    let dir = crate::fixture::temp_dir("tools-layout-size");
+    crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    // The projected number count alone overflows. A second query would hit an invalid column type.
+    let groups = json!([{"name":"test", "packs":vec![1; crate::mcp::out::MAX_NUMBERS + 1]}]);
+    m.execute("UPDATE layout SET groups=?1 WHERE installation='inst-a'", [groups.to_string()]).unwrap();
+    m.execute("INSERT INTO layout VALUES('inst-b', zeroblob(4), NULL)", []).unwrap();
+    let err = inst::list_installations(&ctx(&dir, 10), &json!({})).err().unwrap();
+    assert_eq!(err.code, Code::RangeTooLarge);
+}
+
+#[test]
 fn events_with_tied_start_times_page_without_loss_or_repeat() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-tied");
     let base = crate::fixture::rich(&dir, POLICY);
     {
@@ -62,7 +99,6 @@ fn events_with_tied_start_times_page_without_loss_or_repeat() {
 
 #[test]
 fn a_growing_archive_ends_at_the_first_pages_high_water_mark() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-archive");
     crate::fixture::rich(&dir, POLICY);
     let c = ctx(&dir, 10);
@@ -81,7 +117,6 @@ fn a_growing_archive_ends_at_the_first_pages_high_water_mark() {
 
 #[test]
 fn a_cursor_after_the_scope_narrowed_is_refused() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-narrow");
     crate::fixture::rich(&dir, POLICY);
     let c = ctx(&dir, 10);
@@ -95,7 +130,6 @@ fn a_cursor_after_the_scope_narrowed_is_refused() {
 /// One pack with rows 10 s apart: a gap (not integrated), a session boundary (not bridged), and a local day.
 #[test]
 fn the_daily_integration_skips_gaps_and_session_boundaries() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-daily");
     let base = crate::fixture::rich(&dir, POLICY);
     let day0 = base - 3 * 86_400_000;
@@ -132,7 +166,6 @@ fn the_daily_integration_skips_gaps_and_session_boundaries() {
 /// A maintenance read never holds its SHARED lock beyond the 2 s budget, so the app's next commit waits at most that.
 #[test]
 fn the_maintenance_budget_bounds_a_waiting_commit() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-lock");
     crate::fixture::rich(&dir, POLICY);
     let path = dir.join("maintenance.sqlite");
@@ -158,7 +191,6 @@ fn the_maintenance_budget_bounds_a_waiting_commit() {
 /// Compaction-like writes of the app while a long report runs: the report reads one snapshot (WAL), never a mix.
 #[test]
 fn a_report_reads_one_snapshot_while_the_app_writes() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-snapshot");
     let base = crate::fixture::rich(&dir, POLICY);
     let c = ctx(&dir, 60);
@@ -181,11 +213,19 @@ fn a_report_reads_one_snapshot_while_the_app_writes() {
 /// The hard heap limit holds against a large GROUP BY: the call fails with a code, the process stays.
 #[test]
 fn a_query_over_the_memory_limit_answers_with_a_code() {
-    let _heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
+    // Only the child changes SQLite's process-wide limit. No other test opens SQLite there.
+    const CHILD: &str = "OPENBMS_HEAP_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", concat!(module_path!(), "::a_query_over_the_memory_limit_answers_with_a_code").split_once("::").unwrap().1])
+            .env(CHILD, "1").status().unwrap();
+        assert!(status.success());
+        return;
+    }
     let dir = crate::fixture::temp_dir("tools-heap");
     crate::fixture::rich(&dir, POLICY);
     // a small limit for this test process only, restored afterwards
-    // SAFETY: SQLite's global setter; other tests in this process only open small databases
+    // SAFETY: the isolated child runs only this test.
     let old = unsafe { rusqlite::ffi::sqlite3_hard_heap_limit64(48 * 1024 * 1024) };
     let c = ctx(&dir, 30);
     let r = crate::sql::query_tool(
@@ -199,7 +239,6 @@ fn a_query_over_the_memory_limit_answers_with_a_code() {
 
 #[test]
 fn a_whole_year_of_one_pack_pages_in_health_report_and_daily_summary() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-year");
     let base = crate::fixture::rich(&dir, POLICY);
     // the recording spans the year (the report is clamped to it)
@@ -224,7 +263,6 @@ fn a_whole_year_of_one_pack_pages_in_health_report_and_daily_summary() {
 
 #[test]
 fn forged_cursors_are_field_errors_never_panics() {
-    let _heap = shared();
     use crate::mcp::cursor::Cursor;
     let dir = crate::fixture::temp_dir("tools-forged");
     let base = crate::fixture::rich(&dir, POLICY);
@@ -258,7 +296,6 @@ fn forged_cursors_are_field_errors_never_panics() {
 /// A board history beyond the bound is not read whole: the overview answers range_too_large.
 #[test]
 fn a_huge_board_history_stops_early() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-boards");
     crate::fixture::rich(&dir, POLICY);
     {
@@ -276,7 +313,6 @@ fn a_huge_board_history_stops_early() {
 /// A single model with a long derating table comes back complete; a full listing stops before the cap and says so.
 #[test]
 fn datasheets_are_complete_or_left_out() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-sheets");
     crate::fixture::rich(&dir, POLICY);
     let c = ctx(&dir, 10);
@@ -295,7 +331,6 @@ fn datasheets_are_complete_or_left_out() {
 /// explicit arguments and lie in bounds.
 #[test]
 fn day_cursors_keep_the_request_and_refuse_other_pins() {
-    let _heap = shared();
     use crate::mcp::cursor::{filter_hash, Cursor};
     let dir = crate::fixture::temp_dir("tools-daypins");
     let base = crate::fixture::rich(&dir, POLICY);
@@ -327,7 +362,6 @@ fn day_cursors_keep_the_request_and_refuse_other_pins() {
 
 #[test]
 fn a_chart_of_sixteen_packs_and_every_metric_fits_on_a_coarser_grid() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-series16");
     let base = crate::fixture::rich(&dir, POLICY);
     {
@@ -358,7 +392,6 @@ fn a_chart_of_sixteen_packs_and_every_metric_fits_on_a_coarser_grid() {
 /// The pages of a period add up to one integration over all of it: an interval across a page boundary counts once.
 #[test]
 fn daily_pages_add_up_across_their_boundaries() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-daily-pages");
     let base = crate::fixture::rich(&dir, POLICY);
     let day0 = base - 40 * 86_400_000;
@@ -394,7 +427,6 @@ fn daily_pages_add_up_across_their_boundaries() {
 /// An imported older block gets a new id but keeps its time: the newest by time is shown, as in the app.
 #[test]
 fn the_newest_block_is_the_newest_by_time() {
-    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-snaporder");
     crate::fixture::rich(&dir, POLICY);
     {
@@ -404,5 +436,9 @@ fn the_newest_block_is_the_newest_by_time() {
     let c = ctx(&dir, 10);
     let o = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value;
     let p1 = o["places"].as_array().unwrap().iter().find(|p| p["address"] == 1).unwrap();
-    assert_eq!(p1["newest_parameter_snapshot"]["id"], 4, "not the imported old one (id 5)");
+    let id = &p1["newest_parameter_snapshot"]["id"];
+    assert!(id.is_string());
+    let detail = inst::parameter_snapshot(&c, &json!({ "installation": "inst-a", "id": id })).unwrap().value;
+    assert_eq!(detail["snapshot"]["t_ms"], p1["newest_parameter_snapshot"]["t_ms"]);
+    assert_ne!(detail["snapshot"]["t_ms"], 1);
 }

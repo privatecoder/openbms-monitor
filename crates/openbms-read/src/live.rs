@@ -340,6 +340,19 @@ pub fn peer_is_me(fd: std::os::fd::RawFd) -> bool {
     r == 0 && uid == unsafe { libc::geteuid() }
 }
 
+/// A simultaneous client may occupy the only pending pipe while the next instance is
+/// being created. Retry busy opens only, sharing the exchange's absolute deadline.
+#[cfg(any(windows, test))]
+fn open_pipe<T>(deadline: &crate::db::Deadline, mut open: impl FnMut() -> Res<T>) -> Res<T> {
+    loop {
+        deadline.check()?;
+        match open() {
+            Err(e) if e.code == Code::Busy => std::thread::sleep(deadline.remaining().min(Duration::from_millis(10))),
+            r => return r,
+        }
+    }
+}
+
 /// Ask the running app for its snapshot (the consumer side of `live_state`). `dir` overrides the endpoint folder (tests).
 pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value> {
     #[cfg(unix)]
@@ -382,7 +395,7 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
     {
         use std::io::{Read, Write};
         let _ = dir;
-        let mut f = crate::live_win::connect().ok_or(Fail::new(Code::AppNotRunning, 100))?;
+        let mut f = open_pipe(deadline, crate::live_win::connect)?;
         // pipe I/O has no timeouts: the exchange runs on its own thread; past the deadline its I/O is cancelled until
         // it ends, so nothing keeps the pipe after this returns
         let (tx, rx) = std::sync::mpsc::channel();
@@ -501,6 +514,17 @@ mod tests {
     }
 
     /// A listener that never accepts and whose backlog is full: the connect gives up within its limit.
+    #[test]
+    fn concurrent_pipe_open_retries_only_busy_until_the_call_deadline() {
+        let d = crate::db::Deadline::after(Duration::from_secs(2));
+        let mut busy = true;
+        let result = open_pipe(&d, || if std::mem::take(&mut busy) { Err(Fail::new(Code::Busy, 109)) } else { Ok(7) });
+        assert_eq!(result.unwrap(), 7);
+        let short = crate::db::Deadline::after(Duration::from_millis(2));
+        assert_eq!(open_pipe::<()>(&short, || Err(Fail::new(Code::Busy, 109))).unwrap_err().code, Code::Deadline);
+        assert_eq!(open_pipe::<()>(&d, || Err(Fail::new(Code::AppNotRunning, 100))).unwrap_err().code, Code::AppNotRunning);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_connect_is_bounded() {

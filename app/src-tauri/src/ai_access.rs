@@ -11,7 +11,7 @@ use crate::{maint, AppState};
 use openbms_read::policy::{self, Policy, Scope};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 
 fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map_err(|e| e.to_string())
@@ -23,21 +23,22 @@ pub fn current(dir: &Path) -> Policy {
 }
 
 static LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const LOCK_FILE: &str = "ai-access.lock";
+pub(crate) const LOCK_FILE: &str = "ai-access.lock";
 
 /// The policy lock, held across a save (check + write) and across an installation's delete, merge or import: the
 /// thread lock of this app and an exclusive lock on `ai-access.lock` in the data folder, so a second app running at
 /// the same time waits as well.
 pub struct Held {
     _thread: std::sync::MutexGuard<'static, ()>,
-    _file: std::fs::File,
+    file: std::fs::File,
+    dir: PathBuf,
 }
 
 pub fn hold_dir(dir: &Path) -> Result<Held, String> {
     let thread = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).map_err(|e| e.to_string())?;
     file.lock().map_err(|e| e.to_string())?;
-    Ok(Held { _thread: thread, _file: file })
+    Ok(Held { _thread: thread, file, dir: dir.to_owned() })
 }
 
 /// `hold_dir` for a command: no lock, no change (fail closed).
@@ -72,7 +73,7 @@ pub fn normalized(mut p: Policy, existing: &[String]) -> Policy {
 }
 
 /// The installation goes (deleted, merged into another) or comes back by import: no grant for its id. Read and written
-/// under the lock; a file that cannot be read stays off (nothing to remove).
+/// under the lock. A file that cannot be read blocks the change.
 pub fn revoke(held: &Held, dir: &Path, installation: &str) -> Result<(), String> {
     // an existing file that cannot be read is no proof that there is no grant: refuse
     let p = policy::for_change(dir).map_err(|_| "policy unreadable".to_string())?;
@@ -83,13 +84,20 @@ pub fn revoke(held: &Held, dir: &Path, installation: &str) -> Result<(), String>
     Ok(())
 }
 
-/// `revoke` before an installation's rows change: on failure the caller refuses its operation (fail closed).
-pub fn revoke_in(held: &Held, app: Option<&AppHandle>, installation: &str) -> Result<(), maint::MaintError> {
-    let dir = app.ok_or_else(|| maint::refused("ai-access-unsaved")).and_then(|a| data_dir(a).map_err(|_| maint::refused("ai-access-unsaved")))?;
-    revoke(held, &dir, installation).map_err(|e| {
-        eprintln!("ai access: grant not removed: {e}");
-        maint::refused("ai-access-unsaved")
-    })
+impl Held {
+    pub fn revoke(&self, id: &str) -> Result<(), maint::MaintError> {
+        revoke(self, &self.dir, id).map_err(|_| maint::refused("ai-access-unsaved"))
+    }
+
+    /// The lock file's modification time invalidates positional labels in other GUI processes.
+    /// Always drop the local label immediately, even when the shared timestamp cannot be set.
+    pub fn positions_changed(&self, cache: &crate::ai_live::Cache) {
+        if self.file.set_modified(std::time::SystemTime::now()).is_err() {
+            eprintln!("ai access: could not signal a change of installation positions");
+        }
+        cache.relabel();
+        cache.sync_labels(&self.dir);
+    }
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -137,42 +145,64 @@ pub fn narrows(new: &Policy, old: &Policy) -> bool {
     !new.enabled || (old.enabled && old.scope.covers(&new.scope) && (!new.full_serials || old.full_serials) && (!new.sql || old.sql))
 }
 
-#[tauri::command]
-pub async fn ai_access(app: AppHandle, state: State<'_, AppState>) -> Result<AccessView, maint::MaintError> {
-    view(&app, &state)
+// Policy operations and installation lifecycle commands may wait for the other GUI's file lock.
+// Keep both that wait and listener shutdown off the async runtime threads.
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, maint::MaintError> + Send + 'static) -> Result<T, maint::MaintError> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| maint::store_err(e.to_string()))?
 }
 
 #[tauri::command]
-pub async fn set_ai_access(app: AppHandle, state: State<'_, AppState>, policy: Policy) -> Result<AccessView, maint::MaintError> {
-    let dir = data_dir(&app).map_err(maint::store_err)?;
-    {
-        // the check of the existing installations and the write without a delete or import in between
-        let held = hold_dir(&dir).map_err(maint::store_err)?;
-        let next = match maint::with_store(&state, |s| s.installations()) {
-            Ok(list) => normalized(policy, &list.into_iter().map(|i| i.id).collect::<Vec<_>>()),
-            // without the store: switching off and narrowing only (never a grant that might name a deleted id)
-            Err(_) if !policy.enabled || policy::for_change(&dir).is_ok_and(|old| narrows(&policy, &old)) => Policy { version: openbms_read::policy::VERSION, ..policy },
-            Err(e) => return Err(e),
-        };
-        write(&held, &dir, &next).map_err(maint::store_err)?;
+pub async fn ai_access(app: AppHandle) -> Result<AccessView, maint::MaintError> {
+    blocking(move || view(&app, &app.state::<AppState>())).await
+}
+
+/// A stale form may only turn access off. Keep the current scope and switches in that case,
+/// so a later enable cannot silently restore a revoked installation.
+fn checked_edit(_held: &Held, dir: &Path, expected: &Policy, next: Policy) -> Result<Policy, maint::MaintError> {
+    let old = policy::for_change(dir).map_err(|_| maint::refused("ai-access-unsaved"))?;
+    if &old == expected {
+        return Ok(next);
     }
-    policy_changed(&app);
-    view(&app, &state)
+    if expected.enabled && !next.enabled {
+        return Ok(Policy { enabled: false, ..old });
+    }
+    Err(maint::refused("ai-access-changed"))
+}
+
+#[tauri::command]
+pub async fn set_ai_access(app: AppHandle, expected: Policy, policy: Policy) -> Result<AccessView, maint::MaintError> {
+    blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = data_dir(&app).map_err(maint::store_err)?;
+        {
+            let held = hold_dir(&dir).map_err(maint::store_err)?;
+            let policy = checked_edit(&held, &dir, &expected, policy)?;
+            let next = match maint::with_store(&state, |s| s.installations()) {
+                Ok(list) => normalized(policy, &list.into_iter().map(|i| i.id).collect::<Vec<_>>()),
+                Err(_) if !policy.enabled || narrows(&policy, &expected) => policy,
+                Err(e) => return Err(e),
+            };
+            write(&held, &dir, &next).map_err(maint::store_err)?;
+        }
+        policy_changed(&app);
+        view(&app, &state)
+    }).await
 }
 
 /// The live endpoint serves while access is on; called at start and after every policy change.
 pub fn policy_changed(app: &AppHandle) {
     let Ok(data) = data_dir(app) else { return };
-    let on = current(&data).enabled;
-    crate::ai_live::serve_while(on, app.state::<AppState>().ai_live.clone(), data);
+    crate::ai_live::serve_while(app.state::<AppState>().ai_live.clone(), data);
 }
 
 /// The check: run this executable with `--mcp --check` (real MCP framing to itself) and hand over its codes.
 #[tauri::command]
-pub async fn ai_access_check() -> Result<serde_json::Value, String> {
+pub async fn ai_access_check(app: AppHandle) -> Result<serde_json::Value, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         use std::io::Read;
+        // A listener that exited between saves gets another chance before this probe.
+        policy_changed(&app);
         let mut child = std::process::Command::new(exe)
             .args(["--mcp", "--check"])
             .stdin(std::process::Stdio::null())
@@ -283,7 +313,29 @@ mod tests {
         assert!(revoke(&h, &d, "a").is_ok(), "no file: nothing to remove");
     }
 
-    /// Two apps on the same data folder: the second waits for the first's lock (a file lock, not only a thread lock).
+    #[test]
+    fn blocking_policy_job_runs_off_the_command_thread() {
+        let command = std::thread::current().id();
+        let worker = tauri::async_runtime::block_on(blocking(|| Ok(std::thread::current().id()))).unwrap();
+        assert_ne!(command, worker);
+    }
+
+    #[test]
+    fn stale_form_cannot_restore_revoked_grants_or_undo_disable() {
+        let d = dir("stale");
+        let held = hold_dir(&d).unwrap();
+        let form = Policy { enabled: true, scope: only(&["a"]), ..Policy::default() };
+        write(&held, &d, &form).unwrap();
+        revoke(&held, &d, "a").unwrap();
+        let edit = Policy { full_serials: true, ..form.clone() };
+        assert!(checked_edit(&held, &d, &form, edit.clone()).is_err());
+        let off = checked_edit(&held, &d, &form, Policy { enabled: false, ..form.clone() }).unwrap();
+        assert!(!off.enabled && !off.scope.allows("a"));
+        write(&held, &d, &off).unwrap();
+        assert!(checked_edit(&held, &d, &form, edit).is_err());
+        assert_eq!(current(&d), off);
+    }
+
     #[test]
     fn a_second_writer_waits_for_the_lock_file() {
         let d = dir("two-writers");

@@ -119,7 +119,17 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
         return Err(Fail::new(Code::Deadline, 137));
     }
     let out: Out = result?;
-    publish(env, &policy, out, &shown, tool.expert)
+    finish(&cancel, &deadline, || publish(env, &policy, out, &shown, tool.expert))
+}
+
+/// Re-reading consent, masking and measuring the reply are part of the call budget.
+fn finish(cancel: &CancelFlag, deadline: &Deadline, build: impl FnOnce() -> Res<Value>) -> Res<Value> {
+    let result = build();
+    if cancel.is_cancelled() {
+        return Err(Fail::new(Code::Cancelled, 135));
+    }
+    deadline.check()?;
+    result
 }
 
 /// The policy read again: switched off or narrowed meanwhile discards the result; full serials switched off meanwhile
@@ -192,6 +202,22 @@ mod tests {
     use crate::mcp::tools::{Class, Out};
     use crate::policy::Scope;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancellation_and_expiry_during_publication_discard_the_reply() {
+        let c = CancelFlag::default();
+        let d = Deadline::after(Duration::from_millis(1));
+        let result = finish(&c, &d, || {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(Value::Null)
+        });
+        assert_eq!(result.unwrap_err().code, Code::Deadline);
+        let result = finish(&c, &Deadline::after(Duration::from_secs(3)), || {
+            c.cancel();
+            Ok(Value::Null)
+        });
+        assert_eq!(result.unwrap_err().code, Code::Cancelled);
+    }
 
     fn env(name: &str, p: &Policy) -> Env {
         let dir = crate::fixture::temp_dir(name);

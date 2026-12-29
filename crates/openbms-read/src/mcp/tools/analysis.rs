@@ -31,6 +31,7 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
     // page one resolves the period (moving defaults: the last 30 days up to now); a continuation uses its pinned one
     let continued = super::cursor_arg(args)?.is_some();
     let (from, to) = if continued { (0, 1) } else { range(args, Some(30))? };
+    crate::mcp::cursor::day_bounds(from, to)?;
     if to - from > MAX_SPAN {
         return Err(Fail::arg("from"));
     }

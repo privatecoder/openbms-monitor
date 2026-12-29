@@ -450,6 +450,7 @@ const MAX_DAILY_SPAN: i64 = 400 * DAY_MS;
 pub fn daily_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
     let inst = installation(ctx, args)?;
     let (from, to) = range(args, None)?;
+    crate::mcp::cursor::day_bounds(from, to)?;
     if to - from > MAX_DAILY_SPAN {
         return Err(Fail::arg("to"));
     }

@@ -11,7 +11,7 @@ use openbms_proto::Parameters;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 fn text(e: impl std::fmt::Display) -> MaintError {
     MaintError::Store { message: e.to_string() }
@@ -245,7 +245,11 @@ pub async fn installation_overview(app: AppHandle, state: State<'_, AppState>, i
 /// Merge `source` into `target` (recording first, then the store; both safe to repeat after an interruption). Not
 /// while connected with `source`.
 #[tauri::command]
-pub async fn installation_merge(state: State<'_, AppState>, source: String, target: String) -> Result<Value, MaintError> {
+pub async fn installation_merge(app: AppHandle, source: String, target: String) -> Result<Value, MaintError> {
+    crate::ai_access::blocking(move || merge_blocking(app.state::<AppState>(), source, target)).await
+}
+
+fn merge_blocking(state: State<'_, AppState>, source: String, target: String) -> Result<Value, MaintError> {
     if source == target {
         return Err(maint::refused("merge-self"));
     }
@@ -265,8 +269,8 @@ pub async fn installation_merge(state: State<'_, AppState>, source: String, targ
         return Err(maint::refused("merge-devices-differ"));
     }
     // the source's AI access grant goes first (under the policy lock until the merge is done), never to the target
-    let _policy = crate::ai_access::hold(state.app.get())?;
-    crate::ai_access::revoke_in(&_policy, state.app.get(), &source)?;
+    let policy = crate::ai_access::hold(state.app.get())?;
+    policy.revoke(&source)?;
     let merged = {
         let mut h = state.history.lock().map_err(text)?;
         h.merge_site(&source, &target).map_err(text)?;
@@ -276,7 +280,7 @@ pub async fn installation_merge(state: State<'_, AppState>, source: String, targ
     let done = with_store(&state, |s| s.merge(&source, &target, serde_json::to_value(&merged).unwrap_or_default(), history::now_ms())).map_err(maint::store_refusal)?;
     // the target may be connected and have taken the source's notification settings
     crate::notifications::reload(&state, &target);
-    state.ai_live.relabel();
+    policy.positions_changed(&state.ai_live);
     Ok(done)
 }
 
@@ -297,7 +301,11 @@ pub async fn installation_rename(state: State<'_, AppState>, installation: Strin
 /// Delete an installation and its recording; refused while it has open work or is connected. Log files stay („ohne
 /// Anlage“).
 #[tauri::command]
-pub async fn installation_delete(state: State<'_, AppState>, installation: String) -> Result<(), MaintError> {
+pub async fn installation_delete(app: AppHandle, installation: String) -> Result<(), MaintError> {
+    crate::ai_access::blocking(move || delete_blocking(app.state::<AppState>(), installation)).await
+}
+
+fn delete_blocking(state: State<'_, AppState>, installation: String) -> Result<(), MaintError> {
     let _held = crate::control::reserve_installations(&state.ops, &[&installation], "delete")?;
     if crate::link_now(&state).installation.as_deref() == Some(installation.as_str()) {
         return Err(maint::refused("installation-connected"));
@@ -305,8 +313,8 @@ pub async fn installation_delete(state: State<'_, AppState>, installation: Strin
     with_store(&state, |s| s.may_delete(&installation)).map_err(maint::store_refusal)?;
     // its AI access grant goes before its rows (a failed write refuses the delete); the lock is held until the end, so a
     // save validated before the delete cannot bring the grant back
-    let _policy = crate::ai_access::hold(state.app.get())?;
-    crate::ai_access::revoke_in(&_policy, state.app.get(), &installation)?;
+    let policy = crate::ai_access::hold(state.app.get())?;
+    policy.revoke(&installation)?;
     // the recording first: an installation without its store rows but with its recording would come back at the next
     // start as moved-in old data
     {
@@ -327,7 +335,7 @@ pub async fn installation_delete(state: State<'_, AppState>, installation: Strin
         crate::mqtt_source::forget(app, &installation);
     }
     // the positions behind the neutral labels moved
-    state.ai_live.relabel();
+    policy.positions_changed(&state.ai_live);
     Ok(())
 }
 
@@ -374,7 +382,6 @@ fn bundle_error(err: String) -> MaintError {
 }
 
 fn imports_dir(app: &AppHandle) -> Result<std::path::PathBuf, MaintError> {
-    use tauri::Manager;
     Ok(app.path().app_data_dir().map_err(text)?.join("imports"))
 }
 
@@ -429,15 +436,8 @@ pub async fn installation_import_apply(app: AppHandle, state: State<'_, AppState
         let _held = held;
         // an import may create an installation under an id that existed before: no old AI access grant for it
         let policy = crate::ai_access::hold(Some(&app2)).map_err(|_| "ai-access-unsaved".to_string())?;
-        // the bundle's id, as the import would create it; a bundle that cannot be read fails in `apply` below. An id not
-        // known here (or not checkable) gets no grant left from before (fail closed)
-        if let Ok(id) = crate::installation_bundle::bundle_installation(&imports, &export_id) {
-            let exists = crate::maint::with_store_arc(&store, |s| Ok(s.installation(&id).is_ok())).unwrap_or(false);
-            if !exists {
-                crate::ai_access::revoke_in(&policy, Some(&app2), &id).map_err(|_| "ai-access-unsaved".to_string())?;
-            }
-        }
-        crate::installation_bundle::apply(&store, &hist, &imports, &logs, &export_id, &into)
+        let cache = &app2.state::<AppState>().ai_live;
+        crate::installation_bundle::apply(&store, &hist, &imports, &logs, &export_id, &into, (&policy, cache))
     })
         .await
         .map_err(text)?
@@ -446,7 +446,6 @@ pub async fn installation_import_apply(app: AppHandle, state: State<'_, AppState
     if let Some(inst) = crate::link_now(&state).installation {
         crate::notifications::reload(&state, &inst);
     }
-    state.ai_live.relabel();
     Ok(applied)
 }
 

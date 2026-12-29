@@ -8,18 +8,17 @@ use crate::query::health::Pair;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Every SQL text of this module, for the column allow-list test.
-pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIASES, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE, Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
+pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE, Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
 const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone FROM boards WHERE installation = ?1
   ORDER BY address, current_at IS NULL, current_at DESC, id DESC LIMIT ?2";
-const Q_ALIASES: &str = "SELECT serial FROM serial_alias WHERE board = ?1 AND board IN (SELECT id FROM boards WHERE installation = ?2) ORDER BY id LIMIT ?3";
+const Q_ALIAS: &str = "SELECT EXISTS(SELECT 1 FROM serial_alias WHERE board = ?1 AND board IN (SELECT id FROM boards WHERE installation = ?2) AND serial = ?3)";
 
 /// Bounds of the lists read whole (far above any real installation): beyond them a tool answers `range_too_large`
 /// instead of reading on.
 pub const MAX_INSTALLATIONS: usize = 1000;
 pub const MAX_BOARDS: usize = 500;
-pub const MAX_ALIASES: usize = 32;
 const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installation = ?1 ORDER BY address";
 const Q_LAYOUT: &str = "SELECT groups, pairs FROM layout WHERE installation = ?1";
 const Q_DEVICES: &str = "SELECT data FROM devices WHERE installation = ?1";
@@ -82,7 +81,6 @@ pub struct Board {
     pub first_seen: i64,
     pub last_seen: i64,
     pub gone: bool,
-    pub aliases: Vec<String>,
     /// the place's current board (made current last and not marked gone)
     pub current: bool,
 }
@@ -100,7 +98,6 @@ pub fn boards(c: &Connection, inst: &str) -> Res<Vec<Board>> {
                 first_seen: r.get(4)?,
                 last_seen: r.get(5)?,
                 gone: r.get::<_, Option<i64>>(6)?.is_some(),
-                aliases: vec![],
                 current: false,
             })
         })
@@ -110,25 +107,19 @@ pub fn boards(c: &Connection, inst: &str) -> Res<Vec<Board>> {
     if rows.len() > MAX_BOARDS {
         return Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 78));
     }
-    let mut alias = c.prepare_cached(Q_ALIASES).or_fail()?;
     let mut last: Option<u8> = None;
-    rows.into_iter()
-        .map(|mut b| {
-            b.current = last != Some(b.address) && !b.gone;
-            last = Some(b.address);
-            b.aliases = alias.query_map(params![b.id, inst, MAX_ALIASES as i64], |r| r.get(0)).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
-            Ok(b)
-        })
-        .collect()
+    Ok(rows.into_iter().map(|mut b| {
+        b.current = last != Some(b.address) && !b.gone;
+        last = Some(b.address);
+        b
+    }).collect())
 }
 
-/// Which board a stored block belongs to (as the app's `board_of`): current, previous or unclear.
-pub fn board_of(serial: Option<&str>, current: Option<&Board>) -> &'static str {
-    match (serial, current) {
-        (None, _) | (_, None) => "unclear",
-        (Some(s), Some(b)) if b.bms_serial == s || b.aliases.iter().any(|a| a == s) => "current",
-        _ => "previous",
-    }
+/// Check the actual serial against every alias without loading the board's alias history.
+pub fn board_of(c: &Connection, inst: &str, serial: Option<&str>, current: Option<&Board>) -> Res<&'static str> {
+    let (Some(s), Some(b)) = (serial, current) else { return Ok("unclear") };
+    let matches = b.bms_serial == s || c.prepare_cached(Q_ALIAS).or_fail()?.query_row(params![b.id, inst, s], |r| r.get::<_, bool>(0)).or_fail()?;
+    Ok(if matches { "current" } else { "previous" })
 }
 
 /// The cell model id of each place: the app stores an assignment (`{"cell": <id>, "parallel": n}`, `packCheck.ts`);
@@ -147,9 +138,21 @@ fn cell_of(stored: &str) -> Option<String> {
 
 /// Groups (pack membership only, names dropped) and pairs, read leniently like `groups.ts` / `pairs.ts`.
 pub fn layout(c: &Connection, inst: &str) -> Res<(Vec<Vec<u8>>, Vec<Pair>)> {
-    let row: Option<(Option<String>, Option<String>)> = c.query_row(Q_LAYOUT, [inst], |r| Ok((r.get(0)?, r.get(1)?))).optional().or_fail()?;
-    let (groups, pairs) = row.unwrap_or_default();
-    let parse = |t: Option<String>| t.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
+    let mut st = c.prepare_cached(Q_LAYOUT).or_fail()?;
+    let mut rows = st.query([inst]).or_fail()?;
+    let Some(row) = rows.next().or_fail()? else { return Ok((vec![], vec![])) };
+    // Bound the borrowed source before copying or parsing nested arrays, even if projection
+    // would drop most of its text. The projected output has its own smaller budget.
+    let text = |index| match row.get_ref(index).or_fail()? {
+        rusqlite::types::ValueRef::Null => Ok(&[][..]),
+        rusqlite::types::ValueRef::Text(s) => Ok(s),
+        _ => Err(crate::error::Fail::new(crate::error::Code::Internal, 87)),
+    };
+    let (groups, pairs) = (text(0)?, text(1)?);
+    if groups.len() + pairs.len() > 2 * crate::mcp::out::MAX_BYTES {
+        return Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 85));
+    }
+    let parse = |t: &[u8]| serde_json::from_slice::<serde_json::Value>(t).unwrap_or_default();
     let groups = parse(groups)
         .as_array()
         .map(|a| {
@@ -412,10 +415,24 @@ mod tests {
         let current: Vec<(u8, &str)> = b.iter().filter(|b| b.current).map(|b| (b.address, b.bms_serial.as_str())).collect();
         assert_eq!(current, vec![(0, "NEWSERIAL02")], "the newest current board; a gone board is not current");
         let cur = b.iter().find(|b| b.current);
-        assert_eq!(board_of(Some("ALIAS02"), cur), "current");
-        assert_eq!(board_of(Some("OLDSERIAL01"), cur), "previous");
-        assert_eq!(board_of(None, cur), "unclear");
+        assert_eq!(board_of(&db, "i-a", Some("ALIAS02"), cur).unwrap(), "current");
+        assert_eq!(board_of(&db, "i-a", Some("OLDSERIAL01"), cur).unwrap(), "previous");
+        assert_eq!(board_of(&db, "i-a", None, cur).unwrap(), "unclear");
         assert!(boards(&db, "i-b").unwrap().is_empty(), "bound to the installation");
+    }
+
+    #[test]
+    fn current_board_includes_aliases_beyond_32() {
+        let db = store("store-long-alias");
+        for i in 2..=33 {
+            db.execute("INSERT INTO serial_alias(board, serial, at) VALUES(2, ?1, ?2)", params![format!("alias{i}"), i]).unwrap();
+        }
+        let boards = boards(&db, "i-a").unwrap();
+        let cur = boards.iter().find(|b| b.current);
+        for s in ["alias32", "alias33"] {
+            assert_eq!(board_of(&db, "i-a", Some(s), cur).unwrap(), "current");
+            assert_eq!(board_of(&db, "i-b", Some(s), cur).unwrap(), "previous");
+        }
     }
 
     #[test]
@@ -469,7 +486,7 @@ mod tests {
         let i = all.iter().position(|x| x.id == newest.id).unwrap();
         assert!(switches_unconfirmed(&all[i], &all[i + 1..]), "the full-history rule");
         assert!(unconfirmed(&db, "i", &newest).unwrap(), "the query rule agrees beyond 5 000 rows");
-        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, aliases: vec![], current: true };
+        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, current: true };
         let shown = latest_per_place(&db, "i", &[board]).unwrap();
         assert_eq!((shown[0].0.id, shown[0].1), (newest.id, true), "the current board's newest, not the other board's");
     }

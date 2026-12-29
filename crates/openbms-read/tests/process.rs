@@ -253,13 +253,17 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert_eq!(snaps["snapshots"].as_array().unwrap().len(), 4);
     let newest0 = snaps["snapshots"].as_array().unwrap().iter().find(|s| s["address"] == 0).unwrap();
     assert_eq!(newest0["switches_unconfirmed"], true, "a read after a refused write with the refused switches");
-    let p = m.ok("parameter_snapshot", json!({ "installation": "inst-a", "id": 4 }));
+    let refs = &snaps["snapshots"];
+    assert!(refs.as_array().unwrap().iter().all(|s| s["id"].is_string()));
+    let p = m.ok("parameter_snapshot", json!({ "installation": "inst-a", "id": refs[0]["id"] }));
+    assert_eq!(p["snapshot"]["id"], refs[0]["id"]);
     let g0: Vec<&Value> = p["switches"].as_array().unwrap().iter().filter(|s| s["group"] == 0 && s["bit"].as_u64().unwrap() >= 3).collect();
     assert!(g0.iter().all(|s| s["meaning"] == "firmware_dependent" && s.get("name").is_none()));
-    let cmp = m.ok("parameter_snapshot", json!({ "installation": "inst-a", "id": 3, "compare_to": 1 }));
+    let cmp = m.ok("parameter_snapshot", json!({ "installation": "inst-a", "id": newest0["id"], "compare_to": refs[3]["id"] }));
     assert!(cmp["switches"].as_array().unwrap().iter().any(|s| s["changed"] == true));
 
     let arch = m.ok("bms_history", json!({ "installation": "inst-a", "pack": 0 }));
+    assert!(arch["records"].as_array().unwrap().iter().all(|x| x.get("id").is_none()));
     assert_eq!(arch["records"][0]["clock_valid"], true);
     assert_eq!(arch["records"][1]["clock_valid"], false, "an unset board clock is not made an instant");
     assert!(arch["records"][1].get("t").is_none());
@@ -277,7 +281,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert_eq!(m.code("installation_overview", json!({ "installation": "nope" })), "unknown_installation");
     assert_eq!(m.code("history_rows", json!({ "installation": "inst-a", "pack": 99, "from": t(base), "to": t(base + 1) })), "invalid_argument");
     assert_eq!(m.code("sql_query", json!({ "installation": "inst-a", "sql": "SELECT site FROM sites -- Private wiring" })), "sql_rejected");
-    assert_eq!(m.code("parameter_snapshot", json!({ "installation": "inst-b", "id": 1 })), "not_found");
+    assert_eq!(m.code("parameter_snapshot", json!({ "installation": "inst-b", "id": refs[0]["id"] })), "not_found");
     assert_eq!(m.code("help_topic", json!({ "id": "gw.example:4196" })), "not_found");
     let (out, err) = m.finish();
     assert!(out.contains("…6789"));
@@ -320,7 +324,7 @@ fn a_restricted_scope_hides_the_rest_and_the_expert_tools() {
     assert_eq!(m.code("installation_overview", json!({ "installation": "inst-a" })), "unknown_installation");
     assert_eq!(m.code("installation_overview", json!({ "installation": "inst-x" })), "unknown_installation");
     assert_eq!(m.code("events", json!({ "installation": "inst-a", "from": t(base), "to": t(base + 1000) })), "unknown_installation");
-    assert_eq!(m.code("parameter_snapshot", json!({ "installation": "inst-b", "id": 1, "compare_to": 1, "compare_installation": "inst-a" })), "unknown_installation");
+    assert_eq!(m.code("parameter_snapshot", json!({ "installation": "inst-b", "id": "missing", "compare_to": "missing", "compare_installation": "inst-a" })), "unknown_installation");
     // user models only when a granted installation refers to them
     assert!(!m.ok("cell_datasheet", json!({}))["models"].as_array().unwrap().iter().any(|x| x["source"] == "user"));
     let (out, err) = m.finish();

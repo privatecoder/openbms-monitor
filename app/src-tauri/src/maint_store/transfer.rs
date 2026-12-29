@@ -149,9 +149,11 @@ pub struct ImportRow {
     pub state: ImportState,
 }
 
+/// Revoke any previous grant for a newly created target before the first insert.
 /// A log of the bundle and what is on disk under a name: `disk(name)` gives the hash of `firmware-logs/<name>` if
 /// that file exists.
-pub struct LogPlan<'a> {
+pub struct ImportPlan<'a> {
+    pub before_create: &'a dyn Fn(&str) -> Result<(), String>,
     pub bundle_hash: &'a BTreeMap<String, String>,
     pub disk: &'a dyn Fn(&str) -> Option<String>,
 }
@@ -356,7 +358,7 @@ impl Store {
     /// master serial if none, boards, aliases and snapshots deduplicated, log index rows under names fixed here, the
     /// import status row (maint done) and the log of the move. Returns the stored state. A row for this export id
     /// with another manifest → `import-conflict`; with maint done → the stored state, `into` ignored.
-    pub fn import_maint(&self, data: &InstallationData, export_id: &str, manifest_sha256: &str, into: &Into, logs: &LogPlan, now: i64) -> Result<ImportState, String> {
+    pub fn import_maint(&self, data: &InstallationData, export_id: &str, manifest_sha256: &str, into: &Into, logs: &ImportPlan, now: i64) -> Result<ImportState, String> {
         if let Some(row) = self.import_row(export_id)? {
             if row.state.manifest_sha256 != manifest_sha256 {
                 return Err("import-conflict".into());
@@ -382,6 +384,7 @@ impl Store {
                 Some(id) => id,
                 None => {
                     let id = if matches!(into, Into::New { copy: true }) { new_id(now) } else { data.id.clone() };
+                    (logs.before_create)(&id)?;
                     let names: Vec<String> = s.installations()?.into_iter().map(|i| i.name).collect();
                     let mut name = data.name.clone();
                     let mut n = 1;
@@ -573,8 +576,8 @@ mod tests {
         (s, i.id)
     }
 
-    fn plan<'a>(h: &'a BTreeMap<String, String>, disk: &'a dyn Fn(&str) -> Option<String>) -> LogPlan<'a> {
-        LogPlan { bundle_hash: h, disk }
+    fn plan<'a>(h: &'a BTreeMap<String, String>, disk: &'a dyn Fn(&str) -> Option<String>) -> ImportPlan<'a> {
+        ImportPlan { before_create: &|_| Ok(()), bundle_hash: h, disk }
     }
 
     fn hashes() -> BTreeMap<String, String> {

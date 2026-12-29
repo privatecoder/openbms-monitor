@@ -30,6 +30,7 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - Current state: `live_state` (the running app, from memory) or `latest_values` (last recorded rows).
 - Development over days: `health_report` (spread, rest spread, cycles, temperature, pair shares) and `daily_summary` (Ah charged and discharged).
 - A closer look: `history_series` (charts), `history_rows` (single rows), `events` (alarms with start and end), `cell_analysis` (cells at top and bottom of charge, balancing).
+- Use the opaque snapshot id returned by `parameter_snapshots` or `installation_overview` for `parameter_snapshot` and `compare_to`. List again after a server restart or a scope change. Different references may identify the same snapshot.
 - Configuration: `installation_overview`, `parameter_snapshots`, `parameter_snapshot`, `cell_datasheet`.
 - The packs' own history archive: `bms_history`. Firmware updates: `firmware_logs`.
 - Background: `help_topic` with an id from the results (`help_id`) or from this guide's tools.

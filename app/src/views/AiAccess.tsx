@@ -6,7 +6,7 @@ import { decideUi, lockProps } from "../locks";
 import { Panel } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { InfoIcon } from "../help";
-import { clientSnippet, policyChanged, restricted, shared, toggle, withScope } from "../aiAccess";
+import { PolicyLoads, clientSnippet, policyChanged, restricted, shared, toggle, withScope } from "../aiAccess";
 
 const CHECKS = ["data_root", "history", "maintenance", "discover", "guide", "live"] as const;
 
@@ -30,7 +30,15 @@ export function AiAccessPanel() {
     shownPolicy.current = next.policy;
     setV(next);
   }, []);
-  const load = useCallback(() => { if (!isDemo) api.aiAccess().then(apply, (e) => setError(String(e))); }, [apply]);
+  const loads = useRef(new PolicyLoads());
+  const load = useCallback(() => {
+    if (isDemo) return;
+    const current = loads.current.beginLoad();
+    if (current) void api.aiAccess().then(
+      (v) => { if (current()) apply(v); },
+      (e) => { if (current()) setError(String(e)); },
+    );
+  }, [apply]);
   useEffect(() => {
     load();
     window.addEventListener("focus", load);
@@ -46,12 +54,27 @@ export function AiAccessPanel() {
   // no check while a save runs (it would read the policy before or after the save); switching off stays possible
   const chk = lockProps(decideUi("ai.check", { ...facts, busy: checking || busy }), t);
   const save = async (next: AiPolicy) => {
+    if (!p) return;
+    loads.current.beginSave();
     // an edit makes an earlier check result stale
     round.current += 1;
     setCheck(null);
     setBusy(true);
     setError(null);
-    try { apply(await api.setAiAccess(next)); } catch (e) { setError(t("about.ai.saveFailed", { err: String(e) })); } finally { setBusy(false); }
+    try {
+      apply(await api.setAiAccess(next, p));
+    } catch (e) {
+      const reason = (e as { reason?: string } | null)?.reason;
+      if (reason === "ai-access-changed") {
+        setError(t("about.ai.changed"));
+        load();
+      } else {
+        setError(t("about.ai.saveFailed", { err: reason === "ai-access-unsaved" ? t("about.ai.unreadable") : String(e) }));
+      }
+    } finally {
+      setBusy(false);
+      if (loads.current.endSave()) load();
+    }
   };
   const runCheck = async () => {
     const mine = ++round.current;

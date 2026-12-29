@@ -13,6 +13,31 @@ export function withScope(p: AiPolicy, all: boolean, chosen: string[]): AiPolicy
   return all ? { ...p, scope: "all" } : { ...p, scope: { installations: chosen }, sql: false };
 }
 
+/** Only the newest load can update the panel. Focus during a save schedules one fresh read after it. */
+export class PolicyLoads {
+  private revision = 0;
+  private saving = false;
+  private pending = false;
+
+  beginLoad(): (() => boolean) | null {
+    if (this.saving) { this.pending = true; return null; }
+    const mine = ++this.revision;
+    return () => this.revision === mine;
+  }
+
+  beginSave() {
+    this.revision++;
+    this.saving = true;
+  }
+
+  endSave(): boolean {
+    this.saving = false;
+    const reload = this.pending;
+    this.pending = false;
+    return reload;
+  }
+}
+
 /** A loaded or saved policy differs from the one shown (an earlier check result is then stale). */
 export function policyChanged(shown: AiPolicy | null, next: AiPolicy): boolean {
   return shown !== null && JSON.stringify(shown) !== JSON.stringify(next);

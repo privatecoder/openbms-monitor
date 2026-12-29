@@ -98,31 +98,39 @@ pub fn cancel_and_join(worker: std::thread::JoinHandle<()>) {
 }
 
 /// Open the pipe without checks (the app's own stop wakes its pending instance with it).
-pub fn connect_raw() -> Option<std::fs::File> {
+pub fn connect_raw() -> std::io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
-    let name = wide(&pipe_name()?);
+    let name = wide(&pipe_name().ok_or(std::io::ErrorKind::NotFound)?);
     // SAFETY: a NUL-terminated name; identification level only
     let h = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, std::ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE || h.is_null() {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: a handle we own from here on
-    Some(unsafe { std::fs::File::from_raw_handle(h) })
+    Ok(unsafe { std::fs::File::from_raw_handle(h) })
 }
 
 /// Open the pipe as a client and check the server's user; the file reads and writes the request.
-pub fn connect() -> Option<std::fs::File> {
+pub fn connect() -> crate::error::Res<std::fs::File> {
+    use crate::error::{Code, Fail};
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     // identification level only, so the server cannot act as this user
-    let file = connect_raw()?;
+    let file = connect_raw().map_err(|e| {
+        if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) {
+            Fail::new(Code::Busy, 109)
+        } else {
+            Fail::new(Code::AppNotRunning, 100)
+        }
+    })?;
     let h = file.as_raw_handle() as HANDLE;
     let mut pid = 0u32;
     // SAFETY: a valid pipe handle and an out pointer
     if unsafe { GetNamedPipeServerProcessId(h, &mut pid) } == 0 || !same_user(pid) {
-        return None;
+        return Err(Fail::new(Code::AppNotRunning, 101));
     }
-    Some(file)
+    Ok(file)
 }
