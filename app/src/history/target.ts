@@ -1,7 +1,7 @@
 import type { Bus, HistorySettings, HistoryStatus, Source } from "../api";
 
-/** What the recording takes of one installation: every pack (also ones found later), a selection, or no pack (only
- *  the master's values). Stored per installation in the recording settings (`history.rs`, `Target`), the master's
+/** What the recording takes of one installation: every pack (also ones found later), a selection, or no packs (then
+ *  only the enabled and available master values, otherwise nothing). Stored per installation in the recording settings (`history.rs`, `Target`), the master's
  *  values with it. */
 export type RecMode = "all" | "pick" | "system";
 
@@ -28,8 +28,8 @@ export function withTarget(s: HistorySettings, site: string, packs: number[] | n
   return { ...s, targets };
 }
 
-/** Switch packs of the selection on or off. A selection stays a selection: deselecting the last one leaves none
- *  (only the master), never „all“ again. From „all“ the known packs are the start. */
+/** Switch packs of the selection on or off. A selection stays a selection: deselecting the last one leaves no packs
+ *  (then only the enabled and available master values), never „all“ again. From „all“ the known packs are the start. */
 export function toggled(current: number[] | null, known: number[], list: number[], on: boolean): number[] {
   const base = new Set(current ?? known);
   list.forEach((a) => (on ? base.add(a) : base.delete(a)));
