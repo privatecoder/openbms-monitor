@@ -615,7 +615,7 @@ pub fn analyse(db: &Connection, site: &str, pack: u8, from: i64, to: i64, device
     })?;
     finish_charge(charge.take(), &mut order_sum, &mut order_n);
     out.charges = order_n;
-    out.heat = heat.into_iter().map(|h| h.into_iter().map(|(s, c)| (c > 0).then(|| (s / c as f64) as f32)).collect()).collect();
+    out.heat = heat.into_iter().map(|h| h.into_iter().map(|(s, c)| (c > 0).then_some((s / c as f64) as f32)).collect()).collect();
     out.cells = (0..n)
         .map(|k| {
             let r_rel = r[k].zip(out.r_median).filter(|(_, m)| *m > 0.0).map(|(a, m)| a / m);

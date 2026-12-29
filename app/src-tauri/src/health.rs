@@ -354,7 +354,7 @@ pub fn cycle_rate(points: &[(i64, i64)]) -> CycleRate {
     let Some(((st, sc), (lt, lc))) = start.zip(last) else { return CycleRate { rate: None, gained: None, span_ms: None, resets } };
     gained += lc - sc;
     span += lt - st;
-    CycleRate { rate: (span >= RATE_MIN_MS).then(|| gained as f64 * 30.0 * DAY_MS as f64 / span as f64), gained: Some(gained), span_ms: Some(span), resets }
+    CycleRate { rate: (span >= RATE_MIN_MS).then_some(gained as f64 * 30.0 * DAY_MS as f64 / span as f64), gained: Some(gained), span_ms: Some(span), resets }
 }
 
 /// Raw rows of one pack: time, current (mA), SOC (‰).
@@ -371,7 +371,7 @@ struct PairAcc {
 }
 impl PairAcc {
     fn finish(&self, day: i64) -> PairDay {
-        let share = (self.samples > 0).then(|| self.sum / self.samples as f64 * 100.0);
+        let share = (self.samples > 0).then_some(self.sum / self.samples as f64 * 100.0);
         PairDay {
             day,
             samples: self.samples,

@@ -1504,7 +1504,7 @@ impl Col {
             .acc
             .iter()
             .map(|a| match how {
-                Reduce::Mean => (a.n > 0.0).then(|| a.sum / a.n / scale),
+                Reduce::Mean => (a.n > 0.0).then_some(a.sum / a.n / scale),
                 Reduce::Max => a.max.map(|v| v as f64 / scale),
                 Reduce::Min => a.min.map(|v| v as f64 / scale),
             })
