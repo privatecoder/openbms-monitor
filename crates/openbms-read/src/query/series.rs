@@ -24,7 +24,7 @@ impl Acc {
         }
     }
     pub fn mean(&self) -> Option<i64> {
-        (self.n > 0.0).then(|| (self.sum / self.n).round() as i64)
+        (self.n > 0.0).then_some((self.sum / self.n).round() as i64)
     }
 }
 

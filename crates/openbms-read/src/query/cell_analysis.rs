@@ -646,7 +646,7 @@ pub fn analyse(db: &Connection, site: &str, pack: u8, from: i64, to: i64, device
                 r_mohm: r[k],
                 steps: cell_steps[k],
                 r_pct: r_rel.map(|x| x * 100.0),
-                order: (order_n > 0).then(|| order_sum[k] as f64 / order_n as f64),
+                order: (order_n > 0).then_some(order_sum[k] as f64 / order_n as f64),
                 jumps: jumps[k],
                 class,
                 reason,
