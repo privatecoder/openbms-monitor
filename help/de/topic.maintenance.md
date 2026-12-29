@@ -13,13 +13,13 @@ related: topic.firmware, topic.buses, topic.access, guide.firmware
 - **Was der Master meldet:** Patch-Firmware meldet in ihrer Kennung Basis, Patch-Version und Build-ID, im Wartungsstatus getrennt davon das rohe Markerwort und die Slave-Zahl, mit der er arbeitet. Anhalten und Freigeben bietet die App an, sobald der Master die Bedingungen unter *Wege* erfüllt, auch für einen nicht gelisteten Build oder eine spätere Basis (was er kann, melden seine Imageflags). Patch-Stände vor EMU1101-EXT Light 1.5.4 / Full 1.6.4 oder andere zeigt sie nur als „unbekannte Patch-Firmware“. Die Original-Firmware kennt den Befehl nicht („0x64 nicht unterstützt“; das beweist nicht, welches Image läuft). War der Marker zuletzt an, bleibt diese Warnung danach als „latent – unter dem aktuellen Image nicht prüfbar“ stehen: Das Markerwort liegt in einem eigenen Flash-Bereich, und ein späteres Patch-Image startet mit ihm ohne Slave-Abfrage. Nach einem solchen Flash „Master freigeben“. Bleibt die Bank bei Original-Firmware, lässt sich der Hinweis mit „Latenten Marker verwerfen“ (mit Rückfrage) entfernen; das wahre Markerwort prüft nur ein Patch-Image. Ein Markerwort außer „aus“ und „an“ heißt „Marker-Sektor mit unbekanntem Inhalt“: dann bietet die App weder Anhalten noch Freigeben an. „Master freigeben“ sendet sie nur auf Knopfdruck und nur, wenn der Master den Marker gerade als an meldet; nie von selbst.
 - **Wege:** Was Anhalten, Freigeben, Wartungsstatus und Kennung über welchen Anschluss brauchen (jeder Weg unter „Zugriffswege“):
 - **Wartung starten**
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0; Wartungsmarker gelöscht; Group0.Bit2 (Wartungsstart-Freigabe) = 1; Group7.Bit5 (automatische Adressierung) = 0.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 00; Wartungsmarker gelöscht; Group0.Bit2 (Wartungsstart-Freigabe) = 1; Group7.Bit5 (automatische Adressierung) = 0.
 - **Wartung beenden**
   - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Wartungsmarker gesetzt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0; Wartungsmarker gesetzt.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 00; Wartungsmarker gesetzt.
 - **Wartungsstatus lesen**
   - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 00.
 - **Firmwarekennung abfragen**
   - UART0 · RS485-1/2: Erkennungsabfrage; eine Kennung meldet nur Patch-Firmware; EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: Erkennungsabfrage; eine Kennung meldet nur Patch-Firmware.

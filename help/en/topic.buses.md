@@ -56,6 +56,6 @@ For monitoring several packs the CAN socket bus is ideal. Where the buses differ
 - **Read serial numbers**
   - UART0 · RS485-1/2: the original firmware is enough; returns battery and BMS serial number, up to 30 characters each; note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; returns battery and BMS serial number, up to 30 characters each.
-  - UART1 · CAN socket: original firmware from 16.06.11; only at the master, address 0; returns only the battery serial number (String 1), its first 22 characters.
+  - UART1 · CAN socket: original firmware from 16.06.11; only at the master, address 00; returns only the battery serial number (String 1), its first 22 characters.
 
 “Not set (placeholder)” means the factory entry `EMU110110S-XXXX-…` is still stored and nobody has assigned a number. The app reads the numbers once after connecting and changes nothing by itself; writing them is a separate action under Parameters (maintenance functions).

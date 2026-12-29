@@ -37,7 +37,7 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
 - **Read serial numbers**
   - UART0 · RS485-1/2: the original firmware is enough; returns battery and BMS serial number, up to 30 characters each; note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; returns battery and BMS serial number, up to 30 characters each.
-  - UART1 · CAN socket: original firmware from 16.06.11; only at the master, address 0; returns only the battery serial number (String 1), its first 22 characters.
+  - UART1 · CAN socket: original firmware from 16.06.11; only at the master, address 00; returns only the battery serial number (String 1), its first 22 characters.
 - **Write serial numbers**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
 - **Read clock**
@@ -107,15 +107,15 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART1 · CAN socket: EMU1101-EXT from Full 1.6.8 with the full detection capability (bit 6 of the firmware identity); Group0.bit0 (UART1 write release) = 1.
 - **Read maintenance state**
   - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00.
 - **Start maintenance**
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0; maintenance marker cleared; Group0.bit2 (maintenance start release) = 1; Group7.bit5 (automatic addressing) = 0.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00; maintenance marker cleared; Group0.bit2 (maintenance start release) = 1; Group7.bit5 (automatic addressing) = 0.
 - **End maintenance**
   - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); maintenance marker set; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0; maintenance marker set.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00; maintenance marker set.
 - **Read system values**
-  - UART1 · CAN socket: original firmware from 16.06.04; only at the master, address 0.
-  - UART2 · display/Bluetooth: the original firmware is enough; Group7.bit3 (display port on) = 1; Group7.bit4 (extended display format) = 1; only at the master, address 0; only at a master with slaves; only the board at the display port; the app does not use this way.
+  - UART1 · CAN socket: original firmware from 16.06.04; only at the master, address 00.
+  - UART2 · display/Bluetooth: the original firmware is enough; Group7.bit3 (display port on) = 1; Group7.bit4 (extended display format) = 1; only at the master, address 00; only at a master with slaves; only the board at the display port; the app does not use this way.
 - **Display tunnel (6 bytes)**
   - UART0 · RS485-1/2: original firmware from 16.06.13; note: reliable only without a polling master; the app does not use this way.
   - UART2 · display/Bluetooth: original firmware from 16.06.13; Group7.bit3 (display port on) = 1; only the board at the display port; the app does not use this way.
