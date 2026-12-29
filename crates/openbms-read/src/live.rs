@@ -299,25 +299,56 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
                 return Err(Fail::new(Code::Internal, 103));
             }
         }
-        let v: Value = serde_json::from_slice(&buf).map_err(|_| Fail::new(Code::Internal, 104))?;
-        if let Some(code) = v.get("error").and_then(Value::as_str) {
-            let code = match code {
-                "not_enabled" => Code::NotEnabled,
-                "busy" => Code::Busy,
-                _ => Code::AppNotRunning,
-            };
-            return Err(Fail::new(code, 105));
-        }
-        if v["protocol"] != json!(PROTOCOL) || v["app_version"] != json!(APP_VERSION) {
-            return Err(Fail::new(Code::RestartRequired, 106));
-        }
-        Ok(v)
+        answer(&buf)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Write};
+        let _ = dir;
+        let mut f = crate::live_win::connect().ok_or(Fail::new(Code::AppNotRunning, 100))?;
+        // pipe I/O has no timeouts: the exchange runs on its own thread, bounded by the deadline here
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = (|| -> std::io::Result<Vec<u8>> {
+                f.write_all(format!("{REQUEST}\n").as_bytes())?;
+                let mut buf = vec![];
+                f.take(MAX_RESPONSE as u64 + 1).read_to_end(&mut buf)?;
+                Ok(buf)
+            })();
+            let _ = tx.send(r);
+        });
+        let buf = match rx.recv_timeout(deadline.remaining()) {
+            Ok(Ok(b)) => b,
+            Ok(Err(_)) => return Err(Fail::new(Code::AppNotRunning, 108)),
+            Err(_) => return Err(Fail::new(Code::Deadline, 102)),
+        };
+        if buf.len() > MAX_RESPONSE {
+            return Err(Fail::new(Code::Internal, 103));
+        }
+        answer(&buf)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (dir, deadline);
         Err(Fail::new(Code::AppNotRunning, 107))
     }
+}
+
+/// The endpoint's answer checked: an error word, or a snapshot of this protocol and app version.
+fn answer(buf: &[u8]) -> Res<Value> {
+    let v: Value = serde_json::from_slice(buf).map_err(|_| Fail::new(Code::Internal, 104))?;
+    if let Some(code) = v.get("error").and_then(Value::as_str) {
+        let code = match code {
+            "not_enabled" => Code::NotEnabled,
+            "busy" => Code::Busy,
+            _ => Code::AppNotRunning,
+        };
+        return Err(Fail::new(code, 105));
+    }
+    if v["protocol"] != json!(PROTOCOL) || v["app_version"] != json!(APP_VERSION) {
+        return Err(Fail::new(Code::RestartRequired, 106));
+    }
+    Ok(v)
 }
 
 #[cfg(test)]

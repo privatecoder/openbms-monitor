@@ -4,7 +4,7 @@
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 
-const ALLOWED: &[&str] = &["rusqlite", "serde", "serde_json", "chrono", "openbms-proto", "rmcp", "tokio", "dirs", "libc"];
+const ALLOWED: &[&str] = &["rusqlite", "serde", "serde_json", "chrono", "openbms-proto", "rmcp", "tokio", "dirs", "libc", "windows-sys"];
 const FORBIDDEN: &[&str] = &["tauri", "openbms-transport", "openbms-flash", "openbms-monitor", "rumqttc", "reqwest", "serialport", "hyper", "rustls"];
 
 fn metadata() -> Value {

@@ -35,5 +35,8 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - Background: `help_topic` with an id from the results (`help_id`) or from this guide's tools.
 
 ## Limits
-- Results are capped at about 80 KB and 20 000 numbers; lists continue with `cursor`. A too-large single item answers `range_too_large`: ask for a shorter range.
+- Results are capped at about 80 KB and 20 000 numbers; lists continue with `cursor` (a cursor belongs to its call: same tool, installation and filters). A page that would not fit gets fewer days; `range_too_large` means even a small one does not fit: ask for a shorter range, or fewer packs or metrics.
+- Ranges: `history_rows` at most 2 days, `cell_analysis` 31 days, `health_report` 366 days (default the last 30), `daily_summary` 400 days.
+- Labels follow creation order: after an installation is deleted or merged, the numbers of later ones can shift; the ids stay.
+- `sql_query` (expert): the views hold every installation; add `WHERE site = :site` for the given one.
 - If a tool answers `not_enabled`, the user has to switch AI access (or the expert SQL switch) on in the app, and reconnect the server after changing the expert switch.

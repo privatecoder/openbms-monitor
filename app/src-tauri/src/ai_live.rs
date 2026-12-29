@@ -129,14 +129,22 @@ pub fn kind_of(bus: openbms_transport::Bus) -> &'static str {
 // ---------------------------------------------------------------------------------------------
 // endpoint (macOS and other Unix: a socket in a private per-user folder)
 
+#[cfg(unix)]
 struct Running {
     stop: Arc<std::sync::atomic::AtomicBool>,
     dir: PathBuf,
-    #[cfg(unix)]
     inode: u64,
     // the owner lock, held while serving
     _lock: std::fs::File,
 }
+
+#[cfg(windows)]
+struct Running {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(any(unix, windows)))]
+struct Running;
 
 static SERVER: Mutex<Option<Running>> = Mutex::new(None);
 const MAX_CLIENTS: usize = 4;
@@ -208,10 +216,139 @@ fn start(cache: Arc<Cache>, data: PathBuf, dir: Option<PathBuf>) -> Result<Runni
     Ok(Running { stop, dir, inode, _lock: lock })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn start(_cache: Arc<Cache>, _data: PathBuf, _dir: Option<PathBuf>) -> Result<Running, String> {
-    // the Windows named pipe is not part of this delivery: live_state answers app_not_running there
-    Err("no live endpoint on this platform yet".into())
+    Err("no live endpoint on this platform".into())
+}
+
+/// Windows: a named pipe instance with a DACL for this user only, remote clients rejected; the first with
+/// FILE_FLAG_FIRST_PIPE_INSTANCE, so a second app (or a squatter) cannot serve under the same name.
+#[cfg(windows)]
+fn pipe_instance(first: bool) -> Result<windows_sys::Win32::Foundation::HANDLE, String> {
+    use windows_sys::Win32::Foundation::{LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
+    let sid = openbms_read::live_win::user_sid().ok_or("no user SID")?;
+    let name = openbms_read::live_win::wide(&openbms_read::live_win::pipe_name().ok_or("no pipe name")?);
+    // protected DACL: generic all for this user, nobody else
+    let sddl = openbms_read::live_win::wide(&format!("D:P(A;;GA;;;{sid})"));
+    let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: a NUL-terminated SDDL string and an out pointer; freed with LocalFree below
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
+        return Err("security descriptor".into());
+    }
+    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+    let open = PIPE_ACCESS_DUPLEX | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+    // SAFETY: valid name and attributes for the duration of the call
+    let h = unsafe {
+        CreateNamedPipeW(name.as_ptr(), open, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, openbms_read::live::MAX_RESPONSE as u32, 4096, 0, &sa)
+    };
+    // SAFETY: allocated by the conversion above
+    unsafe { LocalFree(sd) };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return Err("another app serves".into());
+    }
+    Ok(h)
+}
+
+#[cfg(windows)]
+fn start(cache: Arc<Cache>, data: PathBuf, _dir: Option<PathBuf>) -> Result<Running, String> {
+    let first = pipe_instance(true)? as usize;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    std::thread::spawn(move || pipe_loop(first, cache, data, flag));
+    Ok(Running { stop })
+}
+
+#[cfg(windows)]
+fn stop(r: Running) {
+    r.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    // wake the pending instance: the loop sees the flag and ends
+    let _ = openbms_read::live_win::connect_raw();
+}
+
+/// One instance pending at all times: connect, hand the connected instance to a handler, create the next.
+#[cfg(windows)]
+fn pipe_loop(mut pending: usize, cache: Arc<Cache>, data: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>) {
+    use std::os::windows::io::FromRawHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED};
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, GetNamedPipeClientProcessId};
+    let active = Arc::new(AtomicUsize::new(0));
+    let recent: Arc<Mutex<std::collections::VecDeque<Instant>>> = Default::default();
+    loop {
+        let h = pending as windows_sys::Win32::Foundation::HANDLE;
+        // SAFETY: a pipe instance we own; blocks until a client connects
+        let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        if stop.load(Ordering::SeqCst) {
+            // SAFETY: ours
+            unsafe { CloseHandle(h) };
+            return;
+        }
+        // the next instance before this one is served, so one is always pending
+        let next = match pipe_instance(false) {
+            Ok(n) => n as usize,
+            Err(_) => {
+                // SAFETY: ours
+                unsafe { CloseHandle(h) };
+                return;
+            }
+        };
+        let mut pid = 0u32;
+        // SAFETY: a connected instance and an out pointer
+        let peer_ok = ok && unsafe { GetNamedPipeClientProcessId(h, &mut pid) } != 0 && openbms_read::live_win::same_user(pid);
+        if !peer_ok || active.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+            if peer_ok {
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
+            // SAFETY: ours
+            unsafe { CloseHandle(h) };
+        } else {
+            // SAFETY: the connected instance, owned by the file from here on (closed with it)
+            let file = unsafe { std::fs::File::from_raw_handle(h) };
+            let (cache, data, active, recent) = (cache.clone(), data.clone(), active.clone(), recent.clone());
+            std::thread::spawn(move || {
+                serve_pipe(file, &cache, &data, &recent);
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        pending = next;
+    }
+}
+
+/// One request on a connected pipe. Pipe I/O has no timeouts: a supervisor cancels the handler's blocking I/O after
+/// three seconds (1 s for the request, 2 s for the answer, as on the socket).
+#[cfg(windows)]
+fn serve_pipe(file: std::fs::File, cache: &Arc<Cache>, data: &std::path::Path, recent: &Arc<Mutex<std::collections::VecDeque<Instant>>>) {
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    let (cache, data, recent) = (cache.clone(), data.to_path_buf(), recent.clone());
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let mut f = file;
+        let mut buf = vec![];
+        let mut chunk = [0u8; 64];
+        while !buf.contains(&b'\n') && buf.len() <= openbms_read::live::MAX_REQUEST {
+            match f.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        if buf.strip_suffix(b"\n").unwrap_or(&buf) == openbms_read::live::REQUEST.as_bytes() {
+            let body = if rate_full(&recent) { "{\"error\":\"busy\"}".to_string() } else { response(&cache, &data) };
+            let _ = f.write_all(body.as_bytes());
+            let _ = f.flush();
+        }
+        let _ = tx.send(());
+    });
+    if rx.recv_timeout(std::time::Duration::from_secs(3)).is_err() {
+        // SAFETY: the handler thread's handle, alive while `worker` is not joined
+        unsafe { CancelSynchronousIo(worker.as_raw_handle() as _) };
+    }
+    let _ = worker.join();
 }
 
 #[cfg(unix)]
@@ -226,8 +363,22 @@ fn stop(r: Running) {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn stop(_r: Running) {}
+
+/// More than MAX_PER_SECOND requests in the last second (then the answer is `busy`); counts this one otherwise.
+fn rate_full(recent: &Mutex<std::collections::VecDeque<Instant>>) -> bool {
+    let mut r = recent.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    while r.front().is_some_and(|t| now.duration_since(*t) > std::time::Duration::from_secs(1)) {
+        r.pop_front();
+    }
+    let full = r.len() >= MAX_PER_SECOND;
+    if !full {
+        r.push_back(now);
+    }
+    full
+}
 
 #[cfg(unix)]
 fn accept_loop(listener: std::os::unix::net::UnixListener, cache: Arc<Cache>, data: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>) {
@@ -284,18 +435,7 @@ fn handle(mut conn: std::os::unix::net::UnixStream, cache: &Cache, data: &std::p
     if buf.strip_suffix(b"\n").unwrap_or(&buf) != openbms_read::live::REQUEST.as_bytes() {
         return Ok(());
     }
-    let limited = {
-        let mut r = recent.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        while r.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1)) {
-            r.pop_front();
-        }
-        let full = r.len() >= MAX_PER_SECOND;
-        if !full {
-            r.push_back(now);
-        }
-        full
-    };
+    let limited = rate_full(recent);
     let body = if limited { "{\"error\":\"busy\"}".to_string() } else { response(cache, data) };
     let write_until = Instant::now() + Duration::from_secs(2);
     let mut rest = body.as_bytes();
