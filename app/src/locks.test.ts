@@ -616,4 +616,13 @@ describe("EXT — full detection (per pack)", () => {
     expect(state("params.section", { section: "fd", writes: { fd: true } })).toBe("open");
     expect(state("params.section", { section: "ccl", writes: { fd: true } })).toBe("locked:lock.writeRunning");
   });
+  it("a parameter read and its save exclude each other, both ways", () => {
+    const can = { canReadParams: true };
+    // a save running: no parameter read (it would refresh the pack under the save)
+    expect(state("params.read", { ...can, writes: { fd: true } })).toBe("locked:lock.writeRunning");
+    expect(state("params.read", { ...can, writes: { fd: false } })).toBe("open");
+    // a parameter read running: the section's save waits
+    expect(state("params.section", { section: "fd", reading: true })).toBe("locked:lock.reading");
+    expect(state("params.section", { section: "fd", reading: false })).toBe("open");
+  });
 });
