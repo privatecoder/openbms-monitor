@@ -43,7 +43,7 @@ const NUMBERS: &[(&str, &[&str])] = &[
 /// The rates (`{value, basis}`) of the current section.
 const RATES: &[&str] = &["standard_charge", "standard_discharge", "pulse_charge", "pulse_discharge"];
 const POINT: &[&str] = &["temp_c", "temp_min_c", "temp_max_c", "soc_min_pct", "soc_max_pct", "value"];
-const MAX_POINTS: usize = 64;
+/// No table is cut: the response budget decides how many complete models fit (the longest bundled table has 156).
 
 fn num(v: Option<&Value>) -> Option<Value> {
     v.filter(|x| x.is_number() && x.as_f64().is_some_and(f64::is_finite)).cloned()
@@ -84,7 +84,6 @@ pub fn sheet(c: &Value) -> Value {
     if let (Some(b), Some(points)) = (basis(d.get("basis")), d.get("points").and_then(Value::as_array)) {
         let pts: Vec<Value> = points
             .iter()
-            .take(MAX_POINTS)
             .map(|p| Value::Object(POINT.iter().filter_map(|k| num(p.get(*k)).map(|v| (k.to_string(), v))).collect()))
             .collect();
         let mut m = Map::new();
@@ -107,6 +106,19 @@ pub fn sheet(c: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Every bundled derating table comes back complete, its last row included.
+    #[test]
+    fn bundled_derating_tables_stay_complete() {
+        for c in bundled() {
+            let Some(points) = c["charge_derating"]["points"].as_array() else { continue };
+            let s = sheet(&c);
+            let got = s["charge_derating"]["points"].as_array().unwrap();
+            assert_eq!(got.len(), points.len(), "{}", c["id"]);
+            assert_eq!(got.last().unwrap()["value"], points.last().unwrap()["value"], "{}", c["id"]);
+        }
+        assert!(bundled().iter().any(|c| c["charge_derating"]["points"].as_array().is_some_and(|p| p.len() > 64)), "the long tables are covered");
+    }
 
     #[test]
     fn user_models_keep_numbers_only() {

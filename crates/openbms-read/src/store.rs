@@ -10,10 +10,16 @@ use rusqlite::{params, Connection, OptionalExtension};
 /// Every SQL text of this module, for the column allow-list test.
 pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIASES, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_OLDER, Q_SNAPSHOT_PLACES, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
 
-const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid";
+const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
 const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone FROM boards WHERE installation = ?1
-  ORDER BY address, current_at IS NULL, current_at DESC, id DESC";
-const Q_ALIASES: &str = "SELECT serial FROM serial_alias WHERE board = ?1 AND board IN (SELECT id FROM boards WHERE installation = ?2) ORDER BY id";
+  ORDER BY address, current_at IS NULL, current_at DESC, id DESC LIMIT ?2";
+const Q_ALIASES: &str = "SELECT serial FROM serial_alias WHERE board = ?1 AND board IN (SELECT id FROM boards WHERE installation = ?2) ORDER BY id LIMIT ?3";
+
+/// Bounds of the lists read whole (far above any real installation): beyond them a tool answers `range_too_large`
+/// instead of reading on.
+pub const MAX_INSTALLATIONS: usize = 1000;
+pub const MAX_BOARDS: usize = 500;
+pub const MAX_ALIASES: usize = 32;
 const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installation = ?1 ORDER BY address";
 const Q_LAYOUT: &str = "SELECT groups, pairs FROM layout WHERE installation = ?1";
 const Q_DEVICES: &str = "SELECT data FROM devices WHERE installation = ?1";
@@ -46,9 +52,12 @@ pub struct Inst {
 
 pub fn installations(c: &Connection) -> Res<Vec<Inst>> {
     let mut st = c.prepare_cached(Q_INSTALLATIONS).or_fail()?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))).or_fail()?;
+    let rows = st.query_map([MAX_INSTALLATIONS as i64 + 1], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?))).or_fail()?;
     let mut out = vec![];
     for (i, row) in rows.enumerate() {
+        if i == MAX_INSTALLATIONS {
+            return Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 77));
+        }
         let (id, created, archived) = row.or_fail()?;
         out.push(Inst { id, created, archived, n: i + 1 });
     }
@@ -73,7 +82,7 @@ pub struct Board {
 pub fn boards(c: &Connection, inst: &str) -> Res<Vec<Board>> {
     let mut st = c.prepare_cached(Q_BOARDS).or_fail()?;
     let rows: Vec<Board> = st
-        .query_map([inst], |r| {
+        .query_map(params![inst, MAX_BOARDS as i64 + 1], |r| {
             Ok(Board {
                 id: r.get(0)?,
                 address: r.get(1)?,
@@ -89,13 +98,16 @@ pub fn boards(c: &Connection, inst: &str) -> Res<Vec<Board>> {
         .or_fail()?
         .collect::<rusqlite::Result<_>>()
         .or_fail()?;
+    if rows.len() > MAX_BOARDS {
+        return Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 78));
+    }
     let mut alias = c.prepare_cached(Q_ALIASES).or_fail()?;
     let mut last: Option<u8> = None;
     rows.into_iter()
         .map(|mut b| {
             b.current = last != Some(b.address) && !b.gone;
             last = Some(b.address);
-            b.aliases = alias.query_map(params![b.id, inst], |r| r.get(0)).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+            b.aliases = alias.query_map(params![b.id, inst, MAX_ALIASES as i64], |r| r.get(0)).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
             Ok(b)
         })
         .collect()

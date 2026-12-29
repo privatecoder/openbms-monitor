@@ -255,6 +255,42 @@ fn forged_cursors_are_field_errors_never_panics() {
     assert_eq!(rec::history_rows(&c, &a).err().unwrap().field, Some("cursor"));
 }
 
+/// A board history beyond the bound is not read whole: the overview answers range_too_large.
+#[test]
+fn a_huge_board_history_stops_early() {
+    let _heap = shared();
+    let dir = crate::fixture::temp_dir("tools-boards");
+    crate::fixture::rich(&dir, POLICY);
+    {
+        let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+        let tx = m.unchecked_transaction().unwrap();
+        for i in 0..(crate::store::MAX_BOARDS as i64 + 5) {
+            tx.execute("INSERT INTO boards(installation, address, bms_serial, first_seen, last_seen) VALUES('inst-a', 3, ?1, 1, 1)", [format!("SYN{i:09}")]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let c = ctx(&dir, 10);
+    assert_eq!(inst::installation_overview(&c, &json!({ "installation": "inst-a" })).err().map(|e| e.code), Some(Code::RangeTooLarge));
+}
+
+/// A single model with a long derating table comes back complete; a full listing stops before the cap and says so.
+#[test]
+fn datasheets_are_complete_or_left_out() {
+    let _heap = shared();
+    let dir = crate::fixture::temp_dir("tools-sheets");
+    crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 10);
+    let long = crate::cells::bundled().into_iter().max_by_key(|m| m["charge_derating"]["points"].as_array().map_or(0, |p| p.len())).unwrap();
+    let id = long["id"].as_str().unwrap();
+    let v = super::meta::cell_datasheet(&c, &json!({ "id": id })).unwrap().value;
+    let pts = v["models"][0]["charge_derating"]["points"].as_array().unwrap();
+    assert_eq!(pts.len(), long["charge_derating"]["points"].as_array().unwrap().len());
+    assert_eq!(v["truncated"], false);
+    let all = super::meta::cell_datasheet(&c, &json!({})).unwrap().value;
+    assert!(crate::mcp::out::cost(&all).0 <= crate::mcp::out::MAX_BYTES);
+    assert_eq!(all["truncated"], json!(all["models"].as_array().unwrap().len() < all["total"].as_u64().unwrap() as usize));
+}
+
 /// Day continuations: the moving default end is resolved on page one only, and pinned fields must agree with the
 /// explicit arguments and lie in bounds.
 #[test]

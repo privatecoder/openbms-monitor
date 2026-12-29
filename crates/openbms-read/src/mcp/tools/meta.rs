@@ -67,8 +67,20 @@ pub fn cell_datasheet(ctx: &Ctx, args: &Value) -> Res<Out> {
     }
     // the user's own first: they are what the installations use
     users.extend(out);
-    let mut out = users;
-    let total = out.len();
-    out.truncate(20);
-    Ok(Out::new(json!({ "models": out, "total": total, "truncated": total > 20 })))
+    let total = users.len();
+    // complete models only, at most 20, as many as fit the response
+    let mut budget = crate::mcp::out::Budget::new(1024);
+    let mut models = vec![];
+    for m in users {
+        ctx.deadline.check()?;
+        if models.len() == 20 || !budget.take(&m) {
+            break;
+        }
+        models.push(m);
+    }
+    if models.is_empty() && total > 0 {
+        return Err(Fail::new(Code::RangeTooLarge, 76));
+    }
+    let shown = models.len();
+    Ok(Out::new(json!({ "models": models, "total": total, "truncated": shown < total, "complete_tables": true })))
 }

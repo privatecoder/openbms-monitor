@@ -43,6 +43,7 @@ pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
     };
     let mut out = vec![];
     let mut ids = vec![];
+    let mut budget = Budget::new(256);
     for (i, types, groups, pairs) in items {
         let (packs, first, last) = match &history {
             Some(h) => {
@@ -53,11 +54,17 @@ pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
             None => (vec![], None, None),
         };
         ids.push(i.id.clone());
-        out.push(json!({
+        let item = json!({
             "id": i.id, "label": sanitize::installation_label(i.n), "archived": i.archived, "packs": packs,
             "recording_first_t": out::t_opt(first), "recording_last_t": out::t_opt(last),
             "cell_types": types, "groups": groups, "pairs": pairs,
-        }));
+        });
+        // charged per item: stop as soon as the answer cannot fit (no paging for this list)
+        if !budget.take(&item) {
+            return Err(Fail::new(Code::RangeTooLarge, 79));
+        }
+        out.push(item);
+        ctx.deadline.check()?;
     }
     Ok(Out { value: json!({ "installations": out, "snapshots": "independent" }), insts: ids, live: false })
 }
@@ -82,6 +89,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         let mut addresses: BTreeSet<u8> = boards.iter().map(|b| b.address).chain(types.iter().map(|t| t.0)).chain(latest.iter().map(|s| s.address)).collect();
         let c = store::counts(&m.conn, &inst.id)?;
         let mut places = vec![];
+        let mut budget = Budget::new(1024);
         for a in std::mem::take(&mut addresses) {
             let bs: Vec<Value> = boards
                 .iter()
@@ -96,7 +104,12 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
                 json!({ "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS), "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS), "t": out::t(l.at) })
             });
             let cell_type = types.iter().find(|t| t.0 == a).map(|t| cells::type_label(&t.1, &bundled, &user));
-            places.push(json!({ "address": a, "boards": bs, "cell_type": cell_type, "newest_parameter_snapshot": snap, "last_firmware_log": log }));
+            let place = json!({ "address": a, "boards": bs, "cell_type": cell_type, "newest_parameter_snapshot": snap, "last_firmware_log": log });
+            if !budget.take(&place) {
+                return Err(Fail::new(Code::RangeTooLarge, 84));
+            }
+            places.push(place);
+            m.deadline.check()?;
         }
         (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }))
     };
