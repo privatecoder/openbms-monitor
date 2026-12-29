@@ -12,6 +12,10 @@ test("D1 zero at rest, D2 measure under charge (pair bank: no outlier)", async (
   await page.locator("input[inputmode=decimal]").first().fill(fmt(await sim.call<number>("meter", "bus")));
   await (await button(page, sim, "diag.zero")).click();
   await shot("zeroed");
+  // zeroed at rest: nothing measured yet, so no pack is called „unauffällig“
+  await expect(page.locator("td").filter({ hasText: await sim.key("diag.awaiting") }).first()).toBeVisible();
+  const table = page.locator("table").filter({ has: page.locator("td").filter({ hasText: await sim.key("diag.awaiting") }) });
+  await expect(table.locator("td").filter({ hasText: new RegExp(`^${(await sim.key("diag.ok")).source}$`) })).toHaveCount(0);
   await sim.call("load", "charge", 60);
   await page.waitForTimeout(4500);
   await page.locator("input[inputmode=decimal]").nth(1).fill(fmt(await sim.call<number>("meter", "bus")));
