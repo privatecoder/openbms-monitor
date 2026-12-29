@@ -22,11 +22,14 @@ export function bankTotals(live: Telemetry[], listed: number, s: SystemValues | 
   };
 }
 
-/** Whether the fresh packs are the bank the master's limits are for: every listed pack answered and their full
- *  capacities add up to the master's total (within 3 %). A selection of one address under a master of several
- *  packs does not, so their cell limits are not compared with the bank's. */
-export function coversBank(live: Telemetry[], listed: number, s: SystemValues): boolean {
-  if (!live.length || live.length < listed || !(s.total_capacity_ah > 0)) return false;
+/** Whether the fresh packs are the bank the master's limits are for: every listed pack answered, and as many packs as
+ *  the master polls (`expected`: its slave count + 1, when its profile tells) are listed. Without that count, their
+ *  full capacities must add up to the master's total (within 3 %; a heuristic). A selection of one address under a
+ *  master of several packs does not cover the bank, so their cell limits are not compared with the bank's. */
+export function coversBank(live: Telemetry[], listed: number, s: SystemValues, expected?: number | null): boolean {
+  if (!live.length || live.length < listed) return false;
+  if (expected != null) return listed >= expected;
+  if (!(s.total_capacity_ah > 0)) return false;
   const sum = live.reduce((x, t) => x + t.full_capacity_ah, 0);
   return Math.abs(sum - s.total_capacity_ah) <= s.total_capacity_ah * 0.03;
 }

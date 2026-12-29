@@ -118,6 +118,11 @@ export type UiAction =
   | "notifications.field"
   /** record the master's system values (`available`: the CAN socket has them) */
   | "recording.system"
+  /** diagnosis: zero at rest, and measure outside against the reference now (`diag` facts) */
+  | "diag.zero"
+  | "diag.measure"
+  /** the recording's „Nur Master“: needs the master's values on this connection */
+  | "recording.systemOnly"
   /** frame capture: start or stop */
   | "capture.toggle"
   | "capture.export"
@@ -286,6 +291,11 @@ export interface UiFacts {
   powerHeld?: boolean;
   /** the parameter write: the pack refused the last write and that is not cleared yet */
   refused?: boolean;
+  /** the parameter write: the pack's last write is unconfirmed on this connection (nothing is sent until a read compared) */
+  unconfirmed?: boolean;
+  /** diagnosis: packs with current values, whether they are at rest, how many carry enough current, a zero reading
+   *  (and one for the chosen reference point), the reference voltage entered now */
+  diag?: { fresh: number; atRest: boolean; loaded: number; zeroed: boolean; outer: boolean; refs: boolean };
   /** BMS history: the connection is open (direct), the chosen pack answers on it */
   connected?: boolean;
   answering?: boolean;
@@ -505,8 +515,21 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "notifications.field":
       if (!f.chosen) return lock("lock.noInstallation");
       return f.loaded === false ? lock("lock.loading") : show();
+    // the master's values are a choice of the installation („Nur ansehen“ records nothing)
     case "recording.system":
-      return f.available ? show() : lock("rec.systemUnavailable");
+      if (!f.available) return lock("rec.systemUnavailable");
+      return f.chosen ? show() : lock("rec.targetNeedsInstallation");
+    case "diag.zero":
+      if (!f.diag?.fresh) return lock("lock.diagNoFresh");
+      return f.diag.atRest ? show() : lock("lock.diagNotAtRest");
+    case "diag.measure":
+      if (!f.diag?.zeroed) return lock("lock.diagNoZero");
+      if (!f.diag.outer) return lock("lock.diagNoOuter");
+      if (!f.diag.refs) return lock("lock.diagNoRef");
+      return f.diag.loaded > 0 ? show() : lock("lock.diagNoLoad");
+    // not connected the bus is not known yet: the choice stays open for the next connection
+    case "recording.systemOnly":
+      return f.connected && !f.available ? lock("rec.systemUnavailable") : show();
     case "capture.toggle":
       if (f.demo) return lock("lock.demo");
       if (f.loaded === false) return lock("lock.loading");
@@ -569,6 +592,9 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "params.write":
       if (f.busy) return lock("lock.busy");
       if (f.held) return lock("lock.writeRunning");
+      // a read may still change what the write goes to (a target read in the picker)
+      if (f.reading) return lock("lock.reading");
+      if (f.unconfirmed) return lock("lock.unconfirmed");
       return f.refused ? lock("lock.refused") : show();
     case "connection.brokerFields":
       return fieldsLock(f).locked ? fieldsLock(f) : f.loaded === false ? lock("lock.loading") : show();

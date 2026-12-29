@@ -107,7 +107,13 @@ fn read_passwords(path: &Path) -> Result<Passwords, String> {
 pub(crate) fn load_from(path: &Path, installation: Option<(&str, Option<BrokerConfig>)>) -> Option<MqttSettings> {
     let file = read_passwords(path).ok();
     match installation {
-        None => file?.view_only,
+        // „Nur ansehen“ keeps nothing: a broker an earlier build kept for it (with its password) is dropped, not offered
+        None => {
+            if file.is_some_and(|f| f.view_only.is_some()) {
+                let _ = forget_view_only(path);
+            }
+            None
+        }
         Some((id, config)) => {
             let config = config?;
             let password = file.and_then(|f| f.installations.get(id).filter(|b| b.fits(&config)).map(|b| b.password.clone())).unwrap_or_default();
@@ -116,18 +122,29 @@ pub(crate) fn load_from(path: &Path, installation: Option<(&str, Option<BrokerCo
     }
 }
 
-/// Keep `s` as the "view only" connection, or as `installation`'s password bound to its broker.
+/// Keep `s` as `installation`'s password bound to its broker; „Nur ansehen“ keeps nothing (an earlier one goes).
 pub(crate) fn save_to(path: &Path, installation: Option<&str>, s: &MqttSettings) -> Result<(), String> {
     let _lock = FILE.lock().map_err(|e| e.to_string())?;
     let mut file = read_passwords(path)?;
     file.version = 2;
     match installation {
-        None => file.view_only = Some(s.clone()),
+        None => file.view_only = None,
         Some(id) => {
             file.installations.insert(id.to_owned(), Bound { host: s.host.clone(), port: s.port, tls: s.tls, user: s.user.clone(), password: s.password.clone() });
         }
     }
     write_file(path, &file)
+}
+
+/// The "view only" broker of an earlier build goes from the file (a file that cannot be read stays as it is).
+fn forget_view_only(path: &Path) -> Result<(), String> {
+    let _lock = FILE.lock().map_err(|e| e.to_string())?;
+    let mut file = read_passwords(path)?;
+    if file.view_only.take().is_some() {
+        file.version = 2;
+        write_file(path, &file)?;
+    }
+    Ok(())
 }
 
 /// An installation is gone: its password too.
@@ -747,13 +764,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mqtt.json");
         assert_eq!(load_from(&path, None), None);
-        // an earlier flat file becomes the "view only" connection, never an installation's
+        // an earlier flat file was the "view only" connection, never an installation's: it is not offered and goes
         std::fs::write(&path, serde_json::to_vec(&sample()).unwrap()).unwrap();
-        assert_eq!(load_from(&path, None), Some(sample()));
         assert_eq!(load_from(&path, Some(("a", Some(BrokerConfig::of(&sample()))))).unwrap().password, "");
+        assert_eq!(load_from(&path, None), None);
+        assert!(read_passwords(&path).unwrap().view_only.is_none(), "the old view-only broker and its password are gone");
         save_to(&path, Some("a"), &sample()).unwrap();
         assert_eq!(load_from(&path, Some(("a", Some(BrokerConfig::of(&sample()))))), Some(sample()));
-        assert_eq!(load_from(&path, None), Some(sample()), "the view-only one stays");
+        // „Nur ansehen“ keeps nothing
+        save_to(&path, None, &sample()).unwrap();
+        assert_eq!(load_from(&path, None), None);
         // another broker (or user) under the same installation never gets the password
         let moved = BrokerConfig { host: "other.example".into(), ..BrokerConfig::of(&sample()) };
         assert_eq!(load_from(&path, Some(("a", Some(moved)))).unwrap().password, "");

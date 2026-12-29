@@ -1,5 +1,5 @@
 import { useTranslation } from "react-i18next";
-import { actLocked, decideUi } from "../locks";
+import { actLocked, decideUi, lockProps } from "../locks";
 import { PenLine, TriangleAlert } from "lucide-react";
 import type { Parameters } from "../params";
 import { parseNumber } from "../calibration";
@@ -107,10 +107,14 @@ export function useWriteTexts() {
 /** The sticky bar of an edit: change list, datasheet findings, blockers, the capacity line, write and discard.
  *  `more` sits next to the buttons and `extra` below the checks (further packs); `held` keeps the bar still while
  *  a run over several packs is prepared or runs. */
-export function EditBar({ e, pack, changes, blockers, sheet, full, note, refused, busy, locked, held, sources, writeLabel, more, extra, warning, onChange, onTakeOver, onWrite, onRestore, onDiscard }: {
+export function EditBar({ e, pack, changes, blockers, sheet, full, note, refused, unconfirmed, reading, busy, locked, held, sources, writeLabel, more, extra, warning, onChange, onTakeOver, onWrite, onRestore, onDiscard }: {
   e: Edit; pack: string; changes: Change[]; blockers: Blocker[];
   /** a refusal of this pack whose switches are still live: writing waits for the restore */
   refused: Refused | null;
+  /** the pack's last write is unconfirmed: no second write until a read compared it */
+  unconfirmed?: boolean;
+  /** a parameter read runs (e.g. „Ziel jetzt lesen“): the write waits, so the target list it may change is settled */
+  reading?: boolean;
   /** datasheet findings of the changed values: index, level, limit text */
   sheet: { index: number; level: ParamLevel; limit: string }[];
   full: Full; note: Note | null; busy: boolean; locked: boolean; held?: boolean;
@@ -129,7 +133,8 @@ export function EditBar({ e, pack, changes, blockers, sheet, full, note, refused
   const nf2 = new Intl.NumberFormat(lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const resets = capacityResets(fullAh, e.raws[RATED_INDEX]);
   // the write: its own run, another write, a refusal still open (`locks.ts`); what is changed and what blocks it stays here
-  const canWrite = !decideUi("params.write", { source: null, chosen: null, busy: !!busy, held: !!locked || !!held, refused: !!refused }).locked && changes.length > 0 && blockers.length === 0;
+  const writeDecision = decideUi("params.write", { source: null, chosen: null, busy: !!busy, held: !!locked || !!held, refused: !!refused, unconfirmed: !!unconfirmed, reading: !!reading });
+  const canWrite = !writeDecision.locked && changes.length > 0 && blockers.length === 0;
   const capacityLine = (rated: number) => fullAh !== null && capacityResets(fullAh, rated) &&
     t("pw.full.resets", { full: nf2.format(fullAh), rated: nf2.format(fromRaw(RATED_INDEX, rated)) });
 
@@ -151,7 +156,7 @@ export function EditBar({ e, pack, changes, blockers, sheet, full, note, refused
         </label>
         <span className="ml-auto flex gap-2">
           {more}
-          <Button variant="primary" size="sm" disabled={!canWrite} onClick={onWrite}>{busy ? t("pw.writing") : writeLabel ?? t("pw.write", { pack })}</Button>
+          <Button variant="primary" size="sm" title={lockProps(writeDecision, t).title} disabled={!canWrite} onClick={onWrite}>{busy ? t("pw.writing") : writeLabel ?? t("pw.write", { pack })}</Button>
           <Button variant="ghost" size="sm" disabled={actLocked(!!busy, !!held)} onClick={onDiscard}>{t("pw.discard")}</Button>
         </span>
       </div>

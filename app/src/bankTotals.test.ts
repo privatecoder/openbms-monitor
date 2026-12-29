@@ -24,4 +24,11 @@ describe("bank totals", () => {
     expect(coversBank([tm(1)], 2, sys(280))).toBe(false);
     expect(coversBank([tm(1)], 1, sys(0))).toBe(false);
   });
+  it("prefers the master's own pack count to the capacity check", () => {
+    // aged packs: their learned capacities fall short of a rated total, yet all three the master polls are listed
+    expect(coversBank([tm(1, 250), tm(1, 250), tm(1, 250)], 3, sys(840), 3)).toBe(true);
+    expect(coversBank([tm(1, 250), tm(1, 250), tm(1, 250)], 3, sys(840))).toBe(false);
+    // one address chosen under a master of three: not its bank, whatever the capacities say
+    expect(coversBank([tm(1, 840)], 1, sys(840), 3)).toBe(false);
+  });
 });

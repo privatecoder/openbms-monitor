@@ -44,6 +44,10 @@ pub struct Exported {
     /// archived history records in `bms-history.jsonl`
     pub bms_records: usize,
     pub bytes: u64,
+    /// the recording as exported: rows and span, read in the same snapshot as the export itself
+    pub recorded_rows: i64,
+    pub recorded_from: Option<i64>,
+    pub recorded_to: Option<i64>,
 }
 
 /// Write the bundle of `inst` to `out`. `history_db`: the recording file (None or `with_recording` false: none).
@@ -81,27 +85,33 @@ pub fn export(store: &Shared<Option<Store>>, history_db: Option<&Path>, logs_dir
             w.add(BMS_HISTORY, std::fs::File::open(&bms).map_err(|e| e.to_string())?)?;
         }
         let mut recording = false;
+        let mut summary = (0, None, None);
         if let (true, Some(db)) = (with_recording, history_db) {
             let reader = history::reader(db)?;
+            // one read snapshot: the rows and span named in the result are exactly what the export takes, also while
+            // the recording goes on
+            reader.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+            summary = history::site_summary(&reader, inst)?;
             let packs = history::site_packs(&reader, inst)?;
             history::export(&reader, inst, i64::MIN, i64::MAX, &packs, true, history::Format::Jsonl, &rec)?;
             history::export_events(&reader, inst, &ev)?;
+            reader.execute_batch("COMMIT").map_err(|e| e.to_string())?;
             w.add(RECORDING, std::fs::File::open(&rec).map_err(|e| e.to_string())?)?;
             w.add(EVENTS, std::fs::File::open(&ev).map_err(|e| e.to_string())?)?;
             recording = true;
         }
         let export_id = new_export_id(now);
         w.finish(&format!("openbms-monitor {}", env!("CARGO_PKG_VERSION")), &export_id, now, inst)?;
-        Ok::<_, String>((export_id, logs, recording, bms_records))
+        Ok::<_, String>((export_id, logs, recording, bms_records, summary))
     })();
     let _ = std::fs::remove_file(&rec);
     let _ = std::fs::remove_file(&ev);
     let _ = std::fs::remove_file(&bms);
     match result {
-        Ok((export_id, logs, recording, bms_records)) => {
+        Ok((export_id, logs, recording, bms_records, (recorded_rows, recorded_from, recorded_to))) => {
             std::fs::rename(&part, out).map_err(|e| e.to_string())?;
             let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-            Ok(Exported { path: out.display().to_string(), export_id, logs, logs_missing: data.logs.iter().filter(|l| l.missing).count(), recording, bms_records, bytes })
+            Ok(Exported { path: out.display().to_string(), export_id, logs, logs_missing: data.logs.iter().filter(|l| l.missing).count(), recording, bms_records, bytes, recorded_rows, recorded_from, recorded_to })
         }
         Err(err) => {
             let _ = std::fs::remove_file(&part);
@@ -662,7 +672,10 @@ mod tests {
             }
         }
         let zip = a.dir.join("out.zip");
-        assert!(export(&a.store, Some(&a.dir.join("history.sqlite")), &a.logs, &id, &zip, true, 5000).unwrap().recording);
+        let ex = export(&a.store, Some(&a.dir.join("history.sqlite")), &a.logs, &id, &zip, true, 5000).unwrap();
+        // the result names the rows and span the export itself read
+        assert!(ex.recording);
+        assert_eq!((ex.recorded_rows, ex.recorded_from, ex.recorded_to), (3, Some(1000), Some(3000)));
         let b = env("rcb");
         let p = inspect(&b.store, &b.imports, &zip).unwrap();
         let first = apply(&b.store, &b.history, &b.imports, &b.logs, &p.export_id, &ImportInto::New { copy: false }).unwrap();

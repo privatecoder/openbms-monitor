@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FILE_NAMES, KEYS, UNITS, deviating, exportName, fromStored, group0Name, nameInputOk, otherBank, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "./params";
+import { FILE_NAMES, KEYS, UNITS, deviating, exportName, fromStored, group0Name, nameInputOk, otherBank, parseExport, refreshedStored, takeNewer, toExport, unlinked, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "./params";
 
 // a typical configuration (16S, 280 Ah)
 const VALUES = [3.45, 3.35, 2.9, 3.1, 3.65, 3.45, 2.7, 3.1, 3.4, 1.5, 55.2, 53.6, 46.4, 48, 56, 53.6, 43.2, 48, 63, 61,
@@ -235,6 +235,19 @@ describe("group0Name", () => {
     expect(group0Name(5, { ...(patch([1, 5], 0x3e, false) as object), caps: { version: [1, 5], flags: 0x3e } } as never)).toBe("Reserved on this firmware");
     // a live identity without power and clock: bit 3 has no function there
     expect(group0Name(3, patch([1, 6], 0xfc, true))).toBe("Reserved on this firmware");
+  });
+});
+
+describe("columns of an earlier connection", () => {
+  const p: Parameters = { address: 1, device_name: "SYN", function_switches: [0, 0, 0, 0, 0, 0, 0, 0], parameters: KEYS.map((key, index) => ({ index, key, raw: 1, value: 1, unit: "" })) };
+  it("keep their values and read time and stay marked as earlier, also after a second reconnect", () => {
+    const once = unlinked([{ id: "pack-1", kind: "pack", address: 1, label: "01", values: [1], read: p, link: "L1", at: 123 }]);
+    expect(once[0]).toMatchObject({ values: [1], at: 123, earlier: true, read: undefined, link: undefined });
+    expect(unlinked(once)[0]).toMatchObject({ at: 123, earlier: true });
+  });
+  it("drop a failed read and leave placeholders unmarked", () => {
+    expect(unlinked([{ id: "pack-2", kind: "pack", address: 2, label: "02", error: "timeout" }])).toEqual([]);
+    expect(unlinked([{ id: "pack-3", kind: "pack", address: 3, label: "03", notRead: true }])[0].earlier).toBeUndefined();
   });
 });
 

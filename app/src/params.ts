@@ -97,6 +97,8 @@ export interface Source {
   link?: string;
   /** pack columns: when the read came in (ms), shown once the column is of an earlier connection */
   at?: number;
+  /** pack columns: read on an earlier connection (values kept for comparison, `read` gone): labelled „vorher“ with `at` */
+  earlier?: boolean;
   /** pack columns read over the CAN socket's parameter service (patched firmware): nothing of it is stored */
   path?: "uart1";
   /** last write of this pack at this installation (ms) and the parameters it replaced */
@@ -104,9 +106,6 @@ export interface Source {
   previous?: Parameters | null;
   /** after a write: values and switch bytes the read-back does not show as sent */
   notTaken?: { params: Set<number>; switches: Set<number> };
-  /** pack columns: a write went out but its read-back failed; the column still shows the state before it, `requested`
-   *  is what was sent (raws, switch bytes). The next read of the pack compares against it (`notTaken`). */
-  requested?: { raws: number[]; switches: number[] };
   /** pack columns: shown for a pack on the bus before anything was read from it (empty, „nicht gelesen“) */
   notRead?: boolean;
   /** pack columns: an ein/aus changed the pack and its re-read failed; bit 5 (the lock state) is shown unclear until a read */
@@ -341,6 +340,12 @@ export function withPlaceholders(s: Source[], packs: number[], readsBus: boolean
   ];
   return next.length === s.length && next.every((x, i) => x === s[i]) ? s : next;
 }
+
+/** Pack columns of another connection to the same installation: values stay for comparison, nothing to edit or undo
+ *  from. Their origin stays apart from that (`earlier`, with the read time `at`), so they keep saying „vorher“. A pack
+ *  column without an answer says nothing about the next connection's packs: it goes. */
+export const unlinked = (s: Source[]): Source[] => s.filter((x) => !(x.kind === "pack" && x.error && !x.values))
+  .map((x) => (x.kind === "pack" && (x.read || x.earlier) ? { ...x, read: undefined, link: undefined, previous: undefined, lastWritten: undefined, notTaken: undefined, earlier: true } : x));
 
 /** The read and stored columns of before no longer belong to the packs on the bus: another installation, or with
  *  „Nur ansehen“ a new connection (view-only connections share no installation, so it may be another bank; after a

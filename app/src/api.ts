@@ -13,7 +13,9 @@ export type Bus = "pack" | "can";
 /** what answered at the other bus's baud rate (`pack_at_9600`: RS485-1/2 of firmware 16.04.06 `_9600`, not the CAN socket) */
 export type OtherBus = { answered: number | null; noise: boolean; intra: boolean; busy?: boolean; pack_at_9600: boolean };
 
-export type Exported = { path: string; export_id: string; logs: number; logs_missing: number; recording: boolean; bms_records: number; bytes: number };
+/** `recorded_*`: the recording as the export read it (rows, span), not an overview from before */
+export type Exported = { path: string; export_id: string; logs: number; logs_missing: number; recording: boolean; bms_records: number; bytes: number;
+  recorded_rows: number; recorded_from: number | null; recorded_to: number | null };
 export type Named = { id: string; name: string };
 /** where an import goes (see the import dialog) */
 export type ImportInto = { kind: "same" } | { kind: "merge-anyway" } | { kind: "new"; copy: boolean } | { kind: "merge"; id: string };
@@ -183,10 +185,14 @@ export interface SerialSet { value: SerialValue | null; read_error: string | nul
 /** Recording into the history database. Off by default; changes apply at once. */
 export interface HistorySettings {
   enabled: boolean;
-  /** per installation id: `packs` null = every polled pack (also ones found later), a list = only these (empty: the
-   *  master's values only); an installation without an entry records every pack */
-  targets: Record<string, { packs: number[] | null }>;
+  /** per installation id: `packs` null = every polled pack (also ones found later), a list = only these (empty: no
+   *  pack); `system` its master values (absent: the global `system`); an installation without an entry records every
+   *  pack */
+  targets: Record<string, { packs: number[] | null; system?: boolean | null }>;
+  /** master values of an installation without its own choice */
   system: boolean;
+  /** an earlier build's one pack list, given to the installations that had recorded (shown until dismissed) */
+  moved?: { packs: number[]; sites: string[] } | null;
   /** minimum seconds between two rows per pack (0 = every poll) */
   interval_s: number;
   /** days every answer is kept; older ones become minute values */
@@ -196,8 +202,9 @@ export interface HistorySettings {
 }
 /** `held`: connected, but recording waits until the bank is checked (right bank before writing) */
 export interface HistoryStatus { settings: HistorySettings; active: boolean; path: string | null; bytes: number; rows: number;
-  /** the time of the latest row written since the app started */
-  last_row?: number | null; preparing?: boolean; held?: boolean;
+  /** the latest row written on the current (or last) connection, that connection's installation, the packs it saved
+   *  rows of and whether it saved master values */
+  last_row?: number | null; last_site?: string | null; saved_packs?: number[]; saved_system?: boolean; preparing?: boolean; held?: boolean;
   /** why it waits: no read decided yet, only boards this installation does not know yet (until „Übernehmen“), a pack of another installation */
   held_reason?: "pending" | "confirm" | "foreign" | null; error: string | null }
 /** the frame capture under Diagnosis; `full`: it stopped itself at that limit */

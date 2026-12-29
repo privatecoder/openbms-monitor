@@ -171,9 +171,10 @@ export function changeFor(c: ParamChange, keep: number): ParamChange {
   return { params: c.params, mask: c.mask.map((m, g) => (g === 0 ? m & ~keep & 0xff : m)), bits: c.bits.map((b, g) => (g === 0 ? b & ~keep & 0xff : b)) };
 }
 
-/** The source's switch changes a target keeps as it has them (`keep`): shown per target in the confirmation. */
-export const retained = (source: Change[], keep: number): Change[] =>
-  source.filter((c) => c.kind === "switch" && c.group === 0 && ((keep >> c.bit) & 1) === 1);
+/** The source's switch changes a target keeps as it has them (`keep`), each with the target's own value (`own`: its
+ *  Group0 byte as read): shown per target in the confirmation, so it never names the source's value as kept. */
+export const retained = (source: Change[], keep: number, own: number): Change[] =>
+  source.flatMap((c) => (c.kind === "switch" && c.group === 0 && ((keep >> c.bit) & 1) === 1 ? [{ ...c, on: ((own >> c.bit) & 1) === 1 }] : []));
 
 /** A retry's plan goes beyond what was confirmed for the pack: a value or bit it would change that the confirmation
  *  did not list (the pack changed meanwhile). The run stops there for review. */
@@ -236,11 +237,33 @@ export function afterUart1Write(col: Source, readCol: Source | null, written: bo
   return written ? { ...base, previous: before, lastWritten: now } : { ...base, previous: col.previous, lastWritten: col.lastWritten };
 }
 
-/** A pack column read again after a write whose read-back failed (`was.requested`): what the read does not show as
- *  sent is marked not taken; the mark of an unconfirmed write goes. */
-export const verified = (was: Source, next: Source): Source => {
-  const req = was.requested;
-  if (!req || !next.read) return { ...next, requested: undefined };
-  // a write's own read-back already says what it did not take
-  return { ...next, requested: undefined, notTaken: next.notTaken ?? notTaken(req.raws, req.switches, rawsOf(next.read), next.read.function_switches) };
-};
+/** A write that went out without a read-back (or a CAN socket write left unclear): what was sent, to which board, on
+ *  which connection. Kept apart from the column, so neither a failed read nor a full read drops it; only a read that
+ *  can speak for the same board resolves it (`reconcile`). */
+export interface Requested {
+  raws: number[]; switches: number[];
+  /** the connection (`linkNow()`) and the board (String 2 over the CAN socket; null when the read had none) */
+  link: string; serial: string | null;
+  /** when the write's answer came (ms): only a read after it can show the result */
+  at: number;
+  /** a read since showed another board at the address, or came on another connection without a board to match */
+  stale?: "otherBoard" | "unchecked";
+}
+
+export type Reconciled = { kind: "wait" } | { kind: "match"; notTaken: { params: Set<number>; switches: Set<number> } } | { kind: "otherBoard" } | { kind: "unchecked" };
+
+/** What a read (`read`, taken on `link` at `at`) says about an open unconfirmed write. Same connection: the same board
+ *  unless both serials are known and differ. Another connection: only a known, equal serial is the same board.
+ *  „match“: compared; `notTaken` is what the read does not show as sent. */
+export function reconcile(req: Requested, read: Parameters, link: string | undefined, at: number | undefined): Reconciled {
+  if (at === undefined || at <= req.at) return { kind: "wait" };
+  const serial = read.bms_serial ?? null;
+  const ownLink = link === req.link;
+  const same = ownLink ? !(req.serial && serial && serial !== req.serial) : !!req.serial && serial === req.serial;
+  if (!same) return { kind: ownLink || (req.serial && serial) ? "otherBoard" : "unchecked" };
+  return { kind: "match", notTaken: notTaken(req.raws, req.switches, rawsOf(read), read.function_switches) };
+}
+
+/** An open unconfirmed write holds its pack (no edit, no copy, no target, no second write) on its own connection while
+ *  no read showed another board there; otherwise it is a visible note that can be dismissed. */
+export const holds = (req: Requested | undefined, link: string): boolean => !!req && req.link === link && req.stale !== "otherBoard";

@@ -235,7 +235,10 @@ describe("retries", () => {
     const grown = await attemptAgain(1, g0, false, { read: async () => pack(2631, SW), stop: () => false, scope: confirmed, send: async () => ({ kind: "written" }) });
     expect(grown).toEqual({ kind: "skipped", why: "grown" });
     expect(retried(grown)).toBe(false);
-    expect(retained(changes(good(2631), good(2631), SW, [SW[0] | 0x10, ...SW.slice(1)]), keep)).toEqual([{ kind: "switch", group: 0, bit: 4, on: true }]);
+    // the source turns bit 4 on; a target that keeps it off is shown with its own „off“, never the source's „on“
+    const turned = changes(good(2631), good(2631), SW, [SW[0] | 0x10, ...SW.slice(1)]);
+    expect(retained(turned, keep, SW[0] & ~0x10)).toEqual([{ kind: "switch", group: 0, bit: 4, on: false }]);
+    expect(retained(turned, keep, SW[0] | 0x10)).toEqual([{ kind: "switch", group: 0, bit: 4, on: true }]);
     expect(scopeGrew(confirmed, confirmed)).toBe(false);
   });
 

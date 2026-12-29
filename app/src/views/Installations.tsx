@@ -165,7 +165,7 @@ function Card({ inst, maint, connected, expanded, onToggle, onParameters }: {
         <div className="flex flex-wrap items-center gap-1">
           {decideUi("installation.choose", facts).visible && <Button size="sm" variant="secondary" onClick={() => void maint.switchTo(inst.id)}>{t("inst.choose")}</Button>}
           {decideUi("installation.switchConnected", facts).visible && (
-            <Button size="sm" variant="secondary" {...may("installation.switchConnected")} onClick={() => setSwitchAsk("choose")}>{t("inst.switchOpen", { from: maint.current?.name ?? "" })}</Button>
+            <Button size="sm" variant="secondary" {...may("installation.switchConnected")} onClick={() => setSwitchAsk("choose")}>{t("inst.switchOpen", { from: maint.current?.name ?? t("conn.viewOnly") })}</Button>
           )}
           <Button size="sm" variant="ghost" disabled={actLocked(busy, false)} onClick={() => setRenaming(inst.name)} title={t("inst.rename")} aria-label={t("inst.rename")}><Pencil className="h-4 w-4" /></Button>
           <Button size="sm" variant="ghost" disabled={actLocked(busy, false)} onClick={() => act(() => api.installationArchive(inst.id, !inst.archived))} title={t(inst.archived ? "inst.unarchive" : "inst.archive")} aria-label={t(inst.archived ? "inst.unarchive" : "inst.archive")}>
@@ -231,10 +231,10 @@ function Card({ inst, maint, connected, expanded, onToggle, onParameters }: {
       {/* another installation is connected: switching ends that connection and its recording, said before it happens */}
       {switchAsk && decideUi("installation.switchConnected", facts).visible && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-discharge p-3 text-sm">
-          <p className="flex-1">{t("inst.switchAsk", { from: maint.current?.name ?? "", to: inst.name })}</p>
+          <p className="flex-1">{t("inst.switchAsk", { from: maint.current?.name ?? t("conn.viewOnly"), to: inst.name })}</p>
           <Button size="sm" variant="primary" {...may("installation.switchConnected")}
             onClick={() => { const then = switchAsk; setSwitchAsk(null); if (then === "params") onParameters(inst.id); else void maint.switchTo(inst.id); }}>
-            {t("inst.switchOpen", { from: maint.current?.name ?? "" })}
+            {t("inst.switchOpen", { from: maint.current?.name ?? t("conn.viewOnly") })}
           </Button>
           <Button size="sm" variant="ghost" onClick={() => setSwitchAsk(null)}>{t("maint.setup.cancel")}</Button>
         </div>

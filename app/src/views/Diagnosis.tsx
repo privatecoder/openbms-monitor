@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import { Gauge, RotateCcw, Trash2 } from "lucide-react";
 import { effectiveCurrent } from "../api";
 import type { PackEntry } from "../store";
-import { isFresh, useDiag, type Refs } from "../diag/store";
+import { freshOnly, isFresh, olderBaselines, useDiag, type Refs } from "../diag/store";
+import { decideUi, lockProps } from "../locks";
 import { useNow } from "../components/live";
 import type { RefPoint } from "../diag/calc";
 import { MIN_CURRENT_A, REST_CURRENT_A, flagHigh, resolutionMilliohm } from "../diag/calc";
@@ -69,12 +70,19 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
   const loaded = fresh.filter((p) => Math.abs(p.telemetry!.current) >= MIN_CURRENT_A).length;
   const waitNote = waiting.length > 0 && <p className="text-xs text-discharge">{t("diag.waitFresh", { packs: waiting.map(packNo).join(", ") })}</p>;
   const last = d.snapshots[0];
-  const innerFlags = flagHigh(d.inner, d.innerBound);
+  // a silent pack's retained estimate is neither shown as current nor compared or flagged
+  const freshAddr = fresh.map((p) => p.address);
+  const innerNow = freshOnly(d.inner, freshAddr);
+  const innerFlags = flagHigh(innerNow, freshOnly(d.innerBound, freshAddr));
+  const older = olderBaselines(d.offsets, d.zeroAt);
+  const diagFacts = { fresh: fresh.length, atRest, loaded, zeroed: !!d.zeroAt, outer: d.hasOuter(point), refs: nowComplete };
   const outerOf = (s: typeof last) => flagHigh(Object.fromEntries(Object.entries(s?.rows ?? {}).map(([a, r]) => [a, r.outer])),
     Object.fromEntries(Object.entries(s?.rows ?? {}).map(([a, r]) => [a, resolutionMilliohm(r.current)])));
   const outerFlags = outerOf(last);
   const time = (ms: number) => new Date(ms).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" });
-  const pairRows = checkPairs(pairs, (a) => (packs[a]?.telemetry ? effectiveCurrent(packs[a].telemetry!) : undefined));
+  // pairs compare only packs with current values; a pair with a silent pack is named as left out
+  const pairRows = checkPairs(pairs, (a) => (freshAddr.includes(a) && packs[a]?.telemetry ? effectiveCurrent(packs[a].telemetry!) : undefined));
+  const pairsOut = pairs.filter((p) => !freshAddr.includes(p.plus) || !freshAddr.includes(p.minus));
   const mOhm = (v: number | undefined) => (v === undefined ? "–" : fmt(v, 1, "mΩ"));
 
   return (
@@ -99,7 +107,7 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
           <p className="text-sm text-muted">{t("diag.step1Text")}</p>
           {refInputs(restIn, setRestIn, "53,20")}
           <div className="flex flex-wrap items-center gap-3">
-            <Button variant="primary" disabled={!atRest} onClick={() => { const r = d.zero(restRefs); setStaleZero(r.old); setEmptyZero(!r.saved); }}><RotateCcw className="h-4 w-4" />{t("diag.zero")}</Button>
+            <Button variant="primary" {...lockProps(decideUi("diag.zero", { source: null, chosen: scope, diag: diagFacts }), t)} onClick={() => { const r = d.zero(restRefs); setStaleZero(r.old); setEmptyZero(!r.saved); }}><RotateCcw className="h-4 w-4" />{t("diag.zero")}</Button>
             <span className={cn("text-sm", atRest ? "text-ok" : "text-muted")}>
               {atRest ? t("diag.atRest") : t("diag.notAtRest", { a: fmt(maxAbs, 1, "A"), max: fmt(REST_CURRENT_A, 1, "A") })}
             </span>
@@ -107,6 +115,7 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
           <p className="text-xs text-muted">
             {d.zeroAt ? t("diag.zeroDone", { at: time(d.zeroAt), refs: [d.hasOuter("bus") && t("diag.point.bus"), d.hasOuter("switch") && t("diag.point.switch")].filter(Boolean).join(", ") || t("diag.noBus") }) : t("diag.zeroMissing")}
           </p>
+          {older.length > 0 && <p className="text-xs text-discharge">{t("diag.olderZero", { list: older.map((o) => `${packNo(o.address)} (${o.at ? time(o.at) : t("diag.unknownTime")})`).join(", ") })}</p>}
           {waitNote}
           {staleNote(staleZero, emptyZero)}
         </Panel>
@@ -116,7 +125,7 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
           <p className="text-sm text-muted">{t("diag.step2Text", { a: MIN_CURRENT_A })}</p>
           {refInputs(nowIn, setNowIn, "53,30")}
           <div className="flex flex-wrap items-center gap-3">
-            <Button variant="primary" disabled={!d.zeroAt || !d.hasOuter(point) || !nowComplete || loaded === 0}
+            <Button variant="primary" {...lockProps(decideUi("diag.measure", { source: null, chosen: scope, diag: diagFacts }), t)}
               onClick={() => { const r = d.measure(point, nowRefs); setStaleNow(r.old); setEmptyNow(!r.saved); if (r.saved) setNowIn({}); }}>{t("diag.measure")}</Button>
             <span className="text-sm text-muted">{t("diag.loaded", { n: loaded, total: list.length })}</span>
           </div>
@@ -141,13 +150,14 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
             {list.map((p) => {
               const out = last?.rows[p.address]?.outer;
               const flags = [innerFlags.has(p.address) && t("diag.flagInner"), outerFlags.has(p.address) && t("diag.flagOuter")].filter(Boolean);
+              const live = freshAddr.includes(p.address);
               return (
                 <tr key={p.address} className="border-b border-line last:border-b-0">
                   <td className="py-2 pr-4 font-display text-lg font-semibold">{packNo(p.address)}</td>
                   <td className="py-2 pr-4 text-right">{fmt(effectiveCurrent(p.telemetry!), 2, "A")}</td>
-                  <td className={cn("py-2 pr-4 text-right", innerFlags.has(p.address) && "font-medium text-alarm")}>{d.zeroAt ? mOhm(d.inner[p.address]) : "–"}</td>
+                  <td className={cn("py-2 pr-4 text-right", innerFlags.has(p.address) && "font-medium text-alarm")}>{d.zeroAt && live ? mOhm(innerNow[p.address]) : "–"}</td>
                   <td className={cn("py-2 pr-4 text-right", outerFlags.has(p.address) && "font-medium text-alarm")}>{mOhm(out)}</td>
-                  <td className={cn("py-2", flags.length ? "text-alarm" : "text-muted")}>{flags.length ? flags.join(", ") : d.zeroAt ? t("diag.ok") : ""}</td>
+                  <td className={cn("py-2", flags.length ? "text-alarm" : "text-muted")}>{flags.length ? flags.join(", ") : !live ? t("diag.noFresh") : d.zeroAt ? t("diag.ok") : ""}</td>
                 </tr>
               );
             })}
@@ -183,8 +193,10 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
               })}
             </tbody>
           </table>
+          {pairsOut.length > 0 && <p className="mt-2 text-xs text-discharge">{t("diag.pairsLeftOut", { list: pairsOut.map((p) => `${packNo(p.plus)}/${packNo(p.minus)}`).join(", ") })}</p>}
         </Panel>
       )}
+      {pairRows.length === 0 && pairsOut.length > 0 && <p className="text-sm text-discharge">{t("diag.pairsLeftOut", { list: pairsOut.map((p) => `${packNo(p.plus)}/${packNo(p.minus)}`).join(", ") })}</p>}
       {pairRows.length === 0 && pairs.length === 0 && <p className="text-sm text-muted">{t("diag.noPairs")}</p>}
 
       {d.snapshots.length > 0 && (

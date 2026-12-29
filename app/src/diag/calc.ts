@@ -21,7 +21,8 @@ export interface Reading { current: number; pack_voltage: number; port_voltage: 
  * load switch (one value per pair). The outer offset is kept per reference point.
  */
 export type RefPoint = "bus" | "switch";
-export interface Offset { inner: number; outer?: Partial<Record<RefPoint, number>> }
+/** `at`: when this pack's offsets were taken (a pack left out of a later zeroing keeps its own time). */
+export interface Offset { inner: number; outer?: Partial<Record<RefPoint, number>>; at?: number }
 
 /** Offsets at rest: port − pack, and (if the reference voltage is known) reference − port. */
 export function zeroOffset(r: Reading, ref?: number, point: RefPoint = "bus"): Offset {

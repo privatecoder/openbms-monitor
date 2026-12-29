@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { HistorySettings } from "../api";
-import { matchesNone, modeOf, recordsNothing, targetOf, toggled, withTarget } from "./target";
+import type { HistorySettings, HistoryStatus } from "../api";
+import { matchesNone, modeOf, recordsNothing, savedHere, systemOf, targetOf, toggled, withTarget } from "./target";
 
 const base: HistorySettings = { enabled: true, targets: {}, system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 };
 
@@ -29,5 +29,36 @@ describe("recording target per installation", () => {
     expect(recordsNothing([], false)).toBe(true);
     expect(recordsNothing([], true)).toBe(false);
     expect(recordsNothing(null, false)).toBe(false);
+  });
+});
+
+describe("the master's values per installation", () => {
+  it("are kept with the target and decide the mode with it", () => {
+    const a = withTarget(base, "inst-a", [], true);
+    expect(systemOf(a, "inst-a")).toBe(true);
+    // B turns its master values off: A stays „only the master“
+    const b = withTarget(a, "inst-b", null, false);
+    expect([systemOf(b, "inst-a"), systemOf(b, "inst-b")]).toEqual([true, false]);
+    expect(modeOf(targetOf(b, "inst-a"), systemOf(b, "inst-a"))).toBe("system");
+    // no pack and no master values is a selection of none, not „only the master“
+    expect(modeOf([], false)).toBe("pick");
+    // a pack change keeps the master choice; „all“ with an own master choice stays an entry
+    expect(withTarget(a, "inst-a", [1]).targets["inst-a"]).toEqual({ packs: [1], system: true });
+    expect(withTarget(b, "inst-b", null).targets["inst-b"]).toEqual({ packs: null, system: false });
+  });
+  it("an installation without its own choice follows the global default", () => {
+    expect(systemOf({ ...base, system: false }, "inst-x")).toBe(false);
+  });
+});
+
+describe("what this connection saved", () => {
+  const st = (x: Partial<HistoryStatus>): HistoryStatus => ({ settings: base, active: true, path: null, bytes: 0, rows: 0, error: null, ...x });
+  it("is shown only for the installation whose connection saved it", () => {
+    expect(savedHere(st({ last_site: "inst-a", saved_packs: [1] }), "inst-b", null, [1, 2])).toBeNull();
+    expect(savedHere(st({ last_site: "inst-a", saved_packs: [1] }), null, null, [1])).toBeNull();
+  });
+  it("names chosen and polled packs without a row", () => {
+    expect(savedHere(st({ last_site: "inst-a", saved_packs: [1] }), "inst-a", [1, 2, 5], [1, 2, 3])).toEqual({ saved: [1], waiting: [2], system: false });
+    expect(savedHere(st({ last_site: "inst-b", saved_packs: [] }), "inst-b", null, [0, 1])).toEqual({ saved: [], waiting: [0, 1], system: false });
   });
 });

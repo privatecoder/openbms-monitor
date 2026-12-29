@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PackEntry } from "../store";
-import { FRESH_MS, isFresh, measureRows, zeroOffsets } from "./store";
+import { FRESH_MS, freshOnly, isFresh, measureRows, olderBaselines, zeroOffsets } from "./store";
 
 const NOW = 1_000_000;
 const pack = (address: number, current: number, age: number, ok = true): PackEntry => ({
@@ -18,13 +18,18 @@ describe("diagnosis freshness", () => {
 
   it("zeroes fresh packs only and keeps an old pack's earlier offsets", () => {
     const prev = { 2: { inner: 0.05, outer: { bus: 0.02 } }, 7: { inner: 0.01 } };
-    const z = zeroOffsets([pack(1, 0, 1000), pack(2, 0, 60_000)], prev, { bus: 53.2, perPair: {} }, [], NOW)!;
+    const z = zeroOffsets([pack(1, 0, 1000), pack(2, 0, 60_000)], prev, { bus: 53.2, perPair: {} }, [], NOW, 500)!;
     expect(z.old).toEqual([2]);
     expect(z.offsets[1].inner).toBeCloseTo(0.1);
     expect(z.offsets[1].outer?.bus).toBeCloseTo(0.1);
-    expect(z.offsets[2]).toEqual(prev[2]);
+    // kept with the time of the zeroing they came from, so they never look newly measured
+    expect(z.offsets[2]).toEqual({ ...prev[2], at: 500 });
+    expect(z.offsets[1].at).toBe(NOW);
     // a pack that does not answer at all keeps its offsets as well
-    expect(z.offsets[7]).toEqual(prev[7]);
+    expect(z.offsets[7]).toEqual({ ...prev[7], at: 500 });
+    expect(olderBaselines(z.offsets, NOW)).toEqual([{ address: 2, at: 500 }, { address: 7, at: 500 }]);
+    // offsets saved before the time was kept per pack count as of the zeroing
+    expect(olderBaselines({ 1: { inner: 0.1 } }, NOW)).toEqual([]);
     // nothing fresh: nothing to save
     expect(zeroOffsets([pack(2, 0, 60_000)], prev, { perPair: {} }, [], NOW)).toBeNull();
   });
@@ -35,5 +40,9 @@ describe("diagnosis freshness", () => {
     expect(Object.keys(m.rows!)).toEqual(["1"]);
     expect(m.old).toEqual([2]);
     expect(measureRows([pack(2, 20, 60_000)], off, "bus", { bus: 53.3, perPair: {} }, [], NOW).rows).toBeNull();
+  });
+
+  it("a silent pack's retained estimate is left out of what is compared", () => {
+    expect(freshOnly({ 1: 2.5, 2: 9.9 }, [1])).toEqual({ 1: 2.5 });
   });
 });
