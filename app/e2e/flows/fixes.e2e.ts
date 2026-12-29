@@ -97,6 +97,16 @@ test("X5 series confirmation: „Master freigeben“ locked while it is open", a
   await expect(release).toBeEnabled();
 });
 
+test("X7 a halted master's values are labelled as its own, not the bank's", async ({ page, sim, shot }) => {
+  await sim.open("bank3-marker-on");
+  await connect(page, sim);
+  await page.waitForTimeout(2500);
+  // over the CAN socket: the master's system values, while halted only its own pack
+  await seeKey(page, sim, "dash.srcMasterPart", { count: 1, of: 3 });
+  await expect(page.getByText(new RegExp(`${(await sim.key("dash.srcMaster")).source}$`))).toHaveCount(0);
+  await shot("halted-master");
+});
+
 test("X6 a connect error in the sidebar is shown in full", async ({ page, sim, shot }) => {
   await sim.open("one-silent");
   await (await button(page, sim, "conn.connect")).click();

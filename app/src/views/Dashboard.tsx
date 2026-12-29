@@ -18,7 +18,7 @@ import { CellAssignSheet } from "./CellAssign";
 import { useCellDb } from "../cells/store";
 import { allowedChargeA, allowedDischargeA, useAssignments } from "../cells/packCheck";
 import { cn, fmt } from "../lib/utils";
-import { bankTotals, coversBank } from "../bankTotals";
+import { bankTotals, coversBank, masterScope } from "../bankTotals";
 import { useProfile } from "../profile";
 import { packNo as no, packNo } from "../format";
 
@@ -57,7 +57,10 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
   // the line under the heading names which, and how many packs a sum covers
   const liveTm = live.map((p) => p.telemetry!);
   const { voltage, current, soc, fullAh, remainAh, source } = bankTotals(liveTm, list.length, s);
-  const sourceText = source.kind === "master" ? t("dash.srcMaster") : source.kind === "sum"
+  // the master covers itself and the slaves it polls now: halted, only itself (its profile says how many)
+  const covers = source.kind === "master" ? masterScope(profile?.master ?? null, list.length) : null;
+  const covered = covers ? covers.count : list.length;
+  const sourceText = source.kind === "master" ? (covers?.whole ? t("dash.srcMaster") : covers ? t("dash.srcMasterPart", { count: covers.count, of: list.length }) : t("dash.srcMasterUnknown")) : source.kind === "sum"
     ? source.fresh < source.of ? t("dash.srcPartial", { a: source.fresh, b: source.of }) : t("dash.srcSum") : null;
   const state: PackState = s ? packState(s.state) : current >= 1 ? "charging" : current <= -0.8 ? "discharging" : live.length ? "standby" : "unknown";
   const temps = live.flatMap((p) => p.telemetry!.cell_temperatures);
@@ -104,7 +107,7 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
             {t(`dash.head.${state}`, { p: kw(Math.abs(voltage * current)) })}
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-x-5 gap-y-1 pl-12">
-            <span className="text-muted">{t("dash.sub", { v: fmt(voltage, 1, "V"), a: fmt(current, 1, "A"), count: list.length })}{sourceText && <> · {sourceText}</>}</span>
+            <span className="text-muted">{t("dash.sub", { v: fmt(voltage, 1, "V"), a: fmt(current, 1, "A"), count: covered })}{sourceText && <> · {sourceText}</>}</span>
             {live.length > 0 && (head.allKnown || head.alarms.length > 0) && <MessagesMark alarms={head.alarms} />}
             {head.missing > 0 && <span className="text-sm font-medium text-discharge">{t("dash.statusMissing", { count: head.missing })}</span>}
             {balancingPacks > 0 && <span className="inline-flex items-center gap-1.5 text-sm text-charge"><Scale className="h-4 w-4" aria-hidden />{t("bal.packs", { count: balancingPacks })}</span>}
