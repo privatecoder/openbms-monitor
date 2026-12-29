@@ -143,6 +143,11 @@ export type UiAction =
   | "app.navigate"
   /** after a connect where nothing answered: one click connects on the other bus that answered (`available`) */
   | "connection.otherBus"
+  /** while connected over RS485: search all addresses 0–15 again; what answers beyond the polled packs joins only on
+   *  this click (`busy`: a search runs) */
+  | "connection.searchBus"
+  /** packs found outside the chosen selection: poll them too, only on this click (`available`: there are some) */
+  | "connection.addFound"
   /** Parameters: load the installation's stored parameter states */
   | "params.loadStored"
   /** open a saved file's folder (not in the preview) */
@@ -505,6 +510,12 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "connection.otherBus":
       if (!f.available || f.linkPhase !== "idle") return hide;
       return f.portHeld ? lock("lock.portHeld") : show();
+    case "connection.searchBus":
+    case "connection.addFound":
+      if (f.linkPhase !== "open" || f.way !== "bus" || f.demo) return hide;
+      if (action === "connection.addFound" && !f.available) return hide;
+      if (f.portHeld) return lock("lock.portHeld");
+      return f.busy ? lock("lock.busy") : show();
     case "params.loadStored":
       if (f.demo) return lock("lock.demo");
       return f.chosen ? show() : lock("lock.noInstallation");

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import i18n from "./i18n";
-import { connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, gatewayAnswer, mqttKeep, noAnswer, partialLine, remembersFields, tcpPortMissing } from "./connCheck";
+import { connectedForOther, endBeforeSwitch, explain, extraFound, fillFields, firstLine, gatewayAnswer, mqttKeep, noAnswer, partialLine, polledLine, remembersFields, tcpPortMissing } from "./connCheck";
 
 const t = i18n.getFixedT("de");
 const none = { answered: null, noise: false, intra: false, pack_at_9600: false };
@@ -340,5 +340,19 @@ describe("a known gateway and „Nur ansehen“", () => {
     expect(remembersFields("a")).toBe(true);
     expect(mqttKeep(null, null, ms)).toBe("none");
     expect(mqttKeep("a", null, ms)).toBe("save");
+  });
+});
+
+describe("requested, polled and answering packs", () => {
+  it("names the polled and answering addresses only where they differ from the selection", () => {
+    expect(polledLine({ mode: "count", n: 2 }, [0, 1], [0, 1], t)).toBeNull();
+    expect(polledLine({ mode: "search" }, [0, 1, 2], [0, 1, 2], t)).toBeNull();
+    expect(polledLine({ mode: "count", n: 2 }, [0, 1], [0], t)).toBe("Abgefragt: 00, 01 · antworten: 00");
+    expect(polledLine({ mode: "address", k: 3 }, [3], [], t)).toBe("Abgefragt: 03 · antworten: –");
+    expect(polledLine({ mode: "search" }, [], [], t)).toBeNull();
+  });
+  it("offers packs found outside the poll instead of adding them", () => {
+    expect(extraFound([3], [5, 3, 1])).toEqual([1, 5]);
+    expect(extraFound([0, 1], [0, 1])).toEqual([]);
   });
 });

@@ -348,6 +348,15 @@ describe("the last ones: other bus, stored parameters, files, cells, updates, pa
     expect(s("connection.otherBus", { available: true, linkPhase: "open" })).toBe("hidden");
     expect(s("connection.otherBus", { available: false, linkPhase: "idle" })).toBe("hidden");
     expect(s("connection.otherBus", { available: true, linkPhase: "idle", portHeld: true })).toBe("locked:lock.portHeld");
+    // other addresses join the polling only on an explicit click, over RS485 while connected
+    const open = { linkPhase: "open" as const, way: "bus" as const };
+    expect(s("connection.searchBus", open)).toBe("open");
+    expect(s("connection.searchBus", { ...open, busy: true })).toBe("locked:lock.busy");
+    expect(s("connection.searchBus", { ...open, portHeld: true })).toBe("locked:lock.portHeld");
+    expect(s("connection.searchBus", { ...open, way: "mqtt" as const })).toBe("hidden");
+    expect(s("connection.searchBus", { ...open, linkPhase: "idle" as const })).toBe("hidden");
+    expect(s("connection.addFound", open)).toBe("hidden");
+    expect(s("connection.addFound", { ...open, available: true })).toBe("open");
   });
   it("stored parameters need an installation; files and the cell database", () => {
     expect(s("params.loadStored", {})).toBe("open");

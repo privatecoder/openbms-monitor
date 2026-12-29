@@ -105,6 +105,20 @@ export function mergeAfterSearch(expected: number[], found: number[]): number[] 
   return [...new Set([...expected, ...found])].sort((a, b) => a - b);
 }
 
+/** The packs a search found beyond the ones polled: offered („Mit abfragen“), never added without a click. */
+export const extraFound = (polled: number[], found: number[]): number[] => found.filter((a) => !polled.includes(a)).sort((a, b) => a - b);
+
+/** While connected: the addresses actually polled and the ones answering, next to the selection asked for. Null when
+ *  every polled pack answers and the poll is the selection (nothing to tell apart). */
+export function polledLine(sel: PackSel, polled: number[], answering: number[], t: TFunction): string | null {
+  const want = selAddresses(sel);
+  const silent = polled.filter((a) => !answering.includes(a));
+  const same = want === null || (want.length === polled.length && want.every((a) => polled.includes(a)));
+  if (!polled.length || (same && !silent.length)) return null;
+  const list = (l: number[]) => (l.length ? l.map(pad).join(", ") : "–");
+  return t("conn.polledLine", { polled: list(polled), answering: list(polled.filter((a) => answering.includes(a))) });
+}
+
 /** „Keine Antwort an Adresse 00–02; gesucht: Pack 01 gefunden“ (`missing`: the expected addresses that did not answer;
  *  `found`: what the search found). */
 export function fixedSearchedLine(missing: number[], found: number[], t: TFunction): string {

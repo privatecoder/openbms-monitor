@@ -60,10 +60,10 @@ export function RecordingEntry({ scope, packs, systemAvailable, connected, onOpe
   const state = !on ? t("rec.off") : s?.active ? t("rec.onShort") : s?.held ? t("rec.heldShort") : t("rec.waiting");
   return (
     <>
-      {/* footer icon: the dot is the state (pulsing red = recording); label and state are the tooltip */}
-      <Button variant="ghost" size="icon" onClick={() => setOpen(true)}
+      {/* footer tool: the dot is the state (pulsing red = recording), the label names it; the state is the tooltip */}
+      <Button variant="ghost" size="sm" onClick={() => setOpen(true)}
         aria-label={`${t("rec.title")}: ${state}`} title={`${t("rec.title")}: ${state}`}>
-        <RecDot active={!!s?.active} />
+        <RecDot active={!!s?.active} />{t("rec.title")}
       </Button>
       <RecordingSheet open={open} onOpenChange={setOpen} rec={rec} scope={scope} packs={packs} systemAvailable={systemAvailable} connected={connected}
         onOpenHistory={() => { setOpen(false); onOpenHistory(); }} onOpenStorage={() => { setOpen(false); onOpenStorage(); }} />

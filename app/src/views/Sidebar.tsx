@@ -20,7 +20,7 @@ import { readMark } from "../bmsMemory";
 import { pollsBus, refusalOf, useWiring } from "../wiring";
 import { DIP_MAX } from "../access";
 import { useUpdate } from "../update";
-import { BAUD, connectCancelled, connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, editBroker, fixedFallback, gatewayAnswer, profileLoadNeeded, targetsForInstallation, tcpPortMissing, gapLine, initialWay, lastWay, mergeAfterSearch, mqttKeep, pruneGap, remembersFields, lastConn, noAnswer, otherBus, packsLine, packsOf, padAddress, parseSel, saveLastConn, saveLastWay, selAddresses, selText, type Gap, type PackSel } from "../connCheck";
+import { BAUD, connectCancelled, connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, editBroker, extraFound, fixedFallback, gatewayAnswer, polledLine, profileLoadNeeded, targetsForInstallation, tcpPortMissing, gapLine, initialWay, lastWay, mergeAfterSearch, mqttKeep, pruneGap, remembersFields, lastConn, noAnswer, otherBus, packsLine, packsOf, padAddress, parseSel, saveLastConn, saveLastWay, selAddresses, selText, type Gap, type PackSel } from "../connCheck";
 
 /** a wait for a busy port that was ended (cancel, new settings, a user action, a flash, the firmware view) */
 class Cancelled extends Error {}
@@ -302,6 +302,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
       // the check asks the addresses to be polled first, then the rest of 0..15: one answer is enough
       const { linked, answered, gen: linkGen, profile } = await connectWhenFree(ep, retry, connInst.current, addrsFixed);
       linkOpen.current = true;
+      linkGenRef.current = linkGen;
       // only now is this the running selection: a reconnect cancelled while it waited keeps the old one shown
       setRunSel(sel);
       stopIfCancelled();
@@ -362,14 +363,13 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
             const all = await api.scan(undefined, true);
             if (gen !== serialGen.current) return;
             const at = all.map(([a]) => a);
-            // the expected packs stay (a silent one is polled on, „ohne aktuelle Antwort“), the ones found elsewhere join
-            const merged = mergeAfterSearch(addrs, at);
+            // the expected packs stay polled (a silent one is polled on, „ohne aktuelle Antwort“); the ones found
+            // elsewhere are offered („Mit abfragen“) and join only on that click
             setMsg([linkedNote, answeredNote].filter(Boolean).join(" "));
             setGap({ expected: addrs, missing: addrs.filter((a) => !got.includes(a)), searched: at });
-            const device = (a: number) => all.find(([b]) => b === a)?.[1] ?? found.find(([b]) => b === a)?.[1];
-            onConnected(merged.map((a) => [a, device(a)]), bus);
-            await api.startPolling(merged, 2000);
-            void readSerials(at, linkGen);
+            setExtra({ found: all, linkGen });
+            onDevices(all.filter(([a]) => addrs.includes(a)));
+            void readSerials(at.filter((a) => addrs.includes(a)), linkGen);
             return;
           }
           setGap({ expected: addrs, missing: addrs.filter((a) => !got.includes(a)), searched: null });
@@ -510,6 +510,36 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
   }, [src, kind, target, connected, lost, maint.loaded]); // eslint-disable-line react-hooks/exhaustive-deps
   const suggested = suggest ? maint.installations.find((i) => i.id === suggest) ?? null : null;
 
+  // Packs found beyond the polled ones (a fallback search, or „Gesamten Bus durchsuchen“) of connection `linkGen`:
+  // offered, polled only after „Mit abfragen“, so a bulk action never reaches an address nobody chose
+  const linkGenRef = useRef(0);
+  const [extra, setExtra] = useState<{ found: [number, DeviceInfo][]; linkGen: number } | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [searchNote, setSearchNote] = useState<string | null>(null);
+  useEffect(() => { if (!connected) { setExtra(null); setSearchNote(null); } }, [connected]);
+  const extraNow = extra && extra.linkGen === linkGenRef.current ? extraFound(packs, extra.found.map(([a]) => a)) : [];
+  const scopeNote = connected && runSel ? polledLine(runSel, packs, answering, t) : null;
+  const searchBus = async () => {
+    const gen = linkGenRef.current;
+    setSearching(true); setSearchNote(null);
+    try {
+      const all = await api.scan(undefined, true);
+      if (gen !== linkGenRef.current) return;
+      const more = extraFound(packs, all.map(([a]) => a));
+      setExtra({ found: all, linkGen: gen });
+      setSearchNote(more.length ? null : t("conn.searchNoMore"));
+    } catch (e) { setSearchNote(String(e)); } finally { setSearching(false); }
+  };
+  const addFound = async () => {
+    if (!extra || extra.linkGen !== linkGenRef.current) return;
+    const merged = mergeAfterSearch(packs, extraNow);
+    const device = (a: number) => extra.found.find(([b]) => b === a)?.[1];
+    setExtra(null);
+    onConnected(merged.map((a) => [a, device(a)]), bus);
+    await api.startPolling(merged, 2000).catch((e) => setSearchNote(String(e)));
+    void readSerials(merged, extra.linkGen);
+  };
+
   // Another installation or bus chosen while not connected: the installation's stored port of the bus fills the
   // fields, the last working connection the bus and pack count (`fillFields`). The address counts as asked, so the
   // gateway preselection above does not switch back. A port edited in the installations view is taken over too.
@@ -637,8 +667,10 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
         <BatteryCharging className="h-6 w-6 text-ok" aria-hidden />
         <span className="font-display text-xl font-semibold">{t("app")}</span>
       </div>
-      {/* navigation scrolls if it ever gets long; connection and settings stay fixed at the bottom */}
-      <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3 pb-4">
+      {/* navigation and connection scroll as one region, so a short window (600 px) or a long message never squeezes
+          the navigation away; connect and disconnect stick to its lower edge, the footer tools stay fixed */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <nav className="flex-1 space-y-1 px-3 pb-4">
         {[["dashboard", LayoutDashboard], ["history", ChartLine], ["cells", Database], ["installations", Building2],
           ...(maintenance ? [["diag", Gauge], ["params", SlidersHorizontal], ["firmware", Cpu]] : []), ["about", Info]].map(([id, Icon]) => {
           const I = Icon as typeof LayoutDashboard;
@@ -801,9 +833,25 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
             </span>
           </div>
         )}
+        {/* requested, polled and answering apart; other addresses join only on a click */}
+        {scopeNote && <p className="text-xs text-muted">{scopeNote}</p>}
+        {extraNow.length > 0 && (
+          <p className="text-xs text-discharge">
+            {t("conn.extraFound", { list: extraNow.map(padAddress).join(", ") })}{" "}
+            <button className="underline hover:text-ink disabled:opacity-60" {...lockProps(decideUi("connection.addFound", { ...facts, demo: isDemo, available: true, busy: searching }), t)} onClick={() => void addFound()}>{t("conn.addFound")}</button>
+          </p>
+        )}
+        {/* only where the poll may miss packs: a fixed selection, a single pack (a master reporting no slaves), a silent one */}
+        {(runSel?.mode !== "search" || packs.length <= 1 || scopeNote !== null || searchNote) && decideUi("connection.searchBus", { ...facts, demo: isDemo, busy: searching }).visible && (
+          <p className="text-xs text-muted">
+            <button className="underline hover:text-ink disabled:opacity-60" {...lockProps(decideUi("connection.searchBus", { ...facts, demo: isDemo, busy: searching }), t)} onClick={() => void searchBus()}>{searching ? t("conn.searching") : t("conn.searchBus")}</button>
+            {searchNote && <span className="ml-2">{searchNote}</span>}
+          </p>
+        )}
           </>
         )}
-        <div className="flex gap-2">
+        {/* stays at the lower edge of the scroll region while the block above is longer than the window */}
+        <div className="sticky bottom-0 z-10 -mx-5 flex gap-2 bg-surface px-5 py-1">
           <Button variant="primary" className="flex-1" {...lockProps(decideUi("connection.connect", { ...facts,
             ready: src === "mqtt" ? !!mq.host && !!mq.base && !!mq.port : !!target.trim(), tcpNoPort: src !== "mqtt" && kind === "tcp" && tcpPortMissing(target), loaded: src === "mqtt" ? !mqLoading : !packsLoading }), t)} onClick={() => connect()}>
             {busy ? t("conn.checking") : connected ? t("conn.reconnect") : t("conn.connect")}
@@ -879,20 +927,23 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
           {isDemo && <p className="text-sm text-discharge">{t("conn.demo")}</p>}
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1 border-t border-line px-3 py-3">
+      </div>
+      {/* the two tools carry a visible label (the dot alone and the wrench meant nothing without hovering); language and
+          theme move to a second line when the labels need the room */}
+      <div className="flex shrink-0 flex-wrap items-center gap-1 border-t border-line px-3 py-3">
+        <RecordingEntry scope={maint.installation} packs={packs} systemAvailable={bus === "can"} connected={connected} onOpenHistory={() => setView("history")} onOpenStorage={() => setView("about")} />
+        {/* maintenance functions: a toggle, highlighted while on */}
+        <Button variant="ghost" size="sm" onClick={() => setMaintenance(!maintenance)} {...lockProps(decideUi("app.navigate", facts), t)}
+          aria-pressed={maintenance} title={t("maintToggle")}
+          className={cn(maintenance && "bg-sunken text-ink")}>
+          <Wrench className="h-4 w-4" />{t("maintShort")}
+        </Button>
+        <span className="flex-1" />
         <Button variant="ghost" size="sm" onClick={() => i18n.changeLanguage(i18n.language === "de" ? "en" : "de")}>
           <Languages className="h-4 w-4" />{i18n.language.toUpperCase()}
         </Button>
-        <span className="flex-1" />
         <Button variant="ghost" size="icon" onClick={() => setDark(!dark)} aria-label="Theme">
           {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-        </Button>
-        <RecordingEntry scope={maint.installation} packs={packs} systemAvailable={bus === "can"} connected={connected} onOpenHistory={() => setView("history")} onOpenStorage={() => setView("about")} />
-        {/* maintenance functions: an icon toggle, highlighted while on; the label is the tooltip */}
-        <Button variant="ghost" size="icon" onClick={() => setMaintenance(!maintenance)} {...lockProps(decideUi("app.navigate", facts), t)}
-          aria-pressed={maintenance} aria-label={t("maintToggle")} title={t("maintToggle")}
-          className={cn(maintenance && "bg-sunken text-ink")}>
-          <Wrench className="h-4 w-4" />
         </Button>
       </div>
     </aside>
