@@ -29,7 +29,8 @@ impl Charge {
     }
 }
 
-/// The charge after against before: a SOC step of `SOC_STEP` or more, another learned full capacity or cycle count.
+/// The charge after against before: a SOC step of `SOC_STEP` or more, a learned full capacity moved by `FULL_STEP` or
+/// more, or another cycle count.
 pub fn charge_differs(before: &Charge, after: &Charge) -> bool {
     (after.soc - before.soc).abs() >= SOC_STEP || (after.full_ah - before.full_ah).abs() >= FULL_STEP || after.cycles != before.cycles
 }

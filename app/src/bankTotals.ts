@@ -1,7 +1,7 @@
 import { effectiveCurrent, type SystemValues, type Telemetry } from "./api";
 
-/** Where the dashboard's bank totals come from: the master's system values (the whole bank), the sum of the packs
- *  with a fresh answer (`fresh` of `of` listed), or nothing yet. */
+/** Where the dashboard's bank totals come from: the master's system values (itself and the slaves it polls, or only
+ *  its own pack while halted), the sum of the packs with a fresh answer (`fresh` of `of` listed), or nothing yet. */
 export type TotalsSource = { kind: "master" } | { kind: "sum"; fresh: number; of: number } | { kind: "none" };
 
 export interface BankTotals { voltage: number; current: number; soc: number; fullAh: number; remainAh: number; source: TotalsSource }

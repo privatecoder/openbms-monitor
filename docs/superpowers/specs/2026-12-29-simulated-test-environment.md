@@ -487,10 +487,9 @@ app/e2e-out/             // git-ignored: shots/<scenario>/<flow>/<lang>/<nn>-<st
 
 ```ts
 test("F3 upgrade recognised", async ({ page, sim, shot }) => {
-  await sim.open("one-light154", { view: "firmware", speed: 10 });          // lang from the project
-  await seeKey(page, sim, "maint.live.master", { text: /EMU1101-EXT Light 1\.5\.4/ });
-  await sim.pick("/sim/images/EMU1101-EXT Light 1.5.7.ehex");
-  await (await button(page, sim, "fw.chooseImage")).click();
+  await sim.open("one-light154", { view: "firmware" });                      // lang from the project
+  await panelReady(page, sim);                                               // flows/steps.ts
+  await chooseImage(page, sim, "EMU1101-EXT Light 1.5.7.ehex");
   await shot("image-chosen");
   …
   await seeKey(page, sim, "fw.okTitle"); await shot("result");
@@ -498,10 +497,11 @@ test("F3 upgrade recognised", async ({ page, sim, shot }) => {
 });
 ```
 
-- `sim.open(id, { view, speed, fault, ui })` sets `localStorage.lang` in an init script, opens
-  `/?sim=<id>&view=…`, waits for `window.__sim`, hides the overlay.
+- `sim.open(id, { view, speed, fault, ui })` opens `/?sim=<id>&lang=<project>&speed=…` (`lang` in the URL; the app
+  stores it), waits for `window.__sim` and hides the overlay unless `ui: true`.
 - `seeKey(page, sim, key, vars?)` resolves the text with the app's own `t` in the page (`__sim.t`), so assertions hold in DE
-  and EN without hard-coded strings; regex vars for values.
+  and EN without hard-coded strings. Given variables are translated and escaped (a regex as a value does not work);
+  variables left out match anything.
 - `shot(step)` writes the PNG for the current project's language; numbered per flow.
 - A `page.on("console")` guard fails the test on `sim: … not simulated`, React errors and unhandled rejections.
 - Every flow ends with a `sim.state()` assertion on the backend side (pack firmware, store records, pending, marker),
@@ -544,8 +544,9 @@ by `decideUi`, never by an ad-hoc condition.
 
 ### Connection
 
-- [ ] C1: the sidebar's port and bus come from the installation; „answered 00“; the polled set matches the selection
-      (search / count / address); recording waits until the bank is decided.
+- [ ] C1: the sidebar's port and bus come from the installation; a single pack answers as 00; a bank of four found by
+      search: quiet master → 00–03, polling master → 01–03 without an answer from 00; the polled set matches the
+      selection (search / count / address); recording follows the bank check.
 - [ ] C2: the profile line names the master's build (listed name; unlisted: version + build id; old: not supported;
       OEM: no 0x64); polling follows the master's slave count only in search mode; „Wartung aktiv“ when the marker is on.
 - [ ] C3: no answer → clear message, other-bus probe offered on USB only; 9600 finding named.
@@ -700,7 +701,7 @@ Order matters: T1–T2 first (seam and vectors), then the core, then the harness
    `sim/filePicker.tsx`, `sim/i18n.ts`. Test: `sim/scenarios.test.ts` (every scenario boots a `World`, ids and images
    resolve, addresses DIP, intended duplicates only where the scenario says so, no non-documentation IPs).
 9. **T8 Harness.** `@playwright/test` (exact version) as devDependency, `app/e2e/playwright.config.ts`,
-   `fixtures.ts`, `report.ts`, the flow files above, npm scripts, CI step. Each flow: DE and EN, `sim.state()`
+   `fixtures.ts`, `report.mjs`, the flow files above, npm scripts, CI step. Each flow: DE and EN, `sim.state()`
    assertion at the end.
 10. **T9 Docs.** AGENTS.md: layout entries for `app/src/sim/` and `app/e2e/`, the commands, the rule „a change of
     `firmware_start`/`write_parameters`/`maint_*` sequencing needs the matching `sim/` change“. No CHANGELOG line (no

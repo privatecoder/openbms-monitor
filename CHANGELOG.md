@@ -10,15 +10,15 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Full 1.6.8: a per-pack full detection under Parameters (OEM, Monitor or Active, with threshold and cell spread), checked against the firmware's own parameter rules before saving and saved one pack at a time with a read-back. New help pages for the full detection, its live view and Event6 bit 7.
 - Read-only MCP server (`openbms-monitor --mcp`): an AI program such as Claude Code or Claude Desktop can read an installation's stored data (recording, health report, cell analysis, alarms, parameter states, BMS archive, firmware logs, cell datasheets, help) and the running app's live values, without writing anything or causing a bus request.
 - About → AI access (MCP), off by default: share all or chosen installations, full serial numbers on request, an expert switch for numeric read-only SQL on the recording, the neutral labels the AI sees, the client entry with the app's path and a self-check. On Windows a failed update says to close AI programs first.
-- Post-flash check after flashing from the pack bus panel: every address against its state before the flash (identity and version for a known image, serial number, parameters, charge, stored firmware proof), a re-read on the quiet bus, „Connect again“ with the installation's port and pack selection (also over Home Assistant) and the packs that do not answer.
-- Recording per installation: all packs, a selection or none, and the master's values as their own switch. An earlier app-wide pack filter moves to the installations that recorded, by a database migration with a backup copy; a notice says so once.
+- Post-flash check after flashing from the pack bus panel: every address against its state before the flash (identity, version and any required firmware proof for a known image; serial number, parameters and charge for every image, so an unknown custom image confirms only restart, board and values), a re-read on the quiet bus, „Connect again“ with the installation's port and pack selection (also over Home Assistant) and the packs that do not answer.
+- Recording per installation: all packs, a selection or no packs, and the master's values as their own switch (with no packs, only the enabled and available master values are recorded). An earlier app-wide pack filter moves to the installations that recorded, by a database migration with a backup copy; a notice says so once.
 
 **Improved**
 
 - Parameters: the pack picker stays usable while the maintenance marker is read, and the toolbar says why reading is locked. The multi-pack confirmation shows what each pack actually gets and which Group0 bits it keeps; "Read target now" reads an unread pack without closing the edit; columns of an earlier connection are labelled "before" with their read time.
-- Parameters: a write whose read-back failed stays "Write unconfirmed" until a read of the same board confirms it (over the CAN socket: the same BMS serial). Until then the pack is not edited, copied or written again; an edit made for another board is discarded.
+- Parameters: a write whose read-back failed stays "Write unconfirmed". On that connection the pack is not edited, copied or written again until a fresh read compares the same board (a known BMS serial must match) or shows a different one, which releases it without confirming the write and discards an edit made for the old board. After reconnecting, an open write is a notice that can be dismissed.
 - Parameter files are never overwritten (a second export gets a suffix), files of the same name open as separate columns, and broken TOML names its line.
-- Firmware: progress, result and flash series stay when leaving the view, and leaving is locked while a flash holds the port. The result is green only when transfer, restart, board, identity and comparison were all checked, otherwise it names the open check; the series and the installation's flash log follow the same rule.
+- Firmware: progress, result and flash series stay when leaving the view, and leaving is locked while a flash holds the port. The result is green only after a successful transfer, restart, matching board and unchanged values, and for a known image also matching identity and version plus any proof it requires (an unknown custom image cannot be verified by version); otherwise it names the open check; the series and the installation's flash log follow the same rule.
 - Flash series: the confirmation names a custom image with file name, checksum and port and closes when image, search, port or targets change; a stopped series names the pack and why; the summary counts verified, stopped and not reached packs.
 - Maintenance: „Release master“ is locked (also in the backend) while a flash series of the installation is confirmed or running and needs a whole DIP slave count 0–15; flashing is locked while the port shows another installation's master.
 - Pack bus panel: never stops a running monitor by itself, and says per pack whether its serial number was read, is missing, blank or shared.
@@ -42,8 +42,8 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 
 **For contributors**
 
-- Development simulator: `npm run dev` with `/?sim=` runs the app against simulated banks (dev server only; `tools/check_sim_bundle.sh` keeps it out of the production bundle).
-- Bilingual Playwright walkthroughs (`npm run e2e`) with screenshots and a contact sheet, also run in CI.
+- Development simulator: in `app/`, run `npm run dev` and open `/?sim=` for the catalog, then choose a bank (dev server only; `tools/check_sim_bundle.sh` keeps it out of the production bundle).
+- Walkthroughs: `npm run e2e` runs the DE and EN walkthroughs with screenshots; `npm run e2e:report` afterwards builds the contact sheet, `npm run e2e:shots` does both. CI runs the walkthroughs.
 - New release flow: `tools/release_macos.sh` builds, signs and uploads macOS locally; the workflow builds Windows and writes `latest.json` once all three update packages are on the release.
 
 ## 0.4.6-beta — 2026-11-28
