@@ -43,7 +43,7 @@ const NUMBERS: &[(&str, &[&str])] = &[
 /// The rates (`{value, basis}`) of the current section.
 const RATES: &[&str] = &["standard_charge", "standard_discharge", "pulse_charge", "pulse_discharge"];
 const POINT: &[&str] = &["temp_c", "temp_min_c", "temp_max_c", "soc_min_pct", "soc_max_pct", "value"];
-/// No table is cut: the response budget decides how many complete models fit (the longest bundled table has 156).
+// No table is cut: the response budget decides how many complete models fit (the longest bundled table has 156).
 
 fn num(v: Option<&Value>) -> Option<Value> {
     v.filter(|x| x.is_number() && x.as_f64().is_some_and(f64::is_finite)).cloned()

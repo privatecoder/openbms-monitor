@@ -130,17 +130,18 @@ pub fn current(root: Option<&DataRoot>) -> Policy {
 
 /// The policy file for a change (app side): the default when there is none, an error when it exists but cannot be read
 /// or is of an unknown or newer layout, so a change never treats an unreadable grant as absent.
-pub fn for_change(dir: &std::path::Path) -> Result<Policy, ()> {
+pub fn for_change(dir: &std::path::Path) -> Res<Policy> {
+    let unreadable = || Fail::new(Code::LayoutUnknown, 42);
     let path = dir.join(schema::POLICY_FILE);
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Policy::default()),
-        Err(_) => return Err(()),
+        Err(_) => return Err(unreadable()),
         Ok(_) => {}
     }
-    let bytes = DataRoot::at(dir).and_then(|r| r.read_small(schema::POLICY_FILE, MAX_BYTES)).ok_or(())?;
+    let bytes = DataRoot::at(dir).and_then(|r| r.read_small(schema::POLICY_FILE, MAX_BYTES)).ok_or_else(unreadable)?;
     match parse(&bytes) {
         Ok(Some(p)) => Ok(p),
-        _ => Err(()),
+        _ => Err(unreadable()),
     }
 }
 
