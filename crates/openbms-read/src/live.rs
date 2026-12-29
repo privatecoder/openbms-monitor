@@ -158,17 +158,33 @@ fn system_values(s: &SystemValues) -> Value {
 
 /// The snapshot as the endpoint sends it: sanitized and scoped. Under a restricted scope nothing is shown for „Nur ansehen“, an installation out of scope, or a bank that is
 /// not confirmed or unverifiable.
+/// The visibility rule of a live link under a policy: „Nur ansehen“ only under the full scope; an installation only
+/// while in scope and, under a restricted scope, with a confirmed or unverifiable bank. The app applies it when it
+/// builds the snapshot; the MCP side applies it again to what it received, under the policy of admission and of
+/// publication (`visible`).
+pub fn allowed(installation: Option<&str>, bank: &str, policy: &Policy) -> bool {
+    match installation {
+        None => !policy.scope.restricted(),
+        Some(i) => policy.scope.allows(i) && (!policy.scope.restricted() || bank == "confirmed" || bank == "unverifiable"),
+    }
+}
+
+/// What a hidden link answers: nothing about it (no source, bank or generation).
+pub fn hidden() -> Value {
+    json!({ "app_version": APP_VERSION, "protocol": PROTOCOL, "live": "out_of_scope", "time_zone": out::time_zone() })
+}
+
+/// A received snapshot passes `policy`: hidden ones stay hidden, visible ones must satisfy the rule here too.
+pub fn visible(v: &Value, policy: &Policy) -> bool {
+    v["live"] == "ok" && allowed(v["installation"].as_str(), v["bank"].as_str().unwrap_or(""), policy)
+}
+
 pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
+    if !allowed(g.installation.as_deref(), g.bank.as_str(), policy) {
+        return hidden();
+    }
     let mut head = json!({ "app_version": APP_VERSION, "protocol": PROTOCOL, "generation": g.token, "source_kind": g.source_kind.map(crate::sanitize::source_kind),
         "bank": g.bank.as_str(), "time_zone": out::time_zone() });
-    let in_scope = match &g.installation {
-        None => !policy.scope.restricted(),
-        Some(i) => policy.scope.allows(i) && (!policy.scope.restricted() || matches!(g.bank, Bank::Confirmed | Bank::Unverifiable)),
-    };
-    if !in_scope {
-        head["live"] = json!("out_of_scope");
-        return head;
-    }
     head["live"] = json!("ok");
     head["installation"] = json!(g.installation);
     head["installation_label"] = json!(g.installation.as_ref().and(g.label).map(crate::sanitize::installation_label));
@@ -446,6 +462,13 @@ mod tests {
         assert_eq!(snapshot(&gen_with(Some("a"), Bank::Unverifiable), &only_a, now)["live"], "ok");
         let hidden = snapshot(&gen_with(Some("b"), Bank::Confirmed), &only_a, now);
         assert!(hidden.get("packs").is_none() && hidden.get("installation").is_none());
+        // nothing about the hidden link: no source, bank or generation
+        assert!(hidden.get("bank").is_none() && hidden.get("source_kind").is_none() && hidden.get("generation").is_none());
+        // the MCP side applies the same rule to what it received
+        let shown = snapshot(&gen_with(None, Bank::Unconfirmed), &all, now);
+        assert!(visible(&shown, &all) && !visible(&shown, &only_a), "view-only received under a wider policy");
+        let foreign = snapshot(&gen_with(Some("a"), Bank::Foreign), &all, now);
+        assert!(visible(&foreign, &all) && !visible(&foreign, &only_a));
     }
 
     #[test]

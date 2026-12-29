@@ -87,7 +87,7 @@ pub fn latest_values(ctx: &Ctx, args: &Value) -> Res<Out> {
             .or_fail()?,
         None => None,
     };
-    Ok(Out { value: json!({ "source": "recording", "packs": out_packs, "system": system, "time_zone": out::time_zone() }), insts: vec![inst.id] })
+    Ok(Out { value: json!({ "source": "recording", "packs": out_packs, "system": system, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
 const METRICS: &[&str] = &["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct", "voltage_v", "temp_max_c", "temp_min_c"];
@@ -138,7 +138,7 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
         let value = series_value(&h, &inst.id, from, to, &packs, &metrics, system, cells_pack, points, raw_from)?;
         let (bytes, numbers) = out::cost(&value);
         if bytes <= out::MAX_BYTES && numbers <= out::MAX_NUMBERS {
-            return Ok(Out { value, insts: vec![inst.id] });
+            return Ok(Out { value, insts: vec![inst.id], live: false });
         }
         if points <= 4 {
             return Err(Fail::new(Code::RangeTooLarge, 80));
@@ -197,7 +197,7 @@ pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
     let filter = filter_hash(args, &["pack", "from", "to"]);
     let resume = Cursor::resume(super::cursor_arg(args)?, "history_rows", &inst.id, ctx.policy.scope_tag(), filter, 1..=1)?;
     let h = ctx.history()?;
-    let Some(sid) = site_id(&h, &inst.id)? else { return Ok(Out { value: json!({ "rows": [], "cursor": null }), insts: vec![inst.id] }) };
+    let Some(sid) = site_id(&h, &inst.id)? else { return Ok(Out { value: json!({ "rows": [], "cursor": null }), insts: vec![inst.id], live: false }) };
     let hwm = match &resume {
         Some(c) => c.hwm,
         None => h.conn.query_row("SELECT IFNULL(MAX(t), 0) FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4", params![sid, pack, from, to], |r| r.get(0)).or_fail()?,
@@ -243,7 +243,7 @@ pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
         last = t;
         items.push(item);
     }
-    Ok(Out { value: json!({ "pack": pack, "rows": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id] })
+    Ok(Out { value: json!({ "pack": pack, "rows": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
 pub fn events(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -307,7 +307,7 @@ pub fn events(ctx: &Ctx, args: &Value) -> Res<Out> {
         last = (start, id);
         items.push(item);
     }
-    Ok(Out { value: json!({ "events": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id] })
+    Ok(Out { value: json!({ "events": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
 /// One day's throughput of one pack while it is collected.
@@ -466,7 +466,7 @@ pub fn daily_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
     };
     let (from, to) = (page.from, page.to);
     let all_days = crate::query::health::local_days(from, to);
-    let empty = || Ok(Out { value: json!({ "days": [], "cursor": null }), insts: vec![inst.id.clone()] });
+    let empty = || Ok(Out { value: json!({ "days": [], "cursor": null }), insts: vec![inst.id.clone()], live: false });
     let Some(sid) = site_id(&h, &inst.id)? else { return empty() };
     let Some(day0) = all_days.iter().position(|d| *d == page.day).filter(|d| d + 1 < all_days.len()) else { return empty() };
     let page_packs: Vec<u8> = page.packs.iter().skip(page.pack_off).take(4).copied().collect();
@@ -505,7 +505,7 @@ pub fn daily_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
             "method": "ah_charged/ah_discharged: signed current of consecutive raw rows of one session integrated linearly (split at zero crossings and day boundaries); intervals longer than 3x the session's median interval are not counted. ah_net_minute_est: minute rows, mean current x 60 s, net only (estimate)." });
         let (bytes, numbers) = out::cost(&value);
         if bytes <= out::MAX_BYTES && numbers <= out::MAX_NUMBERS {
-            return Ok(Out { value, insts: vec![inst.id] });
+            return Ok(Out { value, insts: vec![inst.id], live: false });
         }
     }
     Err(Fail::new(Code::RangeTooLarge, 83))

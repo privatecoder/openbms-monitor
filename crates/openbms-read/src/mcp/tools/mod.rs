@@ -15,11 +15,16 @@ use std::time::Duration;
 pub struct Out {
     pub value: Value,
     pub insts: Vec<String>,
+    /// a live snapshot: checked against the live visibility rule again before publishing
+    pub live: bool,
 }
 
 impl Out {
     pub fn new(value: Value) -> Self {
-        Out { value, insts: vec![] }
+        Out { value, insts: vec![], live: false }
+    }
+    pub fn of(value: Value, insts: Vec<String>) -> Self {
+        Out { value, insts, live: false }
     }
 }
 

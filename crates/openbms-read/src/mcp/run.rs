@@ -116,6 +116,10 @@ fn publish(env: &Env, before: &Policy, out: Out, shown: &[String], expert: bool)
     policy::still_allows(before, &now, &ids, expert).map_err(|c| Fail::new(c, 134))?;
     let now = now.expect("checked");
     let mut v = out.value;
+    // a live snapshot passes the rule under the policy now as well
+    if out.live && !crate::live::visible(&v, &now) {
+        v = crate::live::hidden();
+    }
     if before.full_serials && !now.full_serials {
         remask(&mut v, shown);
     }
@@ -245,18 +249,18 @@ mod tests {
         fn switch_off(ctx: &Ctx, _: &Value) -> Res<Out> {
             let dir = ctx.root.as_ref().unwrap().path();
             std::fs::write(dir.join("ai-access.json"), Policy::default().to_json()).unwrap();
-            Ok(Out { value: Value::Bool(true), insts: vec!["a".into()] })
+            Ok(Out { value: Value::Bool(true), insts: vec!["a".into()], live: false })
         }
         fn narrow(ctx: &Ctx, _: &Value) -> Res<Out> {
             let p = Policy { enabled: true, scope: Scope::Only { installations: ["b".to_string()].into() }, ..Policy::default() };
             std::fs::write(ctx.root.as_ref().unwrap().path().join("ai-access.json"), p.to_json()).unwrap();
-            Ok(Out { value: Value::Bool(true), insts: vec!["a".into()] })
+            Ok(Out { value: Value::Bool(true), insts: vec!["a".into()], live: false })
         }
         fn unmask(ctx: &Ctx, _: &Value) -> Res<Out> {
             let shown = ctx.serial("SYN123456789");
             let p = Policy { enabled: true, ..Policy::default() };
             std::fs::write(ctx.root.as_ref().unwrap().path().join("ai-access.json"), p.to_json()).unwrap();
-            Ok(Out { value: serde_json::json!({ "s": shown }), insts: vec![] })
+            Ok(Out { value: serde_json::json!({ "s": shown }), insts: vec![], live: false })
         }
         let gate = Gate::default();
         let e = env("run-off", &on());
@@ -273,6 +277,24 @@ mod tests {
         assert_eq!(call(&gate, &e, tool(narrow_unnamed), Value::Null, CancelFlag::default()).await.unwrap_err().code, Code::UnknownInstallation);
         let e = env("run-mask", &Policy { full_serials: true, ..on() });
         assert_eq!(call(&gate, &e, tool(unmask), Value::Null, CancelFlag::default()).await.unwrap(), serde_json::json!({ "s": "…6789" }));
+    }
+
+    /// restricted → all → restricted during a call: a view-only or foreign snapshot fetched in between is hidden.
+    #[tokio::test]
+    async fn a_live_snapshot_passes_the_rule_under_the_policy_at_publication() {
+        fn view_only(_: &Ctx, _: &Value) -> Res<Out> {
+            Ok(Out { value: serde_json::json!({ "live": "ok", "installation": null, "bank": "unconfirmed", "packs": [1] }), insts: vec![], live: true })
+        }
+        fn foreign_a(_: &Ctx, _: &Value) -> Res<Out> {
+            Ok(Out { value: serde_json::json!({ "live": "ok", "installation": "a", "bank": "foreign", "packs": [1] }), insts: vec!["a".into()], live: true })
+        }
+        let gate = Gate::default();
+        let e = env("run-live", &Policy { scope: Scope::Only { installations: ["a".to_string()].into() }, ..on() });
+        for t in [view_only as crate::mcp::tools::Run, foreign_a] {
+            let v = call(&gate, &e, tool(t), Value::Null, CancelFlag::default()).await.unwrap();
+            assert_eq!(v["live"], "out_of_scope");
+            assert!(v.get("packs").is_none());
+        }
     }
 
     /// A tool that does its work in Rust and ignores the flag still publishes nothing after a cancellation.

@@ -59,7 +59,7 @@ pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
             "cell_types": types, "groups": groups, "pairs": pairs,
         }));
     }
-    Ok(Out { value: json!({ "installations": out, "snapshots": "independent" }), insts: ids })
+    Ok(Out { value: json!({ "installations": out, "snapshots": "independent" }), insts: ids, live: false })
 }
 
 /// Retention of the recording (`history.meta` key `settings`), numbers only.
@@ -107,7 +107,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
     };
     Ok(Out {
         value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording_retention": retention, "snapshots": "independent" }),
-        insts: vec![inst.id],
+        insts: vec![inst.id], live: false
     })
 }
 
@@ -144,7 +144,7 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
         items.push(json!({ "id": s.id, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
             "board": store::board_of(s.bms_serial.as_deref(), current), "switches_unconfirmed": unconfirmed }));
     }
-    Ok(Out { value: json!({ "snapshots": items, "cursor": next }), insts: vec![inst.id] })
+    Ok(Out { value: json!({ "snapshots": items, "cursor": next }), insts: vec![inst.id], live: false })
 }
 
 /// One block decoded; `compare_to` another (both owners in scope).
@@ -218,6 +218,7 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
         value: json!({ "snapshot": head(&snap), "compare_to": other.as_ref().map(head), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
             "note": "Group0 bits 3..7 depend on the firmware the block was read under; no name is given for them." }),
         insts,
+        live: false,
     })
 }
 
@@ -265,7 +266,7 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
         last = *rid;
         items.push(item);
     }
-    Ok(Out { value: json!({ "pack": pack, "count": count, "newest_read_t": out::t_opt(newest), "records": items, "cursor": next }), insts: vec![inst.id] })
+    Ok(Out { value: json!({ "pack": pack, "count": count, "newest_read_t": out::t_opt(newest), "records": items, "cursor": next }), insts: vec![inst.id], live: false })
 }
 
 pub fn firmware_logs(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -291,5 +292,5 @@ pub fn firmware_logs(ctx: &Ctx, args: &Value) -> Res<Out> {
         items.push(json!({ "address": l.address, "t": out::t(l.at), "t_ms": l.at, "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS),
             "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS) }));
     }
-    Ok(Out { value: json!({ "logs": items, "cursor": next }), insts: vec![inst.id] })
+    Ok(Out { value: json!({ "logs": items, "cursor": next }), insts: vec![inst.id], live: false })
 }

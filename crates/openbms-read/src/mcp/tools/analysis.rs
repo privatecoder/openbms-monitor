@@ -70,7 +70,7 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
             let Some((from, to)) = health::site_span(&h.conn, &inst.id, from, to).map_err(|e| h.fail_of(&e))? else {
                 return Ok(Out {
                     value: json!({ "packs": [], "pairs": [], "cursor": null, "note": "no recording in the period" }),
-                    insts: vec![inst.id],
+                    insts: vec![inst.id], live: false
                 });
             };
             let packs = match asked {
@@ -91,7 +91,7 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
     let Some(day0) = all_days.iter().position(|d| *d == pinned.day).filter(|d| d + 1 < all_days.len()) else {
         return Ok(Out {
             value: json!({ "packs": [], "pairs": [], "cursor": null }),
-            insts: vec![inst.id],
+            insts: vec![inst.id], live: false
         });
     };
     let page: Vec<u8> = pinned.packs.iter().skip(pinned.pack_off).take(4).copied().collect();
@@ -177,7 +177,7 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
         });
         let (bytes, numbers) = out::cost(&value);
         if bytes <= out::MAX_BYTES && numbers <= out::MAX_NUMBERS {
-            return Ok(Out { value, insts: vec![inst.id] });
+            return Ok(Out { value, insts: vec![inst.id], live: false });
         }
     }
     Err(Fail::new(Code::RangeTooLarge, 90))
@@ -209,7 +209,7 @@ pub fn cell_analysis(ctx: &Ctx, args: &Value) -> Res<Out> {
             "units": "deviations in mV from the row median; r_mohm in milliohm; slice and total times in ms" });
         let (bytes, numbers) = out::cost(&value);
         if bytes <= out::MAX_BYTES && numbers <= out::MAX_NUMBERS {
-            return Ok(Out { value, insts: vec![inst.id] });
+            return Ok(Out { value, insts: vec![inst.id], live: false });
         }
     }
     Err(Fail::new(Code::RangeTooLarge, 93))
