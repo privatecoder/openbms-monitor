@@ -14,13 +14,13 @@ import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
 import { CONN_TIMEOUT_MS, RECONNECT_TRIES, reconnectDelay, useNow, waitText } from "../components/live";
 import { packBusy } from "../control";
-import { busyMessage, busyWaitStep, errorKey, pickable, portBusy, portKey, preselect, refusalParams, saveOffer, storedPort, withPort, type PortKind } from "../maint";
+import { busyMessage, busyWaitStep, errorKey, pickable, portBusy, portKey, refusalParams, saveOffer, storedPort, withPort, type PortKind } from "../maint";
 import { RecordingEntry, useHistoryStatus } from "./Recording";
 import { readMark } from "../bmsMemory";
 import { pollsBus, refusalOf, useWiring } from "../wiring";
 import { DIP_MAX } from "../access";
 import { useUpdate } from "../update";
-import { BAUD, connectCancelled, connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, editBroker, fixedFallback, profileLoadNeeded, targetsForInstallation, tcpPortMissing, gapLine, initialWay, lastWay, mergeAfterSearch, mqttSaveAction, pruneGap, lastConn, noAnswer, otherBus, packsLine, packsOf, padAddress, parseSel, saveLastConn, saveLastWay, selAddresses, selText, type Gap, type PackSel } from "../connCheck";
+import { BAUD, connectCancelled, connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, editBroker, fixedFallback, gatewayAnswer, profileLoadNeeded, targetsForInstallation, tcpPortMissing, gapLine, initialWay, lastWay, mergeAfterSearch, mqttKeep, pruneGap, remembersFields, lastConn, noAnswer, otherBus, packsLine, packsOf, padAddress, parseSel, saveLastConn, saveLastWay, selAddresses, selText, type Gap, type PackSel } from "../connCheck";
 
 /** a wait for a busy port that was ended (cancel, new settings, a user action, a flash, the firmware view) */
 class Cancelled extends Error {}
@@ -267,7 +267,9 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
     let sel: PackSel = { mode: "search" };
     let addrsFixed: number[] = [];
     try {
-      localStorage.setItem("conn.source", src);
+      // „Nur ansehen“ leaves nothing behind: its fields and broker live only for this session
+      const keep = remembersFields(connInst.current);
+      if (keep) localStorage.setItem("conn.source", src);
       if (src === "mqtt") {
         const used = mq, owner = connInst.current, stored = mqStored;
         await api.connectMqtt(used, owner);
@@ -276,10 +278,10 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
         onConnected([], "can");
         setSince(Date.now()); setLost(false);
         let note = "";
-        // kept only after a connect that worked: a first broker for the installation, the "view only" one always
+        // kept only after a connect that worked: a first broker for the installation; „Nur ansehen“ keeps none
         if (!retry) {
           const name = maint.installations.find((i) => i.id === owner)?.name ?? "";
-          const action = owner ? mqttSaveAction(stored, used) : "save";
+          const action = mqttKeep(owner, stored, used);
           if (action === "save") {
             await api.saveMqttSettings(owner, used).then(() => { setMqStored(used); if (owner) note = t("conn.mqtt.saved", { name }); }, () => {});
           } else if (action === "ask" && owner) setMqttAsk({ inst: owner, name, settings: used });
@@ -293,8 +295,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
       // cancelled, or the choice changed, while the setting was read: nothing is opened
       stopIfCancelled();
       if (connectedForOther(connInst.current, maintRef.current.chosen())) throw new ConnectCancelled();
-      localStorage.setItem("conn.kind", kind); localStorage.setItem(`conn.${kind}`, target); localStorage.setItem("conn.bus", bus);
-      if (!connInst.current) localStorage.setItem("conn.packs", selText(sel));
+      if (keep) { localStorage.setItem("conn.kind", kind); localStorage.setItem(`conn.${kind}`, target); localStorage.setItem("conn.bus", bus); }
       // the address as checked (`tcpPortMissing` trims): a pasted space never reaches the backend
       const ep: Endpoint = kind === "tcp" ? { kind, addr: target.trim(), bus } : { kind, path: target, bus };
       const range = (n: number) => Array.from({ length: n }, (_, i) => i);
@@ -482,25 +483,32 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
     return () => { un.then((f) => f()); };
   }, []);
 
-  // A gateway (TCP) linked to exactly one active installation chooses it; several: the current one if it is among
-  // them, else a hint to pick. A serial port never changes the choice. Only a new address asks again, so an explicit
-  // choice afterwards (also „Nur ansehen“) stays.
+  // A gateway (TCP) linked to exactly one active installation other than the chosen one is suggested with
+  // „Übernehmen“, never switched to by itself; several: a hint to pick unless the chosen one is among them. A serial
+  // port never changes the choice. Only a new address asks again, and an answer for an address or a choice changed
+  // meanwhile is dropped (`gatewayAnswer`), so an explicit choice (also „Nur ansehen“) stays.
   const [pickHint, setPickHint] = useState(false);
+  const [suggest, setSuggest] = useState<string | null>(null);
   const asked = useRef<string | null>(null);
+  const targetRef = useRef(target); targetRef.current = target;
+  useEffect(() => { setSuggest(null); }, [maint.installation, target, kind, src]);
   useEffect(() => {
     // only for the RS485 network tab: a gateway hidden behind the Home Assistant tab chooses nothing
-    if (isDemo || src !== "bus" || kind !== "tcp" || connected || lost || busy || !target.trim()) { setPickHint(false); return; }
+    if (isDemo || src !== "bus" || kind !== "tcp" || connected || lost || busy || !target.trim()) { setPickHint(false); setSuggest(null); return; }
     if (!maint.loaded || asked.current === target.trim().toLowerCase()) return;
     const timer = setTimeout(() => {
       asked.current = target.trim().toLowerCase();
+      const req = { target, chosen: maint.installation };
       api.maintInstallationsOf({ kind: "tcp", addr: target, bus }, true).then((known) => {
-        const d = preselect(maint.installation, known);
+        const d = gatewayAnswer(req, { target: targetRef.current, chosen: maintRef.current.installation }, known);
+        if (d.do === "stale") return;
         setPickHint(d.do === "pick");
-        if (d.do === "use") void maint.switchTo(d.id);
+        setSuggest(d.do === "suggest" ? d.id : null);
       }).catch(() => {});
     }, 400);
     return () => clearTimeout(timer);
   }, [src, kind, target, connected, lost, maint.loaded]); // eslint-disable-line react-hooks/exhaustive-deps
+  const suggested = suggest ? maint.installations.find((i) => i.id === suggest) ?? null : null;
 
   // Another installation or bus chosen while not connected: the installation's stored port of the bus fills the
   // fields, the last working connection the bus and pack count (`fillFields`). The address counts as asked, so the
@@ -673,6 +681,12 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
             </select>
             {!maint.installation && <p className="text-xs text-muted">{t("conn.viewOnlyHint")}</p>}
             {pickHint && <p className="text-xs text-discharge">{t("conn.pickHint")}</p>}
+            {suggested && !fixed && (
+              <p className="text-xs text-discharge">
+                {t("conn.gatewayOf", { name: suggested.name })}{" "}
+                <button className="underline hover:text-ink" onClick={() => { setSuggest(null); void maint.switchTo(suggested.id); }}>{t("conn.gatewayTake")}</button>
+              </p>
+            )}
           </div>
         )}
         <div className="grid grid-cols-2 gap-1 rounded-md bg-sunken p-1">

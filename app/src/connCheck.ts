@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import type { Bus, Installation, MqttSettings, OtherBus } from "./api";
-import { storedPort } from "./maint";
+import { preselect, storedPort } from "./maint";
 import { DIP_MAX } from "./access";
 import { decode, kindOf } from "./errors";
 
@@ -15,6 +15,16 @@ const pad = (a: number) => String(a).padStart(2, "0");
 export function noAnswer(e: unknown): NoAnswer | null {
   const v = decode(e);
   return v?.kind === "no-answer" ? { noise: !!v.noise, intra: !!v.intra, busy: !!v.busy } : null;
+}
+
+/** What the installations of a gateway address (TCP) offer, asked for `req` and answered now (`now`): an answer for
+ *  an address or a choice changed meanwhile is `stale` and dropped. The chosen installation is never switched by
+ *  itself: one other installation is a suggestion („Übernehmen“), several without the chosen one ask to pick. */
+export function gatewayAnswer(req: { target: string; chosen: string | null }, now: { target: string; chosen: string | null }, known: Pick<Installation, "id">[]):
+  { do: "stale" } | { do: "keep" } | { do: "suggest"; id: string } | { do: "pick" } {
+  if (req.target.trim().toLowerCase() !== now.target.trim().toLowerCase() || req.chosen !== now.chosen) return { do: "stale" };
+  const d = preselect(now.chosen, known);
+  return d.do === "use" ? { do: "suggest", id: d.id } : d;
 }
 
 /** the backend stopped connecting on „Abbrechen“ */
@@ -251,6 +261,15 @@ export function mqttSaveAction(stored: MqttSettings | null, used: MqttSettings):
     && stored.tls === used.tls && stored.base === used.base;
   return same ? "none" : "ask";
 }
+
+/** `mqttSaveAction` for the connection's installation; „Nur ansehen“ (null) keeps nothing, the broker lives only for
+ *  this session like the connection fields (`remembersFields`). */
+export const mqttKeep = (owner: string | null, stored: MqttSettings | null, used: MqttSettings): "save" | "none" | "ask" =>
+  owner ? mqttSaveAction(stored, used) : "none";
+
+/** Whether a connect stores its fields (kind, address or port, bus, pack choice, source) for the next start: with an
+ *  installation only; „Nur ansehen“ leaves nothing behind. */
+export const remembersFields = (owner: string | null) => owner !== null;
 
 /** One edit of a broker form: a password filled in from storage belongs to its host, port, user and TLS, so changing
  *  any of them clears it (it must never reach another broker); the topic prefix may change with it kept. A password
