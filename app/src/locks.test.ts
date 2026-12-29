@@ -37,6 +37,12 @@ describe("installation card", () => {
     expect(state("installation.choose", {})).toBe("hidden");
     expect(state("installation.choose", { subject: "B", source: "mqtt" })).toBe("hidden");
   });
+  it("another installation while connected: only the explicit disconnect-and-open", () => {
+    expect(state("installation.switchConnected", { subject: "B", source: "bus" })).toBe("open");
+    expect(state("installation.switchConnected", { subject: "B", source: "mqtt", busy: true })).toBe("locked:lock.busy");
+    expect(state("installation.switchConnected", { subject: "B" })).toBe("hidden");
+    expect(state("installation.switchConnected", { source: "bus" })).toBe("hidden");
+  });
 });
 
 describe("sidebar connection", () => {

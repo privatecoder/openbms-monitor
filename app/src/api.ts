@@ -25,7 +25,8 @@ export type ImportPreview = {
 export type ImportApplied = {
   target: string; target_name: string; recording_rows: number; recording_events: number; logs_copied: number; bms_records_added?: number; already: boolean;
   report: { boards_added?: number; snapshots_added?: number; bms_records_added?: number; logs_added?: number; logs_missing?: number;
-    not_taken?: { cell_types?: Record<string, string>; groups?: string | null; pairs?: string | null; diagnosis?: string | null; notifications?: string | null; devices?: string | null }; master_serial_not_taken?: string | null };
+    not_taken?: { cell_types?: Record<string, string>; groups?: string | null; pairs?: string | null; diagnosis?: string | null; notifications?: string | null; devices?: string | null;
+      wiring?: string | null; mqtt?: string | null; packs?: string | null }; master_serial_not_taken?: string | null };
 };
 export type OpenImport = { export_id: string; installation: string; name: string; started: number };
 

@@ -155,7 +155,7 @@ const resources = {
           address: "Die Verbindung fragt genau dieses eine Pack ab, ohne Suche; antwortet es nicht, sucht sie.",
         } },
         ports: { title: "Anschlüsse", edit: "Ändern", can: "CAN-Buchse (RS485) · 9600 Baud", pack: "RS485-1/2-Bus · 19200 Baud", none: "nicht eingerichtet", more: "weitere" }, masterSerial: "Master-SN {{serial}}", lastConnect: "zuletzt verbunden {{at}}",
-        choose: "Wählen", rename: "Umbenennen", archive: "Archivieren (alles bleibt, wird nicht mehr angeboten)", unarchive: "Zurückholen", delete: "Löschen",
+        choose: "Wählen", switchOpen: "„{{from}}“ trennen und öffnen", switchAsk: "„{{from}}“ ist verbunden. Öffnen trennt diese Verbindung, ihre Aufzeichnung endet; danach ist „{{to}}“ gewählt.", rename: "Umbenennen", archive: "Archivieren (alles bleibt, wird nicht mehr angeboten)", unarchive: "Zurückholen", delete: "Löschen",
         suggest: "Übernommen aus den alten Daten von {{endpoint}}. Dieser Anschluss gehört zur Anlage „{{name}}“. Passt das, die Daten dorthin übernehmen.",
         mergeWith: "Mit Anlage „{{name}}“ zusammenführen", mergeInto: "Zusammenführen mit", mergePick: "Anlage wählen …", merge: "Zusammenführen",
         merged: "Mit „{{name}}“ zusammengeführt. Was dort schon eingestellt war, blieb; der Rest steht im Protokoll der Übernahme.",
@@ -165,7 +165,7 @@ const resources = {
           button: "Exportieren …", running: "Exportiere …",
           recording_one: "Aufzeichnung mitnehmen ({{count}} Wert, mit Meldungen)", recording_other: "Aufzeichnung mitnehmen ({{count}} Werte, mit Meldungen)",
           recordingHint: "Die Aufzeichnung kann groß sein. Ohne sie enthält die Datei Platinen, Zelltypen, Gruppen und Paare, Diagnose, alle Parameterstände und die Update-Protokolle.",
-          done: "Gespeichert: {{file}} ({{mb}} MB, {{logs}} Protokolle).", withRecording: "Mit Aufzeichnung.", withoutRecording: "Ohne Aufzeichnung.", bmsRecords_one: "Mit 1 archivierten BMS-Datensatz.", bmsRecords_other: "Mit {{count}} archivierten BMS-Datensätzen.", missing_one: "{{count}} Protokoll fehlt auf der Platte und steht nur im Verzeichnis.", missing_other: "{{count}} Protokolle fehlen auf der Platte und stehen nur im Verzeichnis.",
+          done: "Gespeichert: {{file}} ({{mb}} MB, {{logs}} Protokolle).", withRecording: "Mit Aufzeichnung.", withRecordingSpan: "Mit Aufzeichnung: {{count}} Werte, {{from}} bis {{to}}.", withoutRecording: "Ohne Aufzeichnung.", bmsRecords_one: "Mit 1 archivierten BMS-Datensatz.", bmsRecords_other: "Mit {{count}} archivierten BMS-Datensätzen.", missing_one: "{{count}} Protokoll fehlt auf der Platte und steht nur im Verzeichnis.", missing_other: "{{count}} Protokolle fehlen auf der Platte und stehen nur im Verzeichnis.",
         },
         imp: {
           button: "Anlage importieren …", title: "Importieren: {{name}}", go: "Importieren", running: "Importiere …", resume: "Fortsetzen",
@@ -182,7 +182,8 @@ const resources = {
           already: "Schon importiert (in „{{name}}“).", done: "Importiert in „{{name}}“: {{list}}.",
           archived: "Die Anlage war beim Export archiviert und kommt archiviert an (unter „Archivierte zeigen“).", abandon: "Aufgeben",
           abandonHint: "Der Import wird nicht fortgesetzt; was er schon übernommen hat, bleibt. Die Anlage lässt sich dann wieder löschen und zusammenführen. Dieselbe Datei kann später erneut importiert werden.",
-          notTaken: "Abweichende Einstellungen der Datei wurden nicht übernommen (die vorhandenen gelten).",
+          notTakenList: "Von der Datei nicht übernommen, die vorhandenen gelten: {{list}}.", checkPorts: "Anschlüsse von „{{name}}“ prüfen (Anlagen → Anschlüsse).",
+          cat: { cell_types: "Zelltypen", groups: "Gruppen", pairs: "Paare", diagnosis: "Diagnose", notifications: "Mitteilungen", devices: "Geräte", wiring: "Anschluss des Wechselrichters", mqtt: "Home-Assistant-Broker", packs: "Pack-Auswahl", master_serial: "Seriennummer des Masters" },
           res: {
             boards_one: "{{count}} Platine", boards_other: "{{count}} Platinen", snapshots_one: "{{count}} Parameterstand", snapshots_other: "{{count}} Parameterstände",
             bmsRecords_one: "{{count}} BMS-Datensatz", bmsRecords_other: "{{count}} BMS-Datensätze",
@@ -889,6 +890,7 @@ const resources = {
           uart0: "RS485-1/2",
           none: "kein Wechselrichter",
         },
+        saveFailed: "Nicht gespeichert: {{err}}. Es gilt weiter die gespeicherte Angabe.", retry: "Erneut speichern",
         unset: "Für diese Anlage ist nicht angegeben, wie der Wechselrichter angeschlossen ist. Über RS485-1/2 arbeitet die App trotzdem, wenn der Bus beim Mithören ruhig ist; über die RS485-Adern der CAN-Buchse sendet sie erst mit der Angabe.",
         setUnder: "Unter Anlagen festlegen",
         note: {
@@ -1521,7 +1523,7 @@ const resources = {
           address: "The connection polls exactly this one pack, without a search; if it does not answer, it searches.",
         } },
         ports: { title: "Ports", edit: "Change", can: "CAN socket (RS485) · 9600 baud", pack: "RS485-1/2 bus · 19200 baud", none: "not set up", more: "more" }, masterSerial: "master SN {{serial}}", lastConnect: "last connected {{at}}",
-        choose: "Choose", rename: "Rename", archive: "Archive (everything stays, no longer offered)", unarchive: "Bring back", delete: "Delete",
+        choose: "Choose", switchOpen: "Disconnect “{{from}}” and open", switchAsk: "“{{from}}” is connected. Opening ends that connection and its recording; then “{{to}}” is chosen.", rename: "Rename", archive: "Archive (everything stays, no longer offered)", unarchive: "Bring back", delete: "Delete",
         suggest: "Taken over from the old data of {{endpoint}}. That endpoint belongs to the installation “{{name}}”. If that fits, move the data there.",
         mergeWith: "Merge with installation “{{name}}”", mergeInto: "Merge with", mergePick: "Choose installation …", merge: "Merge",
         merged: "Merged with “{{name}}”. What was set there stayed; the rest is in the log of the move.",
@@ -1531,7 +1533,7 @@ const resources = {
           button: "Export …", running: "Exporting …",
           recording_one: "Include the recording ({{count}} value, with messages)", recording_other: "Include the recording ({{count}} values, with messages)",
           recordingHint: "The recording can be large. Without it the file holds boards, cell types, groups and pairs, diagnosis, all parameter states and the update logs.",
-          done: "Saved: {{file}} ({{mb}} MB, {{logs}} logs).", withRecording: "With recording.", withoutRecording: "Without recording.", bmsRecords_one: "With 1 archived BMS record.", bmsRecords_other: "With {{count}} archived BMS records.", missing_one: "{{count}} log is missing on disk and is only listed.", missing_other: "{{count}} logs are missing on disk and are only listed.",
+          done: "Saved: {{file}} ({{mb}} MB, {{logs}} logs).", withRecording: "With recording.", withRecordingSpan: "With recording: {{count}} values, {{from}} to {{to}}.", withoutRecording: "Without recording.", bmsRecords_one: "With 1 archived BMS record.", bmsRecords_other: "With {{count}} archived BMS records.", missing_one: "{{count}} log is missing on disk and is only listed.", missing_other: "{{count}} logs are missing on disk and are only listed.",
         },
         imp: {
           button: "Import installation …", title: "Import: {{name}}", go: "Import", running: "Importing …", resume: "Resume",
@@ -1548,7 +1550,8 @@ const resources = {
           already: "Imported before (into “{{name}}”).", done: "Imported into “{{name}}”: {{list}}.",
           archived: "The installation was archived when exported and arrives archived (under “Show archived”).", abandon: "Give up",
           abandonHint: "The import is not resumed; what it has taken stays. The installation can then be deleted and merged again. The same file can be imported again later.",
-          notTaken: "Differing settings of the file were not taken (the existing ones apply).",
+          notTakenList: "Not taken from the file, the existing ones apply: {{list}}.", checkPorts: "Check the ports of “{{name}}” (Installations → Ports).",
+          cat: { cell_types: "cell types", groups: "groups", pairs: "pairs", diagnosis: "diagnosis", notifications: "notifications", devices: "devices", wiring: "inverter connection", mqtt: "Home Assistant broker", packs: "pack selection", master_serial: "master serial number" },
           res: {
             boards_one: "{{count}} board", boards_other: "{{count}} boards", snapshots_one: "{{count}} parameter state", snapshots_other: "{{count}} parameter states",
             bmsRecords_one: "{{count}} BMS record", bmsRecords_other: "{{count}} BMS records",
@@ -2255,6 +2258,7 @@ const resources = {
           uart0: "RS485-1/2",
           none: "no inverter",
         },
+        saveFailed: "Not saved: {{err}}. The stored setting still applies.", retry: "Save again",
         unset: "This installation does not say how the inverter is connected. Over RS485-1/2 the app still works when the bus is quiet while it listens; over the CAN socket's RS485 pair it sends only with the setting.",
         setUnder: "Set it under Installations",
         note: {

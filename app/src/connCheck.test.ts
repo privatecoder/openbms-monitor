@@ -100,6 +100,10 @@ describe("sidebar fields after a change of installation or bus", () => {
     expect(fillFields({ control: can, endpoints: [] }, "pack", null, "installation")).toEqual({ kind: "tcp", target: "192.0.2.10:4196", bus: "can" });
     // the RS485-1/2 port by the shared rule: the first endpoint that is not the CAN socket, also a gateway
     expect(fillFields({ control: can, endpoints: ["tcp:192.0.2.10:4196", "tcp:192.0.2.11:4196"] }, "pack", null, "bus")).toEqual({ kind: "tcp", target: "192.0.2.11:4196", bus: "pack" });
+    // only an RS485-1/2 port and the default CAN socket bus: the sole route is taken, not an empty USB field
+    expect(fillFields({ control: null, endpoints: ["serial:/dev/cu.test"] }, "can", null, "installation")).toEqual({ kind: "serial", target: "/dev/cu.test", bus: "pack" });
+    // a bus the user chose stays chosen
+    expect(fillFields({ control: null, endpoints: ["serial:/dev/cu.test"] }, "can", null, "bus")).toEqual({ kind: "serial", target: "", bus: "can" });
     // „Nur ansehen“: nothing changes
     expect(fillFields(null, "pack", null, "installation")).toBeNull();
   });

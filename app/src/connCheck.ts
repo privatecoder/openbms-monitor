@@ -181,14 +181,19 @@ export function lastConn(installation: string): LastConn | null {
  *  stored port for the chosen bus wins; the remembered last connection gives the bus (the packs are the installation's
  *  setting, `packsOf`), and its
  *  address/port only where no port is stored for that bus. A new installation without a remembered connection whose
- *  current bus has no port takes its CAN socket. Without either: an empty USB field, so no port of another
+ *  current bus has no port takes the port of the other bus. Without either: an empty USB field, so no port of another
  *  installation stays. null for „Nur ansehen“: the fields stay as they are. */
 export function fillFields(inst: Pick<Installation, "control" | "endpoints"> | null, bus: Bus, last: LastConn | null, on: "installation" | "bus"): { kind: "tcp" | "serial"; target: string; bus: Bus } | null {
   if (!inst) return null;
   const remembered = on === "installation" ? last : null;
   let b = remembered?.bus ?? bus;
   let stored = storedPort(inst, b);
-  if (on === "installation" && !last && !stored && inst.control) { b = "can"; stored = storedPort(inst, b); }
+  // a new installation without a remembered connection whose current bus has no port: its sole configured route
+  if (on === "installation" && !last && !stored) {
+    const o = other(b);
+    const s = storedPort(inst, o);
+    if (s) { b = o; stored = s; }
+  }
   if (stored) return { ...stored, bus: b };
   if (last && last.bus === b) return { kind: last.kind, target: last.target, bus: b };
   return { kind: "serial", target: "", bus: b };

@@ -9,6 +9,9 @@ import { flashBlocked, keyLabel, pendingPackLabel } from "./maint";
 export type UiAction =
   // Installations view, per installation card (`subject`)
   | "installation.choose"
+  /** another installation while one is connected: one explicit „A trennen und B öffnen“ (also for its stored
+   *  parameter states), never a silent switch */
+  | "installation.switchConnected"
   | "installation.editWiring"
   | "installation.editPacks"
   | "installation.delete"
@@ -297,6 +300,9 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
   switch (action) {
     case "installation.choose":
       return own || f.source !== null ? hide : show();
+    case "installation.switchConnected":
+      if (own || f.source === null) return hide;
+      return f.busy ? lock("lock.busy") : show();
     case "installation.editWiring":
       if (f.loaded === false) return lock("lock.loading");
       // the bus rule is bound when an RS485 connection opens; over MQTT nothing is sent to a BMS

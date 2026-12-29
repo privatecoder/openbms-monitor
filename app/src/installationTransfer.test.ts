@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import i18n from "./i18n";
-import { bundleName, importChoices, importResult } from "./views/InstallationTransfer";
+import { bundleName, importChoices, importResult, notTakenKeys } from "./views/InstallationTransfer";
 import type { ImportPreview } from "./api";
 
 const t = i18n.getFixedT("de");
@@ -32,6 +32,15 @@ describe("installation transfer", () => {
     }
     const r = importResult({ target: "inst-1", target_name: "Bank", recording_rows: 10, recording_events: 2, logs_copied: 1, already: false,
       report: { boards_added: 2, snapshots_added: 1, not_taken: { groups: "[1]" } } }, "Bank", t);
-    expect(r).toBe("Importiert in „Bank“: 2 Platinen, 1 Parameterstand, 1 Protokoll, 10 Werte und 2 Meldungen der Aufzeichnung. Abweichende Einstellungen der Datei wurden nicht übernommen (die vorhandenen gelten).");
+    expect(r).toBe("Importiert in „Bank“: 2 Platinen, 1 Parameterstand, 1 Protokoll, 10 Werte und 2 Meldungen der Aufzeichnung. Von der Datei nicht übernommen, die vorhandenen gelten: Gruppen.");
+  });
+  it("names a kept pack selection, wiring or broker and points to the destination's ports", () => {
+    const r = importResult({ target: "inst-1", target_name: "Bank", recording_rows: 0, recording_events: 0, logs_copied: 0, already: false,
+      report: { boards_added: 0, snapshots_added: 0, not_taken: { packs: "{\"mode\":\"count\",\"n\":2}", mqtt: "{}" } } }, "Bank", t);
+    expect(r).toContain("nicht übernommen, die vorhandenen gelten: Home-Assistant-Broker, Pack-Auswahl.");
+    expect(r).toContain("Anschlüsse von „Bank“ prüfen");
+    // the values themselves (a broker's address or user) are never shown
+    expect(r).not.toContain("count");
+    expect(notTakenKeys({ not_taken: { wiring: "x", cell_types: { 2: "y" } }, master_serial_not_taken: "SYN-2" })).toEqual(["cell_types", "wiring", "master_serial"]);
   });
 });
