@@ -137,6 +137,8 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - AI access rejects stale edits from another window and clears old grants when an installation is restored. The live view keeps its bank check during polling and refreshes installation labels after an interrupted import.
 - MCP clients use installation-specific snapshot references for parameter comparisons. Archive entries no longer show database row numbers. The Windows live connection retries busy pipes and Check can restart a stopped listener.
 - After a failed update on Windows the app says to close AI programs with MCP access and try again.
+- The dashboard names the master's values as its own pack while its marker is on, also with a fixed pack address, and claims no pack count when the coverage is unknown.
+- A release refused because a flash series is still open explains why in its own words.
 
 ## 0.4.6-beta — 2026-11-28
 
