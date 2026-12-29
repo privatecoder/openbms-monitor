@@ -68,16 +68,15 @@ impl DataRoot {
 
     fn regular(&self, p: &Path) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(p) else { return false };
-        if !meta.file_type().is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            meta.dev() == self.dev
+            meta.file_type().is_file() && meta.dev() == self.dev
         }
         #[cfg(not(unix))]
-        true
+        {
+            meta.file_type().is_file()
+        }
     }
 
     /// A small allow-listed file read whole (policy, user cells); None when missing, not regular or over `max` bytes.
@@ -383,11 +382,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_symlinked_file_is_not_opened() {
         let r = root("db-symlink");
         let elsewhere = fixture::temp_dir("db-symlink-target");
         drop(fixture::history(&elsewhere.join("history.sqlite")));
-        #[cfg(unix)]
         {
             std::os::unix::fs::symlink(elsewhere.join("history.sqlite"), r.path().join("history.sqlite")).unwrap();
             assert_eq!(open(Some(&r), DbFile::History, &dl(), |_| Ok(())).err().unwrap().code, Code::NoRecording);

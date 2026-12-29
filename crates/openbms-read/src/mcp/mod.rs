@@ -41,6 +41,8 @@ pub fn parse(args: &[String]) -> Option<Args> {
         return None;
     }
     let mut out = Args { mode: Mode::Serve, data_dir: None, live_dir: None };
+    // `while let`, not `for`: the test-only flags take their value from the same iterator
+    #[allow(clippy::while_let_on_iterator)]
     while let Some(a) = it.next() {
         match a.as_str() {
             "--check" if out.mode == Mode::Serve => out.mode = Mode::Check,

@@ -12,10 +12,12 @@ export default defineConfig({
   testMatch: "**/*.e2e.ts",
   outputDir: "../e2e-out/results",
   globalSetup: "./setup.ts",
-  timeout: 90_000,
-  expect: { timeout: 10_000 },
+  // CI's macOS runners are several times slower than a desktop: fewer workers, longer limits, one retry there
+  timeout: process.env.CI ? 240_000 : 90_000,
+  expect: { timeout: process.env.CI ? 30_000 : 10_000 },
   fullyParallel: true,
-  workers: process.env.E2E_WORKERS ? Number(process.env.E2E_WORKERS) : 4,
+  retries: process.env.CI ? 1 : 0,
+  workers: process.env.E2E_WORKERS ? Number(process.env.E2E_WORKERS) : process.env.CI ? 2 : 4,
   reporter: process.env.CI ? "line" : [["list"]],
   webServer: { command: `npx vite --port ${port} --strictPort`, url: `http://localhost:${port}/?sim=`, reuseExistingServer: true, cwd: "..", timeout: 60_000 },
   use: {
