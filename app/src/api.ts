@@ -13,7 +13,9 @@ export type Bus = "pack" | "can";
 /** what answered at the other bus's baud rate (`pack_at_9600`: RS485-1/2 of firmware 16.04.06 `_9600`, not the CAN socket) */
 export type OtherBus = { answered: number | null; noise: boolean; intra: boolean; busy?: boolean; pack_at_9600: boolean };
 
-export type Exported = { path: string; export_id: string; logs: number; logs_missing: number; recording: boolean; bms_records: number; bytes: number };
+/** `recorded_*`: the recording as the export read it (rows, span), not an overview from before */
+export type Exported = { path: string; export_id: string; logs: number; logs_missing: number; recording: boolean; bms_records: number; bytes: number;
+  recorded_rows: number; recorded_from: number | null; recorded_to: number | null };
 export type Named = { id: string; name: string };
 /** where an import goes (see the import dialog) */
 export type ImportInto = { kind: "same" } | { kind: "merge-anyway" } | { kind: "new"; copy: boolean } | { kind: "merge"; id: string };

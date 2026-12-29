@@ -149,8 +149,8 @@ export function ImportPanel({ onDone }: { onDone: () => Promise<void> }) {
 }
 
 /** Export one installation: with or without its recording, to a file the user picks. `reload` reads the
- *  installation's overview again: on opening (a recording begun since the card opened is offered) and right before the
- *  export, whose result names the rows and the span it took. */
+ *  installation's overview again on opening (a recording begun since the card opened is offered); the result names the
+ *  rows and the span the export itself took. */
 export function ExportRow({ inst, recorded, reload }: { inst: Installation; recorded: number; reload: () => Promise<InstallationOverview | null> }) {
   const { t, i18n } = useTranslation();
   const [recording, setRecording] = useState(false);
@@ -166,12 +166,12 @@ export function ExportRow({ inst, recorded, reload }: { inst: Installation; reco
     if (!path) return;
     setBusy(true);
     try {
-      // checked again now: what the export takes, said in its result
-      const v = await reload();
       const r = await api.installationExport(inst.id, path, recording);
+      void reload();
       const file = r.path.split(/[\\/]/).pop() ?? r.path;
-      const rec = r.recording && v?.recorded
-        ? t("inst.exp.withRecordingSpan", { count: v.recorded, from: date(v.recorded_from ?? 0), to: date(v.recorded_to ?? 0) })
+      // what the export read, in its own snapshot (a row recorded meanwhile is not claimed)
+      const rec = r.recording && r.recorded_rows
+        ? t("inst.exp.withRecordingSpan", { count: r.recorded_rows, from: date(r.recorded_from ?? 0), to: date(r.recorded_to ?? 0) })
         : t(r.recording ? "inst.exp.withRecording" : "inst.exp.withoutRecording");
       setMsg({ text: `${t("inst.exp.done", { file, mb: mb(r.bytes), logs: r.logs })} ${rec}` + (r.bms_records ? ` ${t("inst.exp.bmsRecords", { count: r.bms_records })}` : "") + (r.logs_missing ? ` ${t("inst.exp.missing", { count: r.logs_missing })}` : ""), error: false });
     } catch (e) { const k = errorKey(e); setMsg({ text: t(k.key, k.params), error: true }); }
