@@ -122,3 +122,24 @@ test("C6 link lost: reconnecting, not „disconnected by user“", async ({ page
   await page.waitForTimeout(4000);
   await shot("reconnected");
 });
+
+for (const quiet of [false, true]) {
+  test(`C3 wrong bus on the USB port, master ${quiet ? "quiet" : "polls"}: the hint names the pack the retry finds`, async ({ page, sim, shot }) => {
+    await sim.open("bank4-oem");
+    if (quiet) await sim.call("dip", 0);
+    const side = page.locator("aside");
+    // the CAN socket chosen for the RS485-1/2 USB adapter
+    await side.locator("select").filter({ has: page.locator("option[value=can]") }).first().selectOption("can");
+    await (await button(side, sim, "conn.serial")).click();
+    await side.getByLabel(await sim.key("conn.port")).first().selectOption("/dev/cu.sim-rs485");
+    await (await button(page, sim, "conn.connect")).click();
+    // a polling master never answers on RS485-1/2: the probe names 01 like the connect check, 00 once it is quiet
+    const addr = quiet ? "00" : "01";
+    await seeKey(page, sim, "conn.check.otherPack", { addr });
+    await shot("hint");
+    await (await button(page, sim, "conn.check.switch", { bus: await sim.t("conn.busName.pack") })).click();
+    await seeKey(page, sim, "conn.answered", { addr });
+    await shot("retried");
+    expect((await sim.state()).link?.bus).toBe("pack");
+  });
+}
