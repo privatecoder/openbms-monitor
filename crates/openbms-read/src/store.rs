@@ -19,9 +19,13 @@ const Q_ALIAS: &str = "SELECT EXISTS(SELECT 1 FROM serial_alias WHERE board = ?1
 /// instead of reading on.
 pub const MAX_INSTALLATIONS: usize = 1000;
 pub const MAX_BOARDS: usize = 500;
-const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installation = ?1 ORDER BY address";
+/// Stored JSON is bounded in SQL before it is copied or decoded: an assignment is a few bytes, the devices setting a
+/// few KiB.
+pub const MAX_CELL_TYPE: i64 = 4096;
+pub const MAX_DEVICES: i64 = 1024 * 1024;
+const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installation = ?1 AND length(cell_type) <= ?2 ORDER BY address";
 const Q_LAYOUT: &str = "SELECT groups, pairs FROM layout WHERE installation = ?1";
-const Q_DEVICES: &str = "SELECT data FROM devices WHERE installation = ?1";
+const Q_DEVICES: &str = "SELECT length(data) <= ?2, CASE WHEN length(data) <= ?2 THEN data END FROM devices WHERE installation = ?1";
 const Q_SNAPSHOTS: &str = "SELECT id, address, bms_serial, at, kind FROM param_snapshots WHERE installation = ?1 AND (?2 IS NULL OR address = ?2)
   AND (at < ?3 OR (at = ?3 AND id < ?4)) AND id <= ?5 ORDER BY at DESC, id DESC LIMIT ?6";
 const Q_SNAPSHOT: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE id = ?1 AND installation = ?2";
@@ -126,7 +130,8 @@ pub fn board_of(c: &Connection, inst: &str, serial: Option<&str>, current: Optio
 /// an unreadable one is left out.
 pub fn cell_types(c: &Connection, inst: &str) -> Res<Vec<(u8, String)>> {
     let mut st = c.prepare_cached(Q_CELL_TYPES).or_fail()?;
-    let rows: Vec<(u8, String)> = st.query_map([inst], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    // an oversized assignment is left out like an unreadable one
+    let rows: Vec<(u8, String)> = st.query_map(params![inst, MAX_CELL_TYPE], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
     Ok(rows.into_iter().filter_map(|(a, t)| cell_of(&t).map(|id| (a, id))).collect())
 }
 
@@ -175,8 +180,12 @@ pub fn layout(c: &Connection, inst: &str) -> Res<(Vec<Vec<u8>>, Vec<Pair>)> {
 
 /// The stored devices setting (JSON; its names and ids are replaced before anything is returned).
 pub fn devices(c: &Connection, inst: &str) -> Res<serde_json::Value> {
-    let t: Option<String> = c.query_row(Q_DEVICES, [inst], |r| r.get(0)).optional().or_fail()?;
-    Ok(t.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    let row: Option<(bool, Option<String>)> = c.query_row(Q_DEVICES, params![inst, MAX_DEVICES], |r| Ok((r.get(0)?, r.get(1)?))).optional().or_fail()?;
+    match row {
+        Some((false, _)) => Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 88)),
+        Some((true, t)) => Ok(t.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()),
+        None => Ok(serde_json::Value::Null),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -441,6 +450,27 @@ mod tests {
         assert_eq!(groups, vec![vec![0, 1]]);
         assert_eq!(pairs.iter().map(|p| (p.plus, p.minus)).collect::<Vec<_>>(), vec![(0, 1)]);
         assert_eq!(layout(&store("store-layout2"), "i-b").unwrap().0, Vec::<Vec<u8>>::new());
+    }
+
+    /// Stored JSON beyond its bound is refused (or left out) before it is copied or decoded.
+    #[test]
+    fn oversized_stored_json_is_bounded_in_sql() {
+        let db = store("store-oversized");
+        let big = |n: i64| format!("replace(hex(zeroblob({n})), '00', 'x')");
+        db.execute_batch(&format!(
+            "INSERT INTO devices(installation, data) VALUES('i-a', '[' || {} || ']');
+             INSERT INTO place(installation, address, cell_type) VALUES('i-a', 0, '{{\"cell\":\"' || {} || '\",\"parallel\":1}}'), ('i-a', 1, '{{\"cell\":\"m\",\"parallel\":1}}');
+             UPDATE layout SET groups = '[' || {} || ']' WHERE installation = 'i-a';",
+            big(MAX_DEVICES), big(MAX_CELL_TYPE), big(2 * crate::mcp::out::MAX_BYTES as i64)
+        ))
+        .unwrap();
+        assert_eq!(devices(&db, "i-a").unwrap_err().code, crate::error::Code::RangeTooLarge);
+        assert_eq!(devices(&db, "i-b").unwrap(), serde_json::Value::Null);
+        assert_eq!(cell_types(&db, "i-a").unwrap(), vec![(1, "m".to_string())], "the oversized assignment is left out");
+        assert_eq!(layout(&db, "i-a").unwrap_err().code, crate::error::Code::RangeTooLarge);
+        // malformed but small: lenient, as before
+        db.execute("UPDATE devices SET data = '{' WHERE installation = 'i-a'", []).unwrap();
+        assert_eq!(devices(&db, "i-a").unwrap(), serde_json::Value::Null);
     }
 
     #[test]
