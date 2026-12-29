@@ -19,6 +19,7 @@ import { useCellDb } from "../cells/store";
 import { allowedChargeA, allowedDischargeA, useAssignments } from "../cells/packCheck";
 import { cn, fmt } from "../lib/utils";
 import { bankTotals, coversBank } from "../bankTotals";
+import { useProfile } from "../profile";
 
 // Pack (with messages), SOC, voltage, current, temperature, cycles, spread, deviation strip.
 const ROW = "grid grid-cols-[8rem_7.5rem_5.5rem_5.5rem_5.5rem_4rem_4.5rem_minmax(9rem,1fr)] items-center gap-x-6 whitespace-nowrap";
@@ -35,6 +36,9 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
   const [menu, setMenu] = useState(false);
   const db = useCellDb();
   const { assigned } = useAssignments(scope);
+  // the packs the master polls (its slave count + 1, from its profile): what its bank totals cover
+  const profile = useProfile();
+  const expected = profile?.master.slaves != null ? profile.master.slaves + 1 : null;
   // sums, extremes, groups and rows only from fresh answers; a failed or late poll leaves the kept values out
   const now = useNow();
   const packs: Record<number, Viewed> = Object.fromEntries(Object.entries(stored).map(([a, p]) => [a, counted(p, now)]));
@@ -76,7 +80,7 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
   // waits for every found pack: right after connecting, a partial sum would look like a violation
   const cellSum = (f: (cell: Cell, parallel: number, tm: Telemetry) => number | undefined) => {
     // and only with the master's bank: one address chosen under a master of several packs is not compared
-    if (!s || !coversBank(liveTm, list.length, s)) return undefined;
+    if (!s || !coversBank(liveTm, list.length, s, expected)) return undefined;
     let sum = 0;
     for (const p of live) {
       const a = assigned[p.address];
