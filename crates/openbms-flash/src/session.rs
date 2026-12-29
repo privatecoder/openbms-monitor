@@ -547,7 +547,7 @@ pub fn dry_run(image: &Image) -> Result<Vec<Vec<u8>>> {
         let addr = index
             .checked_mul(16)
             .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| Error::Image(ImageError::TooManyBlocks))?;
+            .ok_or(Error::Image(ImageError::TooManyBlocks))?;
         let mut data = [0u8; 256];
         data[..chunk.len()].copy_from_slice(chunk);
         frames.push(boot::encode(b'W', b'D', addr, &data)?);

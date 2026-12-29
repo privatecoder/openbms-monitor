@@ -77,7 +77,7 @@ fn hex(s: &str, line: usize) -> Result<Vec<u8>> {
             std::str::from_utf8(pair)
                 .ok()
                 .and_then(|text| u8::from_str_radix(text, 16).ok())
-                .ok_or_else(|| Error::Image(ImageError::NotHex(line)))
+                .ok_or(Error::Image(ImageError::NotHex(line)))
         })
         .collect()
 }
@@ -85,7 +85,7 @@ fn hex(s: &str, line: usize) -> Result<Vec<u8>> {
 fn record(text: &str, line: usize) -> Result<Record> {
     let body = text
         .strip_prefix(':')
-        .ok_or_else(|| Error::Image(ImageError::NoColon(line)))?;
+        .ok_or(Error::Image(ImageError::NoColon(line)))?;
     let b = hex(body, line)?;
     if b.len() < 5 || b.len() != usize::from(b[0]) + 5 {
         return Err(Error::Image(ImageError::Length(line)));
