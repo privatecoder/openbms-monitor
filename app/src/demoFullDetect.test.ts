@@ -18,6 +18,23 @@ describe("the preview's mixed bank", () => {
     await demoFd.write(1, { mode: "active", threshold_mv: 3520, spread_mv: 20 });
     expect((await demoFd.snapshot(1, false)).snapshot.ext?.mode).toBe(2);
   });
+  it("derives the counters and blocker of a same-mode edit from the readings, poll after poll", async () => {
+    // Active at 3.590 V: 16 × 3.590 V = 57.44 V is above the 56.40 V reading, the voltage dwell cannot run
+    await demoFd.write(1, { mode: "active", threshold_mv: 3590, spread_mv: 30 });
+    for (let i = 0; i < 3; i++) {
+      const e = (await demoFd.snapshot(1, false)).snapshot.ext!;
+      expect([e.mode, e.blocker, e.high]).toEqual([2, 5, 0]);
+    }
+    // a 1 mV spread limit against the 11 mV reading: the spread blocks first
+    await demoFd.write(1, { mode: "active", threshold_mv: 3520, spread_mv: 1 });
+    for (let i = 0; i < 3; i++) {
+      const e = (await demoFd.snapshot(1, false)).snapshot.ext!;
+      expect([e.blocker, e.high, e.low]).toEqual([2, 0, 0]);
+    }
+    // the original setting again: the running scenario
+    await demoFd.write(1, { mode: "active", threshold_mv: 3520, spread_mv: 20 });
+    expect((await demoFd.snapshot(1, false)).snapshot.ext!.blocker).toBe(6);
+  });
   it("shows the requirement's packs: Light without a setting, Full 1.6.7 and the original without the functions", async () => {
     expect((await demoFd.snapshot(2, true)).policy).toBeNull();
     await expect(demoFd.read(2)).rejects.toContain("fd-no-cap");
