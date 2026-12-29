@@ -135,6 +135,18 @@ impl Cache {
         Some(Ticket { link, poll, address, board_rev, seq: g.seq })
     }
 
+    /// A producer's exchange: the ticket first, then the exchange exactly once, then its result offered to `observe`
+    /// (applied only while the ticket is still accepted). The exchange is the producer's own: nothing is asked for the
+    /// cache.
+    pub fn observed<R>(&self, link: u64, address: u8, exchange: impl FnOnce() -> R, observe: impl FnOnce(&Self, &Ticket, &R)) -> R {
+        let t = self.ticket(link, None, address);
+        let r = exchange();
+        if let Some(t) = t {
+            observe(self, &t, &r);
+        }
+        r
+    }
+
     /// Apply `f` to the address's metadata if `t` is still accepted (link, poll, board); true when applied.
     fn observe(&self, t: &Ticket, f: impl FnOnce(&mut PackMeta)) -> bool {
         let Ok(mut g) = self.gen.write() else { return false };
@@ -259,6 +271,43 @@ impl Cache {
         g.source_kind = Some(kind);
         g.system.attempt(at, values.cloned());
     }
+}
+
+/// What a 0x51 answer gives the cache: the OEM version in its strict form and the CAN protocol's code through the
+/// catalog (None inside: a text it does not offer); no text of the answer.
+pub fn device_of(info: &openbms_proto::DeviceInfo) -> (Option<(u8, u8)>, Option<Option<u8>>) {
+    (openbms_read::catalog::oem_version(&info.firmware_version), Some(openbms_read::catalog::can_protocol(&info.can_protocol).map(|p| p.0)))
+}
+
+/// A pack's own 64/03 finding as the cache keeps it.
+pub fn seen_of(f: &openbms_flash::maint::policy::PackFinding) -> ExtSeen {
+    use openbms_flash::maint::policy::PackFinding as F;
+    match f {
+        F::Proven { info, .. } => ExtSeen::Proven(*info),
+        F::Negative(i) => ExtSeen::Negative(*i),
+        F::Undecided => ExtSeen::Undecided,
+    }
+}
+
+/// The CAN socket master's profile as the cache keeps it: a supported patch is proven; another patch, RTN 05 or no
+/// 0x64 negative; no valid answer undecided.
+pub fn master_seen(m: &openbms_flash::maint::policy::Master) -> ExtSeen {
+    use openbms_flash::maint::policy::Master as M;
+    match m {
+        M::Patched { patch, .. } => ExtSeen::Proven(patch.info),
+        M::UnknownPatch(i) => ExtSeen::Negative(*i),
+        M::No0x64 => ExtSeen::Negative(None),
+        M::Unknown => ExtSeen::Undecided,
+    }
+}
+
+/// An identity the add-on read (feed): proven for a supported build, else negative with its numbers.
+pub fn feed_seen(i: &openbms_proto::ExtInfo) -> ExtSeen {
+    if openbms_flash::known::caps_of(i).is_some() { ExtSeen::Proven(*i) } else { ExtSeen::Negative(Some(*i)) }
+}
+
+pub fn wall_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 /// An observation under `t` is newer than the one in its slot (a late read-back with an older seq is dropped).
@@ -999,6 +1048,44 @@ mod tests {
         assert!(c.copy().system.attempted.is_some(), "a slave's change leaves the master's values");
         c.board_changed(1, 0, false);
         assert!(c.copy().system.attempted.is_none());
+    }
+
+    /// The producer spy: the ticket is taken before the producer's own exchange, which runs exactly once (the cache asks
+    /// nothing); a board change during the exchange drops its answer.
+    #[test]
+    fn a_producer_runs_its_exchange_once_with_the_ticket_taken_before() {
+        let c = Cache::default();
+        linked(&c, &[4]);
+        let mut calls = 0;
+        let r = c.observed(1, 4, || {
+            calls += 1;
+            // the board is swapped while the answer is on its way
+            c.board_changed(1, 4, false);
+            "answer"
+        }, |cache, t, _| {
+            assert!(!cache.identity(t, proven(), ObsSource::PackProbe, Instant::now(), 0));
+        });
+        assert_eq!((r, calls), ("answer", 1));
+        assert!(c.copy().meta[&4].firmware.ext.is_none());
+        let mut calls = 0;
+        c.observed(1, 4, || calls += 1, |cache, t, _| assert!(cache.identity(t, proven(), ObsSource::PackProbe, Instant::now(), 0)));
+        assert_eq!(calls, 1);
+        // on another link nothing is observed, and the exchange still runs once
+        let mut calls = 0;
+        c.observed(9, 4, || calls += 1, |_, _, _| panic!("no ticket on another link"));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn the_answers_text_never_enters_the_cache() {
+        let info = openbms_proto::DeviceInfo { device_name: "PRIVNAME01".into(), firmware_version: "16.06".into(), can_protocol: "CAN:Victron".into() };
+        assert_eq!(device_of(&info), (Some((16, 6)), Some(Some(3))));
+        let odd = openbms_proto::DeviceInfo { device_name: "x".into(), firmware_version: "16.6".into(), can_protocol: "CAN:MUST".into() };
+        assert_eq!(device_of(&odd), (None, Some(None)));
+        assert_eq!(master_seen(&openbms_flash::maint::policy::Master::No0x64), ExtSeen::Negative(None));
+        assert_eq!(master_seen(&openbms_flash::maint::policy::Master::Unknown), ExtSeen::Undecided);
+        let i = openbms_proto::ExtInfo::parse(&FULL_168).unwrap();
+        assert_eq!(feed_seen(&i), ExtSeen::Proven(i));
     }
 
     #[test]

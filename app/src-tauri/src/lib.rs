@@ -591,6 +591,12 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     let pending = (!can && installation.is_some()).then(|| bank::PendingLink { key: key.clone(), control });
     bank::begin(&state, gen, !can, pending);
     bank::set_profile(&state, gen, found.clone());
+    // the master's profile was read while this connection was set up, before anything else happened on its link
+    if can {
+        if let Some(t) = state.ai_live.ticket(gen, None, 0) {
+            state.ai_live.identity(&t, ai_live::master_seen(&found.master), ai_live::ObsSource::MasterProfile, std::time::Instant::now(), ai_live::wall_ms());
+        }
+    }
     notifications::begin(&state, gen, installation.as_deref());
     if let (Some(id), Ok(mut h)) = (&installation, state.history.lock()) {
         h.connected_on(id, if can { "can" } else { "pack" }, gen);
@@ -733,7 +739,14 @@ async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting
             break;
         }
         // a bus that never got quiet fails the whole query: an address not asked is no missing pack
-        found.extend(with_link(&state.conn, &state.flashing, &state.link, &at, |c| c.scan([a]))?);
+        // the live cache's ticket comes before the exchange: an answer of a board replaced meanwhile is not kept
+        let answer = state.ai_live.observed(at.gen, a, || with_link(&state.conn, &state.flashing, &state.link, &at, |c| c.scan([a])), |cache, t, r| {
+            for (_, info) in r.iter().flatten().filter(|(addr, _)| *addr == a) {
+                let (oem, can) = ai_live::device_of(info);
+                cache.device(t, oem, can, ai_live::ObsSource::Scan, std::time::Instant::now(), ai_live::wall_ms());
+            }
+        });
+        found.extend(answer?);
     }
     // a search that ended on another connection is not that connection's answer
     step_link(link_now(&state), Some(at.gen))?;

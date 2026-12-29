@@ -292,7 +292,13 @@ impl CanProtocolSet {
 #[tauri::command]
 pub async fn set_can_protocol(state: State<'_, AppState>, address: u8, installation: Option<String>, protocol: u8) -> Result<Written<CanProtocolSet>, String> {
     crate::control::act_frame(&state, installation.as_deref(), address, "can", crate::power::Act::CanProtocol(protocol), |link| {
-        CanProtocolSet::from_read(with_link(&state.conn, &state.flashing, &state.link, link, |c| c.device_info(address)))
+        // the read-back updates the live CAN code (through the catalog, never the text), ticket before the read
+        let read = state.ai_live.observed(link.gen, address, || with_link(&state.conn, &state.flashing, &state.link, link, |c| c.device_info(address)), |cache, t, r| {
+            if let Ok(d) = r {
+                cache.can_code(t, crate::ai_live::device_of(d).1.flatten(), std::time::Instant::now(), crate::ai_live::wall_ms());
+            }
+        });
+        CanProtocolSet::from_read(read)
     })
 }
 

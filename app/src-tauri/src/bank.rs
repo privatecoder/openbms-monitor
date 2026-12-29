@@ -302,6 +302,7 @@ fn note(state: &AppState, gen: u64, address: u8, seen: Seen) {
 
 /// `note`, and whether the raw String 2 behind it was canonical (None: leaves what was noted).
 fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical: Option<bool>) {
+    let known = matches!(seen, Seen::Known);
     if let Ok(mut b) = state.bank.lock() {
         if b.gen == gen {
             b.note(address, seen);
@@ -309,6 +310,10 @@ fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical
                 b.canonical.insert(address, c);
             }
         }
+    }
+    // this link's serial read matched the place's board: the live observations from here on are bound to it (D6)
+    if known {
+        state.ai_live.bound(gen, address);
     }
     // every identity transition updates the live verdict at once, not only with the next answer
     crate::ai_live_refresh(state, gen);
@@ -363,6 +368,9 @@ pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: Option
     if previous.as_deref() == Some(s) {
         return false;
     }
+    // the live cache follows (lock order bank, then cache): the first real String 2 keeps what was seen before it
+    // unbound, another one ends the old board's observations
+    state.ai_live.board_changed(gen, address, previous.is_none());
     let had_live = b.live.remove(&address).is_some();
     let reset = b.profile.as_ref()
         .filter(|p| address == 0 && p.bus == openbms_transport::Bus::CanSocketBus && !matches!(p.master, openbms_flash::maint::policy::Master::Unknown))
@@ -396,6 +404,7 @@ pub(crate) fn forget_board(state: &AppState, gen: u64, address: u8) {
         if b.gen == gen {
             b.boards_read.remove(&address);
             b.live.remove(&address);
+            state.ai_live.board_changed(gen, address, false);
         }
     }
     crate::ai_live_refresh(state, gen);
@@ -406,6 +415,7 @@ pub(crate) fn clear_live(state: &AppState, gen: u64, address: u8) {
     if let Ok(mut b) = state.bank.lock() {
         if b.gen == gen {
             b.live.remove(&address);
+            state.ai_live.board_changed(gen, address, false);
         }
     }
 }

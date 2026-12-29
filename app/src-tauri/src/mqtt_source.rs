@@ -283,6 +283,9 @@ pub enum Effect {
     NewBoot,
     /// the battery serial of address 0, for the installation's master check
     MasterSerial(SerialValue),
+    /// what the add-on read of a pack's firmware (0x51 numbers and CAN code, its 64/03), for the live cache; queued
+    /// after the boot's `NewBoot`, so it lands in the resulting generation; `t`: the add-on's time of the read
+    Firmware { address: u8, device: Option<(Option<(u8, u8)>, Option<Option<u8>>)>, identity: Option<openbms_read::catalog::ExtSeen>, t: i64 },
     RoundEnd,
 }
 
@@ -406,6 +409,12 @@ impl Feeder {
             }
             if let Some(part) = &p.params {
                 self.params(p.address, part);
+            }
+            let device = p.device.as_ref().and_then(|d| d.value.as_ref().ok().map(|v| (crate::ai_live::device_of(v), d.t)));
+            let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::feed_seen(i), d.t)));
+            if device.is_some() || identity.is_some() {
+                let t = device.map(|d| d.1).max(identity.map(|i| i.1)).unwrap_or(0);
+                out.push(Effect::Firmware { address: p.address, device: device.map(|d| d.0), identity: identity.map(|i| i.0), t });
             }
         }
         if !self.master_sent {
@@ -765,6 +774,18 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             let _ = app.emit("feed", FeedView { gen: *gen, ..v });
         }
         Effect::NewBoot => *gen = new_boot(state, installation),
+        Effect::Firmware { address, device, identity, t } => {
+            // never stored (feed observations are live only); the generation is the one `NewBoot` started
+            if let Some(tk) = state.ai_live.ticket(*gen, None, address) {
+                let now = std::time::Instant::now();
+                if let Some((oem, can)) = device {
+                    state.ai_live.device(&tk, oem, can, crate::ai_live::ObsSource::Feed, now, t);
+                }
+                if let Some(seen) = identity {
+                    state.ai_live.identity(&tk, seen, crate::ai_live::ObsSource::Feed, now, t);
+                }
+            }
+        }
         Effect::MasterSerial(serial) => {
             if let Some(inst) = installation {
                 crate::can_master_check(state, *gen, inst, &serial);
@@ -961,6 +982,34 @@ mod tests {
 
     fn master_view(e: &[Effect]) -> MetaPackView {
         feeds(e)[0].packs.iter().find(|p| p.address == 0).cloned().unwrap()
+    }
+
+    /// The identity of a new boot's meta comes after its `NewBoot`, so it lands in the generation that boot started;
+    /// applying both leaves it in the cache under the new link.
+    #[test]
+    fn a_feed_identity_after_a_boot_lands_in_the_new_generation() {
+        let mut f = Feeder::new("seplos");
+        let packs = json!([{"addr": 0, "maint": {"t": 7, "hex": ext_identity(0x001F)}}]);
+        // the first boot belongs to the connection; the add-on restarts
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs.clone()), 0, 0);
+        assert!(e.iter().any(|x| matches!(x, Effect::Firmware { .. })));
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b2", true, packs), 0, 0);
+        let boot = e.iter().position(|x| matches!(x, Effect::NewBoot)).unwrap();
+        let fw = e.iter().position(|x| matches!(x, Effect::Firmware { .. })).unwrap();
+        assert!(boot < fw);
+        let Effect::Firmware { address, identity, t, .. } = &e[fw] else { unreachable!() };
+        assert_eq!((*address, identity.map(|i| i.state()), *t), (0, Some("proven"), 7), "a supported version, listed or not");
+        // as `apply` does: the boot's new link first, then the effect on it
+        let state = AppState::default();
+        crate::new_link(&state, None);
+        let old = crate::link_now(&state).gen;
+        crate::new_link(&state, None);
+        let gen = crate::link_now(&state).gen;
+        let tk = state.ai_live.ticket(gen, None, 0).unwrap();
+        state.ai_live.identity(&tk, identity.unwrap(), crate::ai_live::ObsSource::Feed, std::time::Instant::now(), *t);
+        assert!(state.ai_live.ticket(old, None, 0).is_none());
+        let g = state.ai_live.copy();
+        assert_eq!((g.link, g.meta[&0].firmware.ext.as_ref().map(|o| o.source)), (gen, Some(crate::ai_live::ObsSource::Feed)));
     }
 
     #[test]

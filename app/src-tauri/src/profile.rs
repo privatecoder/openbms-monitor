@@ -82,6 +82,16 @@ pub fn detect(conn: &mut Connection) -> (Master, Option<u8>) {
     (m, group0)
 }
 
+/// A read of the master's profile on `link` (`detect`), with the live cache's ticket taken before it: the identity it
+/// found is kept for address 0 unless the master's board changed meanwhile.
+fn master_read<E>(state: &AppState, link: &Link, read: impl FnOnce() -> Result<(Master, Option<u8>), E>) -> Result<(Master, Option<u8>), E> {
+    state.ai_live.observed(link.gen, 0, read, |cache, t, r| {
+        if let Ok((m, _)) = r {
+            cache.identity(t, crate::ai_live::master_seen(m), crate::ai_live::ObsSource::MasterProfile, std::time::Instant::now(), crate::ai_live::wall_ms());
+        }
+    })
+}
+
 pub fn of(endpoint: &str, bus: Bus, read: Option<(Master, Option<u8>)>) -> Profile {
     let (master, group0) = read.unwrap_or((Master::Unknown, None));
     Profile { endpoint: endpoint.into(), bus, master, group0, gates_stale: false, at: crate::history::now_ms() }
@@ -196,7 +206,7 @@ pub async fn firmware_profile_check(state: tauri::State<'_, AppState>, gen: u64)
         return Ok(view(gen, &old));
     }
     let _op = crate::control::reserve_bus_wait(&state).ok_or("the port is busy")?;
-    let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(detect(c)))?;
+    let read = master_read(&state, &link, || with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(detect(c))))?;
     let p = of(&old.endpoint, old.bus, Some(read));
     bank::set_profile(&state, gen, p.clone());
     let v = view(gen, &p);
@@ -467,8 +477,16 @@ pub fn probe_view(gen: u64, address: u8, f: &PackFinding) -> PackProbeView {
 /// lock with the generation check; the finding is kept for this connection and the UI is told. A link failure is an error;
 /// silence is a finding („undecided“), never a lost pack or original firmware.
 pub fn probe_pack_on(state: &AppState, link: &Link, address: u8) -> Result<PackFinding, String> {
-    let answer = with_link(&state.conn, &state.flashing, &state.link, link, |c| {
-        dialog::probe_pack(c, &SystemClock::new(), address, identity_budget(c)).map_err(|e| openbms_transport::Error::Io(std::io::Error::other(e.to_string())))
+    let exchange = || {
+        with_link(&state.conn, &state.flashing, &state.link, link, |c| {
+            dialog::probe_pack(c, &SystemClock::new(), address, identity_budget(c)).map_err(|e| openbms_transport::Error::Io(std::io::Error::other(e.to_string())))
+        })
+    };
+    // the live cache's ticket before the exchange: a board replaced meanwhile does not get this answer
+    let answer = state.ai_live.observed(link.gen, address, exchange, |cache, t, r| {
+        if let Ok(a) = r {
+            cache.identity(t, crate::ai_live::seen_of(&PackFinding::of(*a)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), crate::ai_live::wall_ms());
+        }
     })?;
     let f = PackFinding::of(answer);
     // told only when kept for the current connection: a late answer after a reconnect reaches no other bank's view
@@ -504,7 +522,7 @@ pub fn reask_identity(state: &AppState, link: &Link, address: u8) {
         let _ = probe_pack_on(state, link, address);
         return;
     }
-    let Ok(read) = with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(detect(c))) else { return };
+    let Ok(read) = master_read(state, link, || with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(detect(c)))) else { return };
     let fresh = of(&p.endpoint, p.bus, Some(read));
     if bank::profile(state, link.gen).is_some_and(|now| now.at == p.at) {
         bank::set_profile(state, link.gen, fresh.clone());
@@ -1142,6 +1160,32 @@ mod tests {
         assert!(bank::board_read(&state, link.gen, 2, Some("SYN-B")));
         assert!(bank::live(&state, link.gen, 2).is_none());
         assert!(ask_again(2, Bus::PackBus, false, bank::live(&state, link.gen, 2).as_ref()));
+    }
+
+    /// The bank's invalidation points move the live cache's board revision: the first real String 2 keeps the earlier
+    /// observation unbound, another board ends it, a known serial read binds, a flash start ends it again.
+    #[test]
+    fn the_bank_moves_the_live_boards_revision() {
+        let state = AppState::default();
+        crate::new_link(&state, None);
+        let link = crate::link_now(&state);
+        bank::begin(&state, link.gen, true, None);
+        let meta = |state: &AppState| state.ai_live.copy().meta.get(&2).cloned().unwrap_or_default();
+        let t = state.ai_live.ticket(link.gen, None, 2).unwrap();
+        state.ai_live.device(&t, Some((16, 6)), None, crate::ai_live::ObsSource::Scan, std::time::Instant::now(), 0);
+        bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+        let m = meta(&state);
+        assert_eq!((m.board.rev, m.firmware.oem.is_some()), (1, true), "kept, unbound");
+        bank::uart1_known(&state, &link, 2);
+        assert_eq!(meta(&state).board.bound, Some(1));
+        assert!(!meta(&state).board.checked(&t));
+        bank::board_read(&state, link.gen, 2, Some("SYN-B"));
+        let m = meta(&state);
+        assert_eq!((m.board.rev, m.board.bound, m.firmware.oem.is_none()), (2, None, true));
+        bank::forget_board(&state, link.gen, 2);
+        assert_eq!(meta(&state).board.rev, 3);
+        bank::clear_live(&state, link.gen, 2);
+        assert_eq!(meta(&state).board.rev, 4);
     }
 
     #[test]
