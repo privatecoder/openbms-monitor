@@ -153,6 +153,14 @@ describe("firmware and maintenance", () => {
     expect(s("maintenance.seriesPick", { available: true, busy: true })).toBe("locked:lock.busy");
     expect(s("maintenance.seriesPick", { available: true, flashRunning: true })).toBe("locked:lock.flashRunning");
   });
+  it("the marker section: „Nur ansehen“ reads only, set and clear need an installation", () => {
+    const d = decideUi("marker.change", { source: "bus", chosen: null });
+    expect(d.visible).toBe(false);
+    expect(d.note?.key).toBe("lock.viewOnly");
+    expect(state("marker.change", {})).toBe("open");
+    expect(state("marker.change", { busy: true })).toBe("locked:lock.busy");
+    expect(state("marker.change", { held: true })).toBe("locked:lock.writeRunning");
+  });
   it("the banner: a pending record can always be cleared by hand; a marker is released unless a flash runs", () => {
     expect(s("pending.clear", { flashRunning: true })).toBe("open");
     expect(s("pending.clear", { busy: true })).toBe("locked:lock.busy");

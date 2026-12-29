@@ -489,6 +489,7 @@ export interface Alerts { markers: { installation: string; name: string; at: num
  *  write when the connection belongs to another one. Set by the installation store. */
 let chosen: string | null = null;
 export const setChosenInstallation = (id: string | null) => { chosen = id; };
+export const chosenInstallation = (): string | null => chosen;
 // the backend's generation of the last connect (`connect` returns it)
 let linkGen = 0;
 /** The chosen installation and the last connection as one key: a series of writes or a late answer that began under
@@ -679,8 +680,9 @@ const tauriApi = {
   /** `expect`: for off, the extended off (Group0 bit 4 at 0) the confirmation showed; the backend compares it with a fresh
    *  0x47 right before sending (`cutoff-changed`); RS485-1/2 sends no off without it */
   packOnOff: (address: number, on: boolean, expect?: boolean) => written(address, invoke<{ value: void; unchecked: boolean }>("pack_on_off", { address, on, installation: chosen, expect: expect ?? null })),
-  /** The maintenance marker over this connection, also without an installation: the CAN socket at the master (every
-   *  supported EMU1101-EXT build; set and clear), RS485-1/2 at the pack's own address (image flag bit 4; read and clear). */
+  /** The maintenance marker over this connection (read also without an installation, set and clear only with one): the
+   *  CAN socket at the master (every supported EMU1101-EXT build; set and clear), RS485-1/2 at the pack's own address
+   *  (image flag bit 4; read and clear). */
   markerRead: (address: number) => invoke<MarkerView>("marker_read", { address, installation: chosen }),
   markerSet: (address: number, on: boolean) => invoke<MarkerView>("marker_set", { address, on, installation: chosen }),
   packHeater: (address: number, on: boolean) => written(address, invoke<{ value: void; unchecked: boolean }>("pack_heater", { address, on, installation: chosen })),

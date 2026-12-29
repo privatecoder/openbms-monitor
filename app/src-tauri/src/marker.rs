@@ -1,5 +1,5 @@
-//! The maintenance marker under „Steuern“: read, set and clear it over the monitor's own connection, also without an
-//! installation (a board on the bench). CAN socket: the master (address 0) of every supported EMU1101-EXT build, set
+//! The maintenance marker under „Steuern“: read it over the monitor's own connection, also without an installation
+//! („Nur ansehen“); set and clear it only on a connection that belongs to an installation. CAN socket: the master (address 0) of every supported EMU1101-EXT build, set
 //! and clear. RS485-1/2: a build with image flag bit 4 at the pack's own address, read and clear; the
 //! start exists on the CAN socket only. An older build or the original firmware does not know 0x64 on RS485-1/2.
 
@@ -117,6 +117,15 @@ fn bound(state: &AppState, installation: Option<&str>, address: u8) -> Result<(L
     Ok((link, can))
 }
 
+/// Set and clear belong to an installation: „Nur ansehen“ writes nothing to a pack (no bank check, no expected slave
+/// count, the board may be another bank's).
+pub(crate) fn may_change(link: &Link) -> Result<(), String> {
+    if link.installation.is_none() {
+        return Err("marker-view-only".into());
+    }
+    Ok(())
+}
+
 fn read(state: &AppState, link: &Link, address: u8, can: bool) -> Result<Found, String> {
     let clock = SystemClock::new();
     with_link(&state.conn, &state.flashing, &state.link, link, |c| {
@@ -170,7 +179,13 @@ pub async fn marker_read(state: State<'_, AppState>, address: u8, installation: 
             keep_master_read(&state, i, &f.master).map_err(|e| serde_json::to_string(&e).unwrap_or_default())?;
         }
     }
-    Ok(view(link.gen, address, can, &f))
+    let mut v = view(link.gen, address, can, &f);
+    // „Nur ansehen“: shown, never offered
+    if may_change(&link).is_err() {
+        v.may_set = false;
+        v.may_clear = false;
+    }
+    Ok(v)
 }
 
 /// The target belongs to installation `inst`: over the CAN socket (the master) its stored battery serial must be the one
@@ -200,13 +215,14 @@ pub(crate) fn master_serial(c: &mut openbms_transport::Connection) -> Option<ope
 }
 
 /// Set (`on`, the CAN socket only) or clear the marker, after a fresh read that offers it; the view after the change.
-/// With an installation the target must be its board (`right_bank`), and at the master the
+/// Only on a connection with an installation (`may_change`); the target must be its board (`right_bank`), and at the master the
 /// maintenance view's records follow: the slave count kept before a set, dropped with a clear, and the marker for the
 /// banner. Clearing waits for the marker off and reads the slave count one DIP cycle later (None: not read back).
 #[tauri::command]
 pub async fn marker_set(state: State<'_, AppState>, address: u8, installation: Option<String>, on: bool) -> Result<MarkerView, String> {
     let _guard = reserve_pack_wait(&state, address, "marker")?;
     let (link, can) = bound(&state, installation.as_deref(), address)?;
+    may_change(&link)?;
     let inst = link.installation.clone();
     if let Some(i) = inst.as_deref() {
         right_bank(&state, &link, i, address, can)?;
@@ -289,6 +305,12 @@ mod tests {
             // TEMP(maint-1.6): format 3 as the first 1.6 (V1_6_CUTOFF, by its build ID)
             build_id: if format == 3 { openbms_proto::maint::temp16::BUILD_ID } else { [1; 8] },
             hard_stop: Some(false), power_rtc: true, pack_cutoff: true, uart0, reserved_flags: 0, read_caps: 0 }
+    }
+
+    #[test]
+    fn view_only_never_changes_the_marker() {
+        assert_eq!(may_change(&Link { gen: 1, installation: None }), Err("marker-view-only".into()));
+        assert!(may_change(&Link { gen: 1, installation: Some("a".into()) }).is_ok());
     }
 
     #[test]

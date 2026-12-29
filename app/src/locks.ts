@@ -55,6 +55,8 @@ export type UiAction =
   | "maintenance.editPorts"
   /** the banner's release of a marker or discard of a latent one */
   | "marker.release"
+  /** „Wartungs-Marker“ under Parameters: set or clear it (reading is free); never with „Nur ansehen“ */
+  | "marker.change"
   /** the banner's „cleared by hand“ of a pending bootloader record */
   | "pending.clear"
   // Parameters view: one write at a time (`writes`); the pack picker stays put while one runs
@@ -371,6 +373,11 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "marker.release":
       if (f.busy) return lock("lock.busy");
       return f.flashRunning ? lock("lock.flashRunning") : show();
+    // „Nur ansehen“ writes nothing to a pack: the marker is shown, set and clear are not offered (the backend refuses too)
+    case "marker.change":
+      if (!f.chosen) return { visible: false, locked: true, note: { key: "lock.viewOnly" } };
+      if (f.busy) return lock("lock.busy");
+      return f.held ? lock("lock.writeRunning") : show();
     // the manual clearing of a pending record stays reachable whatever else is locked by it
     case "pending.clear":
       return f.busy ? lock("lock.busy") : show();

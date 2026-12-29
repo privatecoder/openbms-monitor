@@ -486,7 +486,7 @@ const resources = {
           found: "Bootloader antwortet · 256 Byte. Identität und Werte von vorher sind nicht lesbar.",
           oneBoard: "Genau diese eine Platine hängt am Anschluss (sonst würden alle wartenden Platinen gelöscht).",
           start: "Wiederherstellen", needImage: "Zuerst die .ehex-Datei wählen.",
-          runTitle: "Wiederherstellung",
+          runTitle: "Wiederherstellung", pendingUnknown: "Adresse unbekannt · Prüfanschluss erneut prüfen.",
           okFound: "Übertragung bestätigt, Anwendung antwortet an Adresse {{address}} (Firmware {{version}}).",
           failBefore: "In diesem Versuch wurde nichts gelöscht oder geschrieben. Ob der Bootloader weiter wartet, ist offen: erneut „Bootloader prüfen“.",
           okUnchecked: "Übertragung bestätigt; die Anwendung hat sich an keiner Adresse gemeldet (nicht geprüft). Ein Master, der seine Slaves abfragt, antwortet hier nicht: DIP 5–8 kurz auf OFF und erneut suchen.",
@@ -581,6 +581,7 @@ const resources = {
         doneSet: "Marker gesetzt; der Master fragt keine Slaves mehr ab.", doneClear: "Marker gelöscht.", doneClearPolls: "Marker gelöscht; die Platine fragt wieder {{n}} Slaves ab.", doneClearUnread: "Marker gelöscht. Ob die Platine wieder Slaves abfragt, ist nicht nachgelesen: Ein abfragender Master antwortet am RS485-1/2-Bus nicht mehr.",
         failed: "Nicht geändert oder nicht bestätigt: {{err}}",
         err: { "marker-master-only": "Über die CAN-Buchse nur am Master (Adresse 0).", "marker-set-can-only": "Setzen geht nur über die CAN-Buchse.",
+          "marker-view-only": "„Nur ansehen“ ändert keinen Marker. Mit einer Anlage verbinden.",
           "halt-not-offered": "Setzen nicht angeboten: Der Marker ist nicht als gelöscht gelesen. Neu lesen.", "release-not-offered": "Löschen nicht angeboten: Der Marker ist nicht als gesetzt gelesen. Neu lesen." },
       },
       ctl: {
@@ -837,6 +838,7 @@ const resources = {
       lock: {
         loading: "Wird geladen …",
         busy: "Ein Vorgang läuft noch.",
+        viewOnly: "„Nur ansehen“ liest nur. Zum Ändern mit einer Anlage verbinden.",
         wiringLive: "Fest, solange diese Anlage über RS485 verbunden ist: die App hat die Regel beim Verbinden übernommen.",
         nextBus: "Gilt ab der nächsten direkten RS485-Verbindung.",
         nextConnect: "Gilt ab der nächsten Verbindung; die laufende fragt weiter die Packs ab, mit denen sie begonnen hat.",
@@ -1846,7 +1848,7 @@ const resources = {
           found: "Bootloader answers · 256 bytes. Identity and values of before cannot be read.",
           oneBoard: "Exactly this one board is on the port (otherwise every waiting board would be erased).",
           start: "Recover", needImage: "Choose the .ehex file first.",
-          runTitle: "Recovery",
+          runTitle: "Recovery", pendingUnknown: "Address unknown · check the test port again.",
           okFound: "Transfer confirmed, the application answers at address {{address}} (firmware {{version}}).",
           failBefore: "Nothing was erased or written in this attempt. Whether the bootloader still waits is open: “Check bootloader” again.",
           okUnchecked: "Transfer confirmed; the application did not answer at any address (unchecked). A master polling its slaves does not answer here: set DIP 5–8 to OFF for a moment and search again.",
@@ -1941,6 +1943,7 @@ const resources = {
         doneSet: "Marker set; the master polls no slaves any more.", doneClear: "Marker cleared.", doneClearPolls: "Marker cleared; the board polls {{n}} slaves again.", doneClearUnread: "Marker cleared. Whether the board polls slaves again was not read back: a polling master no longer answers on the RS485-1/2 bus.",
         failed: "Not changed or not confirmed: {{err}}",
         err: { "marker-master-only": "Via the CAN socket at the master (address 0) only.", "marker-set-can-only": "Setting works via the CAN socket only.",
+          "marker-view-only": "“View only” changes no marker. Connect with an installation.",
           "halt-not-offered": "Set not offered: the marker was not read as clear. Read again.", "release-not-offered": "Clear not offered: the marker was not read as set. Read again." },
       },
       ctl: {
@@ -2197,6 +2200,7 @@ const resources = {
       lock: {
         loading: "Loading …",
         busy: "An action is still running.",
+        viewOnly: "“View only” reads only. Connect with an installation to change it.",
         wiringLive: "Fixed while this installation is connected over RS485: the app took the rule when connecting.",
         nextBus: "Applies from the next direct RS485 connection.",
         nextConnect: "Applies from the next connection; the running one keeps polling the packs it started with.",

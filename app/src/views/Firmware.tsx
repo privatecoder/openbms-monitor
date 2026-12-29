@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CircleCheck, Cpu, FolderOpen, TriangleAlert } from "lucide-react";
 import { accessHint } from "../access";
@@ -11,7 +11,7 @@ import { InfoIcon } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
-import { benchMarkerKey, benchPick, compareLines, confirmationPhrase, recoveryPhrase, flashGateKeys, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, transferSummary } from "../firmware";
+import { benchMarkerKey, benchPick, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, flashGateKeys, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, transferSummary } from "../firmware";
 import { chargeLine } from "../control";
 import { useWriteTexts } from "../components/ParamEdit";
 import { errorKey, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
@@ -57,8 +57,8 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
   const [flashed, setFlashed] = useState<{ address: number; image: FirmwareImage; checked: string | null; bank: string; marker?: string; bench: boolean; recovery?: boolean } | null>(null);
   // recovery of a board waiting in its bootloader: the probe's result on the bench port, and the operator's
   // confirmation that exactly one board is on the line
-  const [recProbe, setRecProbe] = useState<"probing" | "ok" | string | null>(null);
-  const [oneBoard, setOneBoard] = useState(false);
+  const [rec, recEvent] = useReducer(recoveryGate, NO_RECOVERY);
+  const { probe: recProbe, oneBoard } = rec;
   const [flashTick, setFlashTick] = useState(0);
   const [tab, setTab] = useState<"bus" | "bench">(maint.current ? "bus" : "bench");
   const [closeRefused, setCloseRefused] = useState(false);
@@ -92,7 +92,9 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
   const port = inst ? packPortOf(inst) ?? "" : "";
   const bPort = benchPort.target.trim() ? portKey(benchPort.kind, benchPort.target.trim()) : "";
   // a search belongs to the port it ran on
-  useEffect(() => { setScan(null); setError(null); setRecProbe(null); setOneBoard(false); }, [bPort]);
+  useEffect(() => { setScan(null); setError(null); recEvent({ kind: "port" }); }, [bPort]);
+  // another image: „only this board“ is confirmed again for it
+  useEffect(() => { recEvent({ kind: "image" }); }, [image?.sha256]);
   // a search or a bootloader probe holds the port
   const busy = scanning || recProbe === "probing";
   // what may be done now (`locks.ts`)
@@ -181,6 +183,8 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
   const search = async () => {
     // no pack is chosen until this search found exactly one or the user picks one of its results
     onUserAction(); setScanning(true); setError(null); setScan(null); setSearchGen((g) => g + 1); setAddress(NO_PACK);
+    // a search ends an earlier bootloader probe and its „only this board“: recovery needs a fresh probe after it
+    recEvent({ kind: "search" });
     // the backend drops the monitor connection first; the UI must forget it too
     if (connected) onMonitorStopped();
     try {
@@ -204,10 +208,11 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
   const markerKey = benchMarkerKey(chosen, image);
 
   const probeBootloader = async () => {
-    onUserAction(); setRecProbe("probing"); setOneBoard(false); setError(null);
+    // a probe ends an earlier search: its boards and choice no longer count
+    onUserAction(); recEvent({ kind: "probing" }); setError(null); setScan(null); setAddress(NO_PACK); setSearchGen((g) => g + 1);
     if (connected) onMonitorStopped();
-    try { await api.firmwareRecoveryProbe(bPort, lang); setRecProbe("ok"); }
-    catch (e) { const k = errorKey(e); setRecProbe(t(k.key, k.params)); }
+    try { await api.firmwareRecoveryProbe(bPort, lang); recEvent({ kind: "probed", result: "ok" }); }
+    catch (e) { const k = errorKey(e); recEvent({ kind: "probed", result: t(k.key, k.params) }); }
   };
 
   const recover = async () => {
@@ -219,7 +224,7 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
     try {
       await api.firmwareRecoveryStart(bPort, path, allowCustom, image.sha256, recoveryPhrase(image.custom), lang);
       setFlashed({ address: 0, image, checked: null, bank: "none", bench: true, recovery: true });
-      setRecProbe(null); setOneBoard(false);
+      recEvent({ kind: "started" });
     } catch (e) {
       setRunning(false); onRunning(false);
       const k = errorKey(e); setError(t(k.key, k.params)); setOrphan(seriesOpen(e));
@@ -328,7 +333,7 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
             {recProbe === "ok" && (
               <>
                 <p>{t("fw.rec.found")}</p>
-                <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={oneBoard} disabled={inputsLocked} onChange={(e) => setOneBoard(e.target.checked)} />{t("fw.rec.oneBoard")}</label>
+                <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={oneBoard} disabled={inputsLocked} onChange={(e) => recEvent({ kind: "oneBoard", on: e.target.checked })} />{t("fw.rec.oneBoard")}</label>
                 <Button variant="primary" size="sm" disabled={decideUi("firmware.recover", { ...fw, target: oneBoard }).locked} title={recoveryPhrase(image?.custom)} onClick={() => void recover()}>{t("fw.rec.start")}</Button>
                 {!image && <p className="text-muted">{t("fw.rec.needImage")}</p>}
               </>
@@ -370,7 +375,8 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
               )}
               {/* the image this run flashed, not the one chosen since */}
               {done.comparison && <FlashCompare c={done.comparison} image={flashed?.image ?? null} />}
-              {done.pending && flashed && <p className="text-sm text-alarm">{done.ok && done.evidence?.error ? t("fw.pendingStore") : t("fw.pendingAfter", { pack: done.recovered_at ?? flashed.address })}</p>}
+              {/* a recovery names a pack only once its application answered at an address */}
+              {done.pending && flashed && <p className="text-sm text-alarm">{done.ok && done.evidence?.error ? t("fw.pendingStore") : pendingAfterText(done, flashed, t)}</p>}
               {done.log_error && <p className="text-sm text-alarm">{t("fw.logError", { err: done.log_error })}</p>}
               {done.evidence?.ambiguous && <p className="text-sm text-discharge">{t("fw.evidenceAmbiguous")}</p>}
               {done.evidence?.error && <p className="text-sm text-alarm">{t("fw.evidenceError", { err: done.evidence.error })}</p>}

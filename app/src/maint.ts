@@ -166,7 +166,7 @@ export function errorKey(e: unknown): { key: string; params?: Record<string, unk
       case "rejected": return { key: "maint.err.rejected", params: { rtn: m.rtn.toString(16).padStart(2, "0") } };
       case "connection": case "store": return { key: `maint.err.${m.kind}`, params: { text: m.message } };
       case "other-bank": return { key: "maint.err.other-bank", params: { serial: m.serial } };
-      case "bootloader-pending": return { key: "maint.err.bootloader-pending", params: { pack: pendingPackLabel(m.pack ?? 0), port: keyLabel(m.endpoint ?? "") } };
+      case "bootloader-pending": return { key: "maint.err.bootloader-pending", params: { pack: pendingPackLabel(m.pack ?? RECOVERY_PACK), port: keyLabel(m.endpoint ?? "") } };
       default: return { key: `maint.err.${m.kind}` };
     }
   }

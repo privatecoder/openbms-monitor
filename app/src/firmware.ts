@@ -133,6 +133,29 @@ export function compareLines(c: FlashComparison, image: FirmwareImage | null, t:
   return out;
 }
 
+/** Recovery's two facts on the bench port: the bootloader probe ("probing", "ok" or its error text) and the operator's
+ *  „only this board“. A search, another port or the start of a recovery ends both; another image only the
+ *  acknowledgment. The tick counts only for a probe that answered. Never inferred from silence. */
+export interface RecoveryGate { probe: "probing" | "ok" | string | null; oneBoard: boolean }
+export type RecoveryEvent = { kind: "search" | "port" | "started" | "image" | "probing" } | { kind: "probed"; result: "ok" | string } | { kind: "oneBoard"; on: boolean };
+export const NO_RECOVERY: RecoveryGate = { probe: null, oneBoard: false };
+export function recoveryGate(g: RecoveryGate, e: RecoveryEvent): RecoveryGate {
+  switch (e.kind) {
+    case "search": case "port": case "started": return NO_RECOVERY;
+    case "probing": return { probe: "probing", oneBoard: false };
+    case "probed": return { probe: e.result, oneBoard: false };
+    case "image": return { ...g, oneBoard: false };
+    case "oneBoard": return { ...g, oneBoard: e.on && g.probe === "ok" };
+  }
+}
+
+/** The line under a result whose board may still hang in its bootloader. A recovery has no address until the restarted
+ *  application answered at one: never the placeholder 0 (the master). */
+export function pendingAfterText(done: Pick<FirmwareDone, "recovery" | "recovered_at">, flashed: { address: number; recovery?: boolean }, t: T): string {
+  if (done.recovery || flashed.recovery) return done.recovered_at == null ? t("fw.rec.pendingUnknown") : t("fw.pendingAfter", { pack: done.recovered_at });
+  return t("fw.pendingAfter", { pack: flashed.address });
+}
+
 /** The phrase a recovery is confirmed with (backend `recovery_confirmation_ok`): no pack address, the bootloader has none. */
 export const recoveryPhrase = (custom: boolean | undefined): string => (custom ? "RECOVER CUSTOM" : "RECOVER");
 

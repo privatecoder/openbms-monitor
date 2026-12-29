@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { benchMarkerKey, benchPick, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
+import { benchMarkerKey, benchPick, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
 import type { BenchPack, FirmwareImage, FlashComparison, FlashSide } from "./api";
 import i18n from "./i18n";
 
@@ -193,4 +193,25 @@ it("explains unchecked marker state without asserting a previous observation", (
     expect(unchecked).not.toContain(previous);
     expect(i18n.t("fw.markerUncheckedOn", { lng }).toLowerCase()).toContain(previous);
   }
+});
+
+describe("recovery on the bench port", () => {
+  const ok = recoveryGate(recoveryGate(NO_RECOVERY, { kind: "probing" }), { kind: "probed", result: "ok" });
+  const ticked = recoveryGate(ok, { kind: "oneBoard", on: true });
+  it("a search, another port or the start end the probe and „only this board“", () => {
+    expect(ticked).toEqual({ probe: "ok", oneBoard: true });
+    for (const kind of ["search", "port", "started"] as const) expect(recoveryGate(ticked, { kind })).toEqual(NO_RECOVERY);
+  });
+  it("another image asks for the board again; a probe that did not answer cannot be ticked", () => {
+    expect(recoveryGate(ticked, { kind: "image" })).toEqual({ probe: "ok", oneBoard: false });
+    const failed = recoveryGate(NO_RECOVERY, { kind: "probed", result: "no answer" });
+    expect(recoveryGate(failed, { kind: "oneBoard", on: true }).oneBoard).toBe(false);
+    expect(recoveryGate(NO_RECOVERY, { kind: "oneBoard", on: true }).oneBoard).toBe(false);
+  });
+  it("an unknown recovery address is never shown as pack 00", () => {
+    const t = (k: string, p?: Record<string, unknown>) => `${k}${p ? JSON.stringify(p) : ""}`;
+    expect(pendingAfterText({ recovery: true, recovered_at: null }, { address: 0, recovery: true }, t)).toBe("fw.rec.pendingUnknown");
+    expect(pendingAfterText({ recovery: true, recovered_at: 4 }, { address: 0, recovery: true }, t)).toBe('fw.pendingAfter{"pack":4}');
+    expect(pendingAfterText({ recovery: false, recovered_at: null }, { address: 0 }, t)).toBe('fw.pendingAfter{"pack":0}');
+  });
 });
