@@ -9,7 +9,7 @@ import { Panel } from "../components/ui/card";
 import { InfoIcon, helpTitle, useHelpEntry } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
-import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
+import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, otherBank, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
 import { afterUart1Write, verified, capacityResets, blockers, keepProof, capacityEffects, changeFor, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, retained, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Change, type Raws, type TargetPlan, type Wire } from "../paramWrite";
 import { attemptAgain, failure, outcomeOf, runSeries, unclearWrites, RETRY_PAUSE_MS, type Outcome, type PackResult, type SeriesEnd } from "../multiWrite";
 import { EditBar, EditCell, EditSwitch, RefusedPanel, badInput, type Edit, type Full, type Note, type Refused } from "../components/ParamEdit";
@@ -38,6 +38,7 @@ import { channelOf, controlHint, controlMode, controlOffers, packCutoff, packFir
 import { accessHint, factsOf, EXT_MIN, offerable, positiveBuild } from "../access";
 import { MasterHead, PackPicker, PackScope, StatusLine } from "../components/Section";
 import { cellName, config } from "./CellAssign";
+import { confirmIdentity } from "../identity";
 
 const packNo = (a: number) => String(a).padStart(2, "0");
 
@@ -54,7 +55,7 @@ const unlink = (s: Source[]) => s.filter((x) => !(x.kind === "pack" && x.error &
 /** A pack column from a read, tagged with the link it was read on and, over the CAN socket, its path. */
 // a stored or file column without a patch proof: its Group0 patch bits are shown raw, never with a function name
 const rawGate = (c: Source) => c.kind !== "pack" && !c.read?.patch;
-const packCol = (p: Parameters, address: number, link: string, path?: "uart1"): Source => ({ ...fromPack(p, address), link, ...(path ? { path } : {}) });
+const packCol = (p: Parameters, address: number, link: string, path?: "uart1"): Source => ({ ...fromPack(p, address), link, at: Date.now(), ...(path ? { path } : {}) });
 // the datasheet chosen for the check; null = follow the packs' cell type
 let keptRef: Assignment | "none" | null = null;
 // the installations view's link to the stored state: the view opens with those columns
@@ -90,7 +91,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   const [sources, setSourcesState] = useState<Source[]>(() => {
     if (keptLink !== link) {
       // another installation: its read and stored columns go (they describe its packs); opened exports stay
-      if (keptLink.split("|")[0] !== site) kept = kept.filter((x) => x.kind === "file");
+      if (otherBank(keptLink.split("|")[0], site, connected)) kept = kept.filter((x) => x.kind === "file");
       kept = unlink(kept); keptLink = link;
     }
     return kept;
@@ -168,7 +169,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   useEffect(() => {
     if (keptLink === link) return;
     // another installation: its read and stored columns go (they describe its packs); opened exports stay
-    if (keptLink.split("|")[0] !== site) { setSources((s) => s.filter((x) => x.kind === "file")); setStoredNote(null); }
+    if (otherBank(keptLink.split("|")[0], site, connected)) { setSources((s) => s.filter((x) => x.kind === "file")); setStoredNote(null); }
     keptLink = link;
     setSources(unlink); setEdit(null); setNote(null); setGone(null);
     // a run waiting at a refusal ends; one being prepared is dropped
@@ -240,6 +241,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
       if (linkNow() !== l) return null;
       // over the CAN socket only a block of an identified board is stored (EMU1101-EXT), so only then is there a last write
       const next = packCol(p, address, l, path); seen(address, p); if (!path || p.bms_serial) void loadHistory(address);
+      // the name as the pack reports it now: also the pack view's header
+      confirmIdentity(address, { name: p.device_name }, l);
       return next;
     } catch (e) {
       if (linkNow() !== l) return null;
@@ -310,11 +313,9 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     if (written) void loadHistory(address);
     if (p || written) refreshStored();
   };
-  // P79 (SOC protection) of the chosen pack, from its read or stored column, for the remaining capacity
-  const valueOf = (a: number | null, i: number) => {
-    const c = a === null ? undefined : sources.find((x) => x.id === `pack-${a}` && x.values) ?? sources.find((x) => x.id === `stored-${a}` && x.values);
-    return c?.values?.[i] ?? null;
-  };
+  // P79 (SOC protection) and P58 of the chosen pack for „Steuern“: only from its read on this connection (a column of
+  // before or a stored state may be another board's); without one the section reads the pack itself
+  const valueOf = (a: number | null, i: number) => (a === null ? null : targetRead(a)?.parameters[i]?.value ?? null);
   const p79Of = (a: number | null) => valueOf(a, 79);
 
   const open = async (files: FileList | null) => {
@@ -669,7 +670,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     return c.kind === "param" && level && l ? [{ index: c.index, level, limit: limitText(t, l, c.index, lang) }] : [];
   }) : [];
   const takeOverSources = cols.filter((c) => c.id !== editId && c.values && c.switches && !c.error && !c.requested && (c.suspectFrom === undefined || c.suspectFrom === null))
-    .map((c) => ({ id: c.id, label: c.kind === "pack" ? t("par.pack", { n: c.label }) : c.label }));
+    .map((c) => ({ id: c.id, label: c.kind === "pack" ? t(c.link === linkNow() ? "par.pack" : "par.packBefore", { n: c.label }) : c.kind === "stored" ? t("par.storedCol", { n: c.label }) : c.label }));
   // the edited column's patch: switching its CAN socket write release off explains the way back first
   const editSource = cols.find((c) => c.id === editId);
   const editPatch = editSource?.read?.patch;
@@ -700,6 +701,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
           <Button onClick={() => file.current?.click()}><FileUp className="h-4 w-4" />{t("par.open")}</Button>
           <input ref={file} type="file" accept=".toml,application/toml,text/plain" multiple className="hidden" onChange={(e) => open(e.target.files)} />
           {cols.some((c) => !c.notRead) && <Button variant="ghost" title={t("par.clearHint")} {...lockProps(decideUi("params.clear", pf), t)} onClick={() => { setSources(() => withPlaceholders([], packs, readsBus)); setSaved(null); }}>{t("par.clear")}</Button>}
+          {/* the preview simulates every action: none reaches a pack */}
+          {isDemo && <span className="rounded bg-sunken px-1.5 py-0.5 text-xs text-muted" title={t("par.demoHint")}>{t("par.demo")}</span>}
           <label className="ml-auto flex cursor-pointer items-center gap-2 text-sm" title={diffUsable ? t("par.onlyDiffHint") : t("par.onlyDiffNeeds")}>
             <input type="checkbox" className="h-4 w-4 accent-[var(--charge)]" checked={filtered} onChange={(e) => setOnlyDiff(e.target.checked)} disabled={decideUi("params.onlyDiff", { source: null, chosen: null, available: diffUsable }).locked} />
             <span className={cn(!diffUsable && "text-muted")}>{t("par.onlyDiff")}</span>
@@ -724,12 +727,13 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
           installation={!!installation} firmware={fwOf} powerLock={lockOf} linkKey={link} />
         <CanProtocolLine address={chosen} usable={offers("set-can-protocol")} locked={section("can")} onBusy={busyFor("can")} linkKey={link} />
         {!negative && <HardStopLine address={chosen} read={chosen !== null ? targetRead(chosen) : undefined} known={chosen !== null ? flagsOf(chosen) : undefined}
-          connected={connected && !!installation && !isDemo} linkKey={link} locked={section("hs")} onBusy={busyFor("hs")} write={writeHardStop} />}
+          connected={connected && !isDemo} installation={installation?.id ?? null} linkKey={link} locked={section("hs")} onBusy={busyFor("hs")} write={writeHardStop} />}
         {!negative && <DiagnosisLine address={chosen} known={chosen !== null ? flagsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
         {!negative && <RemoteDiagnosis address={chosen} known={chosen !== null ? capsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
         <SerialLine address={chosen} usable={offers("write-serials")} locked={section("serial")} onBusy={busyFor("serial")} linkKey={link} />
         <NameLine address={chosen} usable={offers("write-name")} locked={section("name")} onBusy={busyFor("name")} linkKey={link}
-          read={chosen !== null ? targetRead(chosen) : undefined} pending={chosen !== null && !!refusedOf(chosen)} onRead={nameRead} />
+          read={chosen !== null ? targetRead(chosen) : undefined} pending={chosen !== null && !!refusedOf(chosen)} onRead={nameRead}
+          onReread={!lockedFor("params.readTarget") ? (a) => void readOne(a) : undefined} />
         <CalibrationSection address={chosen} usable={offers("calibrate")} locked={section("cal")} onBusy={busyFor("cal")} linkKey={link} />
         <PackControlSection address={chosen} usable={ctlMode !== null} mode={ctlMode ?? "full"} offers={offers} powerLocked={chosen !== null ? lockOf(chosen) : null}
           cutoff={chosen !== null && packCutoff(chosen, profile, probes[chosen])} positive={chosen !== null && posOf(chosen)} group0={chosen !== null ? targetRead(chosen)?.function_switches[0] : undefined}
@@ -742,7 +746,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         )}
         {connected && <AccessMatrix address={chosen} group0={chosen !== null ? targetRead(chosen)?.function_switches[0] : undefined}
           group7={chosen !== null ? targetRead(chosen)?.function_switches[7] : undefined}
-          storedProof={chosen !== null && ["flash", "user"].includes(targetRead(chosen)?.patch?.source ?? "")} linkKey={link} />}
+          storedProof={chosen !== null && ["flash", "user"].includes(targetRead(chosen)?.patch?.source ?? "")} linkKey={link} channel={channel} />}
         </PackScope.Provider>
         {/* the master's own EXT setting, whichever pack is chosen; apart from the parameter table and its bulk paths */}
         {/* shown only when one of the master's sections renders (the head alone would announce nothing) */}
@@ -1016,12 +1020,14 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
 }) {
   const { t, i18n } = useTranslation();
   const pending = c.kind === "pack" && !c.values && !c.error && !c.notRead;
+  // a read of an earlier connection: its board at this address is not checked now
+  const before = c.kind === "pack" && !!c.read && c.link !== linkNow();
   return (
     <th className="min-w-24 border-b border-l border-line bg-surface px-3 py-2 text-right align-bottom font-normal">
       <div className="flex items-center justify-end gap-1">
         {c.suspectFrom !== undefined && c.suspectFrom !== null && <TriangleAlert className="h-3.5 w-3.5 text-discharge" aria-label={t("par.suspectShort")} />}
         <span className={cn("truncate font-medium text-ink", c.kind === "file" && "max-w-40")} title={c.label}>
-          {c.kind === "pack" ? t(twin ? "par.packNow" : "par.pack", { n: c.label }) : c.kind === "stored" ? t("par.storedCol", { n: c.label }) : c.label}
+          {c.kind === "pack" ? t(before ? "par.packBefore" : twin ? "par.packNow" : "par.pack", { n: c.label }) : c.kind === "stored" ? t("par.storedCol", { n: c.label }) : c.label}
         </span>
         {c.path === "uart1" && <span className="rounded bg-sunken px-1 text-xs text-muted" title={t("par.uart1ColHint")}>{t("par.uart1Col")}</span>}
         {onRead && (
@@ -1054,6 +1060,11 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
       <div className={cn("text-xs", c.error ? "text-alarm" : "text-muted")} title={c.error && errorText(c.error, t)}>
         {c.error ? (c.kind === "pack" ? (packBusy(c.error) ? t("par.busyShort") : t("par.noAnswer")) : t("par.unreadable")) : pending ? t("par.pending") : c.notRead ? t("par.notRead") : c.kind === "file" ? (c.device || t("par.file")) : c.device}
       </div>
+      {before && (
+        <div className="text-xs whitespace-nowrap text-discharge" title={t("par.beforeHint")}>
+          {c.at ? t("par.beforeAt", { at: new Date(c.at).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" }) }) : t("par.beforeShort")}
+        </div>
+      )}
       {c.stored && (
         <div className={cn("text-xs whitespace-nowrap", c.stored.board === "current" ? "text-muted" : "text-discharge")}
           title={c.stored.board === "previous" ? t("par.previousBoard", { serial: c.stored.serial ?? "" }) : c.stored.board === "unclear" ? t("par.boardUnclear") : undefined}>

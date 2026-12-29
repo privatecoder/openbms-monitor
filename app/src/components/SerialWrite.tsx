@@ -10,9 +10,10 @@ import { batteryFromBms, CAN_SHOWN, SERIAL_MAX } from "../bank";
 import { SectionHead, StatusLine } from "./Section";
 import { Button } from "./ui/button";
 import { useCurrent } from "./Calibration";
+import { confirmIdentity } from "../identity";
 
 type Which = "battery" | "bms";
-type Note = { text: string; error: boolean } | null;
+type Note = { text: string; error: boolean; unread?: boolean } | null;
 
 /** Battery (String 1, 0xA2/0xA3) and BMS serial number (String 2, 0xA4/0xA5) of the chosen pack, each with a write. */
 export function SerialLine({ address, usable, locked, onBusy, linkKey }: { address: number | null; usable: boolean; locked?: boolean; onBusy?: (busy: boolean) => void; linkKey: string }) {
@@ -45,14 +46,15 @@ export function SerialLine({ address, usable, locked, onBusy, linkKey }: { addre
     try {
       const r = await api.setSerial(a, which, text);
       if (current.current !== key) return; // another pack or connection is shown now
-      if (r.value) setRead((s) => (s && "battery" in s ? { ...s, [which]: r.value } : s));
+      // what the pack reports now: also the pack view's header (it read the serials once at connecting)
+      if (r.value) { setRead((s) => (s && "battery" in s ? { ...s, [which]: r.value } : s)); confirmIdentity(a, { [which]: r.value }); }
       const res = serialSetResult(text, r.value);
       const extra = r.master_unchecked ? ` ${t("snw.masterUnchecked")}`
         : r.master_updated.length ? ` ${t("snw.masterUpdated", { names: r.master_updated.join(", ") })}` : "";
       const board = r.board_unchecked ? ` ${t("snw.boardUnchecked")}` : "";
       setNote((n) => ({ ...n, [which]: {
         text: (res === "done" ? t("snw.done") : res === "mismatch" ? t("snw.mismatch", { text: r.value ? serialText(r.value, which, "pack", a === 0, t).text : "" }) : t("snw.unread", { err: r.read_error ?? "" })) + extra + board,
-        error: res === "mismatch" || r.master_unchecked || r.board_unchecked,
+        error: res === "mismatch" || r.master_unchecked || r.board_unchecked, unread: res === "unread",
       } }));
       if (res === "done") { setInput((i) => ({ ...i, [which]: "" })); if (which === "battery") setFillNote(null); }
     } catch (e) {
@@ -94,6 +96,8 @@ export function SerialLine({ address, usable, locked, onBusy, linkKey }: { addre
         </div>
         {which === "battery" && fillNote && <StatusLine>{fillNote}</StatusLine>}
         {n && <StatusLine tone={n.error ? "error" : "ok"}>{n.text}</StatusLine>}
+        {/* an unconfirmed result: read this pack's serials again (nothing is written) */}
+        {n?.unread && <Button size="sm" variant="ghost" disabled={actLocked(!!busy, !!locked)} onClick={() => setReload((x) => x + 1)}>{t("snw.reload")}</Button>}
       </div>
     );
   };

@@ -871,9 +871,11 @@ function demoApi(): typeof tauriApi {
     serialNumbers: async (address) => {
       if (!(await load()).scan.some((s) => s.address === address)) throw new Error("timeout");
       const n = String(address + 1).padStart(4, "0");
+      // a serial written in this session stays until the page reloads
+      const written = demoSerial.get(address);
       return {
-        battery: address === 2 ? { kind: "placeholder", value: "EMU110110S-XXXX-20000101-00000" } : { kind: "set", value: `DEMO-BAT-${n}`, truncated: false },
-        bms: { kind: "set", value: `SEPLOS-0000000${n}`, truncated: false },
+        battery: written?.battery ?? (address === 2 ? { kind: "placeholder", value: "EMU110110S-XXXX-20000101-00000" } : { kind: "set", value: `DEMO-BAT-${n}`, truncated: false }),
+        bms: written?.bms ?? { kind: "set", value: `SEPLOS-0000000${n}`, truncated: false },
         board: null,
       };
     },
@@ -957,7 +959,11 @@ function demoApi(): typeof tauriApi {
       demoName.set(address, name);
       return { kind: "written", read_back: demoParams(address), read_error: null };
     },
-    setSerial: async (_address, _which, text) => ({ value: { kind: "set", value: text.trim(), truncated: false }, read_error: null, master_updated: [], master_unchecked: false, board_unchecked: false }),
+    setSerial: async (address, which, text) => {
+      const value = { kind: "set" as const, value: text.trim(), truncated: false };
+      demoSerial.set(address, { ...demoSerial.get(address), [which]: value });
+      return { value, read_error: null, master_updated: [], master_unchecked: false, board_unchecked: false };
+    },
     saveParameters: async (name, content) => {
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([content], { type: "application/toml" }));
@@ -965,14 +971,18 @@ function demoApi(): typeof tauriApi {
       return name;
     },
     revealParameters: async () => {},
-    // preview: a clock 3 min 12 s behind, and a synthetic history of a few days
+    // preview: a clock 3 min 12 s behind until it is set (kept for the session), and a synthetic history of a few days
     bmsClock: async (address) => {
       await new Promise((r) => setTimeout(r, 150));
       if (address === 0) throw new Error("timeout after 1500 ms");
-      const d = new Date(Date.now() - 192_000);
+      const d = new Date(Date.now() + (demoClock.get(address) ?? -192_000));
       return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds() };
     },
-    setBmsClock: async (_address, time) => time,
+    setBmsClock: async (address, time) => {
+      if (address === 0) throw new Error("timeout after 1500 ms");
+      demoClock.set(address, new Date(time.year, time.month - 1, time.day, time.hour, time.minute, time.second).getTime() - Date.now());
+      return time;
+    },
     // preview: live values from the capture; calibrations are taken unless the current is off by 3 A or more
     packLive: async (address) => {
       await new Promise((r) => setTimeout(r, 120));
@@ -1122,6 +1132,9 @@ function demoApi(): typeof tauriApi {
 /** Preview: parameter blocks written in this session. */
 /** Preview: device names written in this session. */
 const demoName = new Map<number, string>();
+/** Preview: serial numbers written and clock offsets (ms) set in this session. */
+const demoSerial = new Map<number, Partial<SerialNumbers>>();
+const demoClock = new Map<number, number>();
 const demoWritten = new Map<number, { raws: number[]; switches: number[]; at: number; previous: Parameters }>();
 /** Preview: the same configuration in every pack, pack 05 with a different balancing start and switch byte. */
 function demoParams(address: number): Parameters {

@@ -81,6 +81,11 @@ export function CclStepSection({ connected, bus, installation, packs, linkKey, l
     );
   }
   const value = parseStep(text);
+  // the example's pack count: the master's own slave count from its profile when known (plus itself), else the packs
+  // listed here (which may include ones that do not answer); the master counts the active ones itself
+  const example = profile?.master.slaves != null && bus === "can" ? profile.master.slaves + 1 : packs;
+  // „Nur ansehen“ reads the value but offers no field to type into: nothing could be saved
+  const edit = decideUi("ccl.edit", { source: "bus", chosen: installation, busy: busy !== null });
   // Group0 bit 0 gates only the CAN socket's way
   const writeLocked = bus === "can" ? writeLockedOf(profile) : null;
   const save = decideUi("ccl.save", {
@@ -117,15 +122,16 @@ export function CclStepSection({ connected, bus, installation, packs, linkKey, l
           <>
             <StatusLine tone="ok">{t("ccl.value", { v: read.step.down })}{read.step.down === 1 ? ` ${t("ccl.isDefault")}` : ""}</StatusLine>
             <StatusLine>{t("ccl.up", { up: read.step.up, min: read.step.min, max: read.step.max })}</StatusLine>
-            {packs > 0 && <StatusLine>{t("ccl.example", { n: packs, a: bankStep(packs, read.step.down) })}</StatusLine>}
+            {example > 0 && <StatusLine>{t("ccl.example", { n: example, a: bankStep(example, read.step.down) })}</StatusLine>}
           </>
         ) : <StatusLine tone="warn">{t("ccl.unread")}</StatusLine>}
-      {read && (
+      {read && !edit.visible && <StatusLine>{t("ccl.viewOnly")}</StatusLine>}
+      {read && edit.visible && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <label className="flex items-center gap-2">
             <span>{t("ccl.field")}</span>
             <input type="number" inputMode="numeric" min={CCL_MIN} max={CCL_MAX} step={1} value={text} onChange={(e) => setText(e.target.value)}
-              disabled={busy !== null} aria-invalid={value === null}
+              {...lockProps(edit, t)} aria-invalid={value === null}
               className="h-8 w-20 rounded-md border border-line bg-surface px-2 text-sm tabular-nums text-ink outline-none focus:border-charge aria-[invalid=true]:border-alarm" />
             <span className="text-muted">{t("ccl.unit")}</span>
           </label>

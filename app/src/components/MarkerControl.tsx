@@ -26,7 +26,9 @@ export function MarkerSection({ address, bus, locked, onBusy, onChanged, linkKey
   const linkNow = useCurrent(linkKey);
   const gen = useRef(0);
   const same = (a: number, lk: string) => current.current === a && linkNow.current === lk;
-  useEffect(() => onBusy?.(busy !== null), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
+  // only a set or clear holds the view's other writes and the pack picker; a read stays local (a late answer is dropped
+  // by `gen` and the link)
+  useEffect(() => onBusy?.(busy === "set" || busy === "clear"), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const masterOnly = bus === "can" && address !== null && address !== 0;
   const run = async (k: "read" | "set" | "clear", a: number) => {

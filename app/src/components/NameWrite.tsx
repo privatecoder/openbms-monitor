@@ -10,18 +10,21 @@ import { capacityResets, RATED_INDEX } from "../paramWrite";
 import { SectionHead, StatusLine } from "./Section";
 import { Button } from "./ui/button";
 import { useCurrent } from "./Calibration";
+import { confirmIdentity } from "../identity";
 
-type Note = { text: string; tone: "ok" | "warn" | "error" } | null;
+type Note = { text: string; tone: "ok" | "warn" | "error"; unclear?: boolean } | null;
 
 /** The device name of the chosen pack (bytes 159–168 of the parameter block): written with the block read fresh, only
  *  over RS485-1/2. `read`: the parameter column of this connection, its name is what the pack must still hold. */
-export function NameLine({ address, usable, locked, onBusy, linkKey, read, pending, onRead }: {
+export function NameLine({ address, usable, locked, onBusy, linkKey, read, pending, onRead, onReread }: {
   address: number | null; usable: boolean; locked?: boolean; onBusy?: (busy: boolean) => void; linkKey: string;
   read: Parameters | undefined;
   /** a refused parameter write left its switches live on this pack: any A1 now would store them, so none goes out */
   pending: boolean;
   /** `written`: the BMS acknowledged a write (the write history of the pack changed) */
   onRead: (address: number, p: Parameters | null, written: boolean) => void;
+  /** an unconfirmed result: read the pack's parameters again (nothing is written); absent while that is locked */
+  onReread?: (address: number) => void;
 }) {
   const { t, i18n } = useTranslation();
   const [input, setInput] = useState("");
@@ -60,12 +63,14 @@ export function NameLine({ address, usable, locked, onBusy, linkKey, read, pendi
       if (r.kind === "written") {
         onRead(a, r.read_back, true);
         const back = r.read_back?.device_name;
-        setNote(back === undefined ? { text: t("nmw.unread", { err: r.read_error ?? "" }), tone: "warn" }
+        // the name the pack reports now: also the pack view's header
+        if (back !== undefined) confirmIdentity(a, { name: back });
+        setNote(back === undefined ? { text: t("nmw.unread", { err: r.read_error ?? "" }), tone: "warn", unclear: true }
           : back === name ? { text: t("nmw.done"), tone: "ok" }
           : { text: t("nmw.mismatch", { name: back }), tone: "error" });
         if (back === name) setInput("");
       } else if (r.kind === "stale") {
-        onRead(a, r.fresh, false);
+        onRead(a, r.fresh, false); confirmIdentity(a, { name: r.fresh.device_name });
         setNote({ text: t("nmw.stale", { name: r.fresh.device_name }), tone: "warn" });
       } else if (r.kind === "unchanged") {
         onRead(a, r.fresh, false);
@@ -74,7 +79,7 @@ export function NameLine({ address, usable, locked, onBusy, linkKey, read, pendi
         setNote({ text: t("nmw.refused"), tone: "error" });
       } else {
         if (r.read_back) onRead(a, r.read_back, false);
-        setNote({ text: t(r.read_back?.device_name === name ? "nmw.unclearLive" : "nmw.unclear", { err: r.error }), tone: "error" });
+        setNote({ text: t(r.read_back?.device_name === name ? "nmw.unclearLive" : "nmw.unclear", { err: r.error }), tone: "error", unclear: true });
       }
     } catch (e) {
       if (current.current === key) setNote({ text: refusal(e) ? t("nmw.refused") : writeError(e, t, (err) => t("nmw.error", { err })), tone: "error" });
@@ -103,6 +108,7 @@ export function NameLine({ address, usable, locked, onBusy, linkKey, read, pendi
       )}
       {pending && <StatusLine tone="warn">{t("nmw.pending")}</StatusLine>}
       {note && <StatusLine tone={note.tone}>{note.text}</StatusLine>}
+      {note?.unclear && onReread && <Button size="sm" variant="ghost" disabled={actLocked(!!busy, !!locked)} onClick={() => onReread(address)}>{t("nmw.reread")}</Button>}
       <p className="max-w-3xl text-muted">{t("nmw.hint")}</p>
     </div>
   );

@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Route } from "lucide-react";
-import { api, type AccessView, type Channel } from "../api";
+import { api, isDemo, type AccessView, type Channel } from "../api";
+import { errorText } from "../control";
+import { Button } from "./ui/button";
 import { CHANNELS, PROBES, accessRows, bestDecision, bestState, cellTitle, needText, routeNeed, routeOf, supportedLines } from "../access";
 import { usePackProbes } from "../packProbes";
 import { useProfile } from "../profile";
@@ -12,14 +14,18 @@ const tone = { ready: "text-ok", unknown: "text-discharge", blocked: "text-alarm
 
 /** „Zugriffswege“: which action goes over which UART for the chosen pack (`openbms_proto::access`), as this connection
  *  knows the pack. A preview: every write still reads the pack and checks it before it sends. */
-export function AccessMatrix({ address, group0, group7, storedProof, linkKey }: {
+export function AccessMatrix({ address, group0, group7, storedProof, linkKey, channel = null }: {
   address: number | null; group0?: number; group7?: number;
   /** this link's read of the pack carried a stored proof (bound to the String 2 read then) */
   storedProof: boolean; linkKey: string;
+  /** the UART this connection reaches the packs on, named when the check fails */
+  channel?: Channel | null;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<AccessView | null>(null);
+  // null: being checked; a failed check is said as such, never shown as an empty list
+  const [view, setView] = useState<AccessView | { error: string } | null>(null);
+  const [kick, setKick] = useState(0);
   // the connection's own proofs: the master profile and the packs' 64/03; a change of them asks again
   const profile = useProfile();
   const [probes] = usePackProbes();
@@ -31,12 +37,13 @@ export function AccessMatrix({ address, group0, group7, storedProof, linkKey }: 
     setView(null);
     if (!open || address === null) return;
     let alive = true;
-    api.accessView(address, group0 ?? null, group7 ?? null, storedProof).then((v) => { if (alive) setView(v); }, () => {});
+    api.accessView(address, group0 ?? null, group7 ?? null, storedProof).then((v) => { if (alive) setView(v); }, (e) => { if (alive) setView({ error: errorText(e, t) }); });
     return () => { alive = false; };
-  }, [open, address, group0, group7, storedProof, linkKey, proofKey]);
-  const rows = view ? accessRows(view.decisions) : [];
+  }, [open, address, group0, group7, storedProof, linkKey, proofKey, kick]); // eslint-disable-line react-hooks/exhaustive-deps
+  const ok = view && "decisions" in view ? view : null;
+  const rows = ok ? accessRows(ok.decisions) : [];
   const head = (c: Channel) => (
-    <th key={c} className={cn("px-2 py-1 text-left font-medium", view?.channel === c && "text-charge")} title={view?.channel === c ? t("acc.thisLink") : undefined}>
+    <th key={c} className={cn("px-2 py-1 text-left font-medium", ok?.channel === c && "text-charge")} title={ok?.channel === c ? t("acc.thisLink") : undefined}>
       {t(`acc.channel.${c}`)}
     </th>
   );
@@ -47,6 +54,13 @@ export function AccessMatrix({ address, group0, group7, storedProof, linkKey }: 
         <>
           <p className="max-w-3xl text-muted">{t("acc.intro")}</p>
           <p className="max-w-3xl text-muted">{t("acc.needLegend", supportedLines())}</p>
+          {view === null ? <p className="text-muted">{t("acc.checking")}</p>
+            : "error" in view ? (
+              <p className="flex flex-wrap items-center gap-2 text-alarm">
+                {t("acc.failed", { port: channel ? t(`acc.channel.${channel}`) : "–", err: view.error })}
+                <Button size="sm" variant="ghost" onClick={() => setKick((n) => n + 1)}>{t("acc.recheck")}</Button>
+              </p>
+            ) : !rows.length ? <p className="text-muted">{t(isDemo ? "acc.demo" : "acc.none")}</p> : (
           <div className="overflow-x-auto">
             <table className="text-xs">
               <thead><tr><th className="px-2 py-1 text-left font-medium">{t("acc.action")}</th>{CHANNELS.map(head)}</tr></thead>
@@ -73,6 +87,7 @@ export function AccessMatrix({ address, group0, group7, storedProof, linkKey }: 
               </tbody>
             </table>
           </div>
+          )}
         </>
       ))}
     </div>

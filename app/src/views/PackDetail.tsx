@@ -21,6 +21,7 @@ import { useSettings } from "../installData";
 import { assignedNow, parseDevices, summary, valuesOf } from "../devices";
 import { balancingBlocks, bmsBalancing, bmsWhy, extNow, type BmsBalancing, type PackMode } from "../balancingHint";
 import { CellAnalysisPanel } from "./CellAnalysis";
+import { useConfirmedIdentity } from "../identity";
 import { DatasheetPanel } from "./DatasheetPanel";
 
 export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEntry; bus: Bus | null; multi: boolean; onBack: () => void; scope: string | null; packs: Record<number, PackEntry> }) {
@@ -54,8 +55,18 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
   const probe = probes[p.address];
   const probeAction = decideUi("pack.probe", pf);
   const slaveProbe = probeAction.visible;
-  const recheck = () => { if (!profile) return; setProbing(true); api.packProbe(p.address, profile.gen).then(putProbe, () => {}).finally(() => setProbing(false)); };
-  const serials = asked && "bms" in asked ? asked : p.serials;
+  // a failed check is said beside the button, so it does not look like a pack without routes
+  const [probeError, setProbeError] = useState<string | null>(null);
+  useEffect(() => setProbeError(null), [p.address, profile?.gen]);
+  const recheck = () => {
+    if (!profile) return;
+    setProbing(true); setProbeError(null);
+    api.packProbe(p.address, profile.gen).then(putProbe, (e) => setProbeError(errorText(e, t))).finally(() => setProbing(false));
+  };
+  // a name or serial write's read-back on this connection outranks what discovery read at connecting
+  const confirmed = useConfirmedIdentity(p.address);
+  const serials = asked && "bms" in asked ? asked
+    : confirmed?.battery || confirmed?.bms ? { battery: confirmed.battery ?? p.serials?.battery, bms: confirmed.bms ?? p.serials?.bms } : p.serials;
   const hardStops = useHardStops();
   // the image's own flag: the master's from its profile on the CAN socket, every other pack's (on RS485-1/2 the master's
   // too) from its own proven 64/03; else by behaviour
@@ -82,7 +93,7 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
             </h1>
             <StateMark state={packState(live?.system_status)} large />
           </div>
-          <p className="mt-1 text-muted">{[p.device?.device_name, firmware && `Firmware ${firmware}`, p.device?.can_protocol].filter(Boolean).join(", ")}</p>
+          <p className="mt-1 text-muted">{[confirmed?.name ?? p.device?.device_name, firmware && `Firmware ${firmware}`, p.device?.can_protocol].filter(Boolean).join(", ")}</p>
           <p className="mt-0.5 flex flex-wrap items-center gap-x-4 text-sm text-muted">
             {(["battery", "bms"] as const).map((k) => {
               const v = serialText(serials?.[k], k, asked && "bms" in asked ? "pack" : bus, p.address === 0, t);
@@ -95,6 +106,7 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
             {slaveProbe && (
               <span className="flex items-center gap-1">{packProbeLine(probe, t)}<InfoIcon id="topic.firmwareProfile" />
                 <button className="underline disabled:opacity-40" disabled={probeAction.locked} onClick={recheck}>{t("probe.recheck")}</button>
+                {probeError && <span className="text-alarm">{t("probe.failed", { err: probeError })}</span>}
               </span>
             )}
             <span className="flex items-center gap-1">{hardStopLine(hardFlag, hardFlag === null || hardFlag === undefined ? hardStops[p.address] : undefined, t, i18n.language, imageFlags)}<InfoIcon id="topic.hardStop" /></span>

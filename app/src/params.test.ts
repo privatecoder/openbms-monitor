@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FILE_NAMES, KEYS, UNITS, deviating, exportName, fromStored, group0Name, nameInputOk, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "./params";
+import { FILE_NAMES, KEYS, UNITS, deviating, exportName, fromStored, group0Name, nameInputOk, otherBank, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "./params";
 
 // a typical configuration (16S, 280 Ah)
 const VALUES = [3.45, 3.35, 2.9, 3.1, 3.65, 3.45, 2.7, 3.1, 3.4, 1.5, 55.2, 53.6, 46.4, 48, 56, 53.6, 43.2, 48, 63, 61,
@@ -235,5 +235,15 @@ describe("group0Name", () => {
     expect(group0Name(5, { ...(patch([1, 5], 0x3e, false) as object), caps: { version: [1, 5], flags: 0x3e } } as never)).toBe("Reserved on this firmware");
     // a live identity without power and clock: bit 3 has no function there
     expect(group0Name(3, patch([1, 6], 0xfc, true))).toBe("Reserved on this firmware");
+  });
+});
+
+describe("otherBank", () => {
+  it("drops the read columns for another installation and for every view-only connection", () => {
+    expect(otherBank("inst-a", "inst-a", true)).toBe(false);
+    expect(otherBank("inst-a", "inst-b", false)).toBe(true);
+    // two view-only connections share the empty key but may be two banks; a disconnect keeps the columns
+    expect(otherBank("", "", true)).toBe(true);
+    expect(otherBank("", "", false)).toBe(false);
   });
 });

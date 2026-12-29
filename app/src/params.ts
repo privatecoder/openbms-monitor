@@ -95,6 +95,8 @@ export interface Source {
   read?: Parameters;
   /** pack columns: the link (`linkNow()`) the read belongs to; only columns of the current one are write targets */
   link?: string;
+  /** pack columns: when the read came in (ms), shown once the column is of an earlier connection */
+  at?: number;
   /** pack columns read over the CAN socket's parameter service (patched firmware): nothing of it is stored */
   path?: "uart1";
   /** last write of this pack at this installation (ms) and the parameters it replaced */
@@ -339,6 +341,11 @@ export function withPlaceholders(s: Source[], packs: number[], readsBus: boolean
   ];
   return next.length === s.length && next.every((x, i) => x === s[i]) ? s : next;
 }
+
+/** The read and stored columns of before no longer belong to the packs on the bus: another installation, or with
+ *  „Nur ansehen“ a new connection (view-only connections share no installation, so it may be another bank; after a
+ *  disconnect the columns stay for comparison). Opened files stay. */
+export const otherBank = (keptSite: string, site: string, connected: boolean) => keptSite !== site || (site === "" && connected);
 
 /** A device name the block can hold: 1–10 printable ASCII characters without leading or trailing space. */
 export const nameInputOk = (s: string) => /^[\x21-\x7e]([\x20-\x7e]{0,8}[\x21-\x7e])?$/.test(s);

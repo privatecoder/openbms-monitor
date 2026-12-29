@@ -172,6 +172,13 @@ describe("parameters: one write at a time", () => {
     for (const k of ["params", "multi", "ctl"] as const) expect(s("params.read", { writes: { [k]: true } })).toBe("locked:lock.writeRunning");
     // a clock write does not hold the read
     expect(s("params.read", { writes: { clock: true } })).toBe("open");
+    // view-only reads the CCL step and the hard stop, but offers no field or switch
+    expect(s("ccl.edit", { chosen: null })).toBe("hidden");
+    expect(s("ccl.edit", { chosen: "inst" })).toBe("open");
+    expect(s("ccl.edit", { chosen: "inst", busy: true })).toBe("locked:lock.busy");
+    expect(s("hs.switch", { chosen: null })).toBe("hidden");
+    expect(s("hs.switch", { chosen: "inst" })).toBe("open");
+    expect(s("hs.switch", { chosen: "inst", held: true })).toBe("locked:lock.writeRunning");
     // a target of the multi-write picker is read while the edit of another pack stays open
     expect(s("params.readTarget", { editing: 0 })).toBe("open");
     expect(s("params.readTarget", { canReadParams: false })).toBe("locked:lock.notConnected");
