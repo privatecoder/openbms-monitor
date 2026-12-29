@@ -2,7 +2,8 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CircleCheck, Cpu, FolderOpen, TriangleAlert } from "lucide-react";
 import { accessHint } from "../access";
-import { api, isDemo, type BenchScan, type FirmwareDone, type FirmwareImage, type FirmwareProgress, type FlashComparison, type SocStoreRead } from "../api";
+import { api, isDemo, type BenchScan, type FirmwareDone, type FirmwareImage, type FlashComparison, type SocStoreRead } from "../api";
+import { beginRun, clearResult, dropWait, runRefused, runStarted, seriesBegin, seriesStop, useRun, waitDone } from "../flashRun";
 import { SocLines } from "../components/RemoteDiagnosis";
 import { Button } from "../components/ui/button";
 import { Switch } from "../components/PackPicker";
@@ -19,14 +20,14 @@ import type { Maint } from "../maintStore";
 import { KindSelect, PortInput } from "./MaintSetup";
 import { EndIdleSeries, PackBusPanel } from "./PackBusPanel";
 
-export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack, onUserAction, onEditPorts }: {
+export function Firmware({ connected, maint, onBack, onUserAction, onEditPorts, onReconnect }: {
   connected: boolean;
   /** open the installations view, where the ports are edited */
   onEditPorts: () => void;
   maint: Maint;
-  onMonitorStopped: () => void;
-  onRunning: (running: boolean) => void;
   onBack: () => void;
+  /** the post-flash check's „Wieder verbinden“: the sidebar connects with the installation's settings */
+  onReconnect: () => void;
   /** an action on the bus starts here or in the panel (the sidebar stops waiting for a busy port) */
   onUserAction: () => void;
 }) {
@@ -50,42 +51,25 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
   const [pending, setPending] = useState<{ path: string; info: FirmwareImage } | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
-  const [progress, setProgress] = useState<FirmwareProgress | null>(null);
-  const [done, setDone] = useState<FirmwareDone | null>(null);
-  // what the last run flashed: the pack, the image and the version known before (for the result's version line)
-  const [flashed, setFlashed] = useState<{ address: number; image: FirmwareImage; checked: string | null; bank: string; marker?: string; bench: boolean; recovery?: boolean } | null>(null);
+  // the run's lifecycle lives at app level (`flashRun.ts`): it survives leaving this view
+  const run = useRun();
+  const { running, progress, done, flashed, closeRefused, inSeries } = run;
   // recovery of a board waiting in its bootloader: the probe's result on the bench port, and the operator's
   // confirmation that exactly one board is on the line
   const [rec, recEvent] = useReducer(recoveryGate, NO_RECOVERY);
   const { probe: recProbe, oneBoard } = rec;
-  const [flashTick, setFlashTick] = useState(0);
-  const [tab, setTab] = useState<"bus" | "bench">(maint.current ? "bus" : "bench");
-  const [closeRefused, setCloseRefused] = useState(false);
-  const startedAt = useRef(0);
+  // the tab of the last run when it is still shown, else the panel with an installation
+  const [tab, setTab] = useState<"bus" | "bench">(flashed ? (flashed.bench ? "bench" : "bus") : maint.current ? "bus" : "bench");
   const now = useNow(500);
-  // a flash series runs (from its confirmation to its end): the port stays held between its packs, the inputs fixed;
-  // `doneWait` hands a series pack's end event to the series
-  const seriesOn = useRef(false);
+  // the confirmed series' run id: its grant in the backend
   const seriesRun = useRef<number | null>(null);
-  const [inSeries, setInSeries] = useState(false);
   // the last refusal was for a series left open: „Offene Serie beenden“ is offered
   const [orphan, setOrphan] = useState(false);
-  const doneWait = useRef<((d: FirmwareDone) => void) | null>(null);
 
   const loadPorts = () => { api.listPorts().then(setPorts).catch(() => setPorts([])); };
   useEffect(loadPorts, []);
-  useEffect(() => {
-    const subs = [
-      api.onFirmwareProgress(setProgress),
-      api.onFirmwareDone((d) => {
-        setDone(d); setRunning(false); onRunning(seriesOn.current); setFlashTick((n) => n + 1); setScan(null); void maint.loadLists();
-        const wait = doneWait.current; doneWait.current = null; wait?.(d);
-      }),
-      api.onFirmwareBusy(() => setCloseRefused(true)),
-    ];
-    return () => { subs.forEach((s) => s.then((f) => f())); };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // a finished run restarted the board: the bench search no longer holds
+  useEffect(() => { if (run.last) setScan(null); }, [run.last?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const inst = maint.current;
   // the RS485-1/2 port of the installation as its endpoint key (the pack bus panel)
@@ -136,20 +120,18 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
    *  (its list and the phrase typed for it). */
   const startFlash = async (p: string, a: number, from: string | null, installation: string | null, expected: string | null, series?: { run: number; listed: number[]; phrase: string }) => {
     if (!path || !image) { if (series) throw new Error("no image"); return; }
-    // the backend stops the monitor (it may have been reconnected meanwhile)
-    if (connected) onMonitorStopped();
+    // the backend stops the monitor when it must and says so (`monitor-stopped`): a refused start leaves it running
     onUserAction();
-    setError(null); setDone(null); setProgress(null); setCloseRefused(false);
-    setRunning(true); onRunning(true); startedAt.current = Date.now();
+    setError(null); beginRun();
     try {
       const r = series
         ? await api.firmwareStart(p, a, path, allowCustom, image.sha256, series.phrase, lang, installation, expected, { run: series.run, listed: series.listed })
         : await api.firmwareStart(p, a, path, allowCustom, image.sha256, confirmationPhrase(a, image.custom), lang, installation, expected);
-      setFlashed({ address: a, image, checked: from, bank: r.bank, marker: r.marker, bench: installation === null });
+      runStarted({ address: a, image, checked: from, bank: r.bank, marker: r.marker, bench: installation === null, installation, port: p });
       // the pending record is written now
       void maint.loadLists();
     } catch (e) {
-      setRunning(false); onRunning(seriesOn.current);
+      runRefused();
       throw e;
     }
   };
@@ -158,24 +140,25 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
   const series = inst && path && image ? {
     begin: async (addresses: number[], phrase: string, scanId: number) => {
       // held from the request on: nothing else starts while the backend confirms; undone by `seriesEnd`
-      seriesOn.current = true; setInSeries(true); onRunning(true);
+      seriesBegin();
       const r = await api.firmwareSeriesBegin(port, inst.id, addresses, scanId, path, allowCustom, image.sha256, phrase, lang);
       seriesRun.current = r.run;
       return r.order;
     },
     flash: (a: number, from: string | null, listed: number[], phrase: string) => new Promise<FirmwareDone>((resolve, reject) => {
-      const run = seriesRun.current;
-      if (run === null) { reject(new Error("no series")); return; }
-      doneWait.current = resolve;
-      startFlash(port, a, from, inst.id, null, { run, listed, phrase }).catch((e) => { doneWait.current = null; reject(e); });
+      const id = seriesRun.current;
+      if (id === null) { reject(new Error("no series")); return; }
+      // the end event is taken at app level (`flashRun.ts`), also if this view went away meanwhile
+      waitDone().then(resolve);
+      startFlash(port, a, from, inst.id, null, { run: id, listed, phrase }).catch((e) => { dropWait(); reject(e); });
     }),
   } : null;
   // after the series in any case (done, stopped, cancelled, a refused begin); never during a flash
   const seriesEnd = () => {
-    seriesOn.current = false; setInSeries(false); doneWait.current = null; onRunning(false);
-    const run = seriesRun.current;
+    seriesStop();
+    const id = seriesRun.current;
     seriesRun.current = null;
-    if (run !== null) void api.firmwareSeriesEnd(run);
+    if (id !== null) void api.firmwareSeriesEnd(id);
   };
   // the view goes away: its series' grant goes with it (single flashes wait while one is open)
   useEffect(() => () => { if (seriesRun.current !== null) void api.firmwareSeriesEnd(seriesRun.current); }, []);
@@ -185,8 +168,6 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
     onUserAction(); setScanning(true); setError(null); setScan(null); setSearchGen((g) => g + 1); setAddress(NO_PACK);
     // a search ends an earlier bootloader probe and its „only this board“: recovery needs a fresh probe after it
     recEvent({ kind: "search" });
-    // the backend drops the monitor connection first; the UI must forget it too
-    if (connected) onMonitorStopped();
     try {
       const r = await api.benchScan(bPort);
       setScan(r);
@@ -210,28 +191,28 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
   const probeBootloader = async () => {
     // a probe ends an earlier search: its boards and choice no longer count
     onUserAction(); recEvent({ kind: "probing" }); setError(null); setScan(null); setAddress(NO_PACK); setSearchGen((g) => g + 1);
-    if (connected) onMonitorStopped();
     try { await api.firmwareRecoveryProbe(bPort, lang); recEvent({ kind: "probed", result: "ok" }); }
     catch (e) { const k = errorKey(e); recEvent({ kind: "probed", result: t(k.key, k.params) }); }
   };
 
   const recover = async () => {
     if (!path || !image || recProbe !== "ok" || !oneBoard) return;
-    if (connected) onMonitorStopped();
     onUserAction();
-    setError(null); setOrphan(false); setDone(null); setProgress(null); setCloseRefused(false);
-    setRunning(true); onRunning(true); startedAt.current = Date.now();
+    setError(null); setOrphan(false); beginRun();
     try {
       await api.firmwareRecoveryStart(bPort, path, allowCustom, image.sha256, recoveryPhrase(image.custom), lang);
-      setFlashed({ address: 0, image, checked: null, bank: "none", bench: true, recovery: true });
+      // no address: the bootloader has none (`pendingAfterText`)
+      runStarted({ address: 0, image, checked: null, bank: "none", bench: true, recovery: true, installation: null, port: bPort });
       recEvent({ kind: "started" });
     } catch (e) {
-      setRunning(false); onRunning(false);
+      runRefused();
       const k = errorKey(e); setError(t(k.key, k.params)); setOrphan(seriesOpen(e));
     }
   };
 
-  const reset = () => { setDone(null); setProgress(null); setError(null); setFlashed(null); };
+  const reset = () => { clearResult(); setError(null); };
+  // a result belongs to the tab, installation and port it ran on: another one shows nothing of it
+  const resultHere = !!flashed && (flashed.bench ? tab === "bench" && flashed.port === bPort : tab === "bus" && flashed.installation === (inst?.id ?? null) && flashed.port === port);
   const summary = done?.ok ? transferSummary(done, flashed?.image ?? null, flashed?.checked ?? null, t) : null;
 
   if (isDemo) return <div className="view-in mx-auto max-w-7xl space-y-3"><h1 className="flex items-center gap-2 font-display text-4xl font-semibold tracking-tight"><Cpu className="h-8 w-8" strokeWidth={1.75} aria-hidden />{t("fw.title")}</h1><p className="text-muted">{t("fw.demo")}</p></div>;
@@ -280,7 +261,7 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
       </div>
 
       {tab === "bus" && <PackBusPanel maint={maint} port={port} ports={ports} onEditPorts={onEditPorts} imagePicker={imagePicker} image={image}
-        running={running} flashTick={flashTick} onUserAction={onUserAction} series={series} onSeriesEnd={seriesEnd}
+        running={running} onUserAction={onUserAction} series={series} onSeriesEnd={seriesEnd} imagePath={path}
         onFlash={(a, from) => inst ? startFlash(port, a, from, inst.id, null) : Promise.resolve()} onMaster={() => {}} />}
 
       {/* one board without an installation: any RS485-1/2 port, a search with String 2 and, where the build shows it
@@ -342,8 +323,8 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
         </details>
       </section>}
 
-      {/* progress and result below the tab that started the flash */}
-      {(running || done) && (
+      {/* progress and result below the tab that started the flash, for its installation and port only */}
+      {(running || (done && resultHere)) && (
         <section className="space-y-3 border-t border-line pt-5">
           <h2 className="font-display text-lg font-semibold">{flashed?.recovery ? t("fw.rec.runTitle") : flashed ? t("fw.runTitle", { address: flashed.address }) : t("fw.s5")}</h2>
           {flashed && flashed.bank !== "none" && <p className="text-sm text-muted">{t(`maint.bank.flash.${flashed.bank}`)}</p>}
@@ -356,7 +337,7 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
             <>
               <p>{progress ? t(`fw.stage.${progress.stage}`, { n: (progress.block ?? 0) + 1, total: progress.total ?? 0 }) : t("fw.stage.preflight")}</p>
               <div className="h-2 overflow-hidden rounded bg-sunken"><div className="h-full bg-charge transition-all" style={{ width: `${progressFraction(progress) * 100}%` }} /></div>
-              <p className="text-sm text-muted">{t("fw.elapsed", { s: Math.round((now - startedAt.current) / 1000) })}</p>
+              <p className="text-sm text-muted">{t("fw.elapsed", { s: Math.round((now - run.startedAt) / 1000) })}</p>
               {closeRefused && <p className="text-sm text-discharge">{t("fw.busy")}</p>}
             </>
           )}
@@ -387,7 +368,7 @@ export function Firmware({ connected, maint, onMonitorStopped, onRunning, onBack
               <div className="flex gap-2">
                 <Button variant="ghost" size="sm" onClick={() => api.revealFirmwareLogs(done.log)}><FolderOpen className="h-4 w-4" />{t("fw.showLog")}</Button>
                 <Button variant="secondary" size="sm" onClick={reset}>{t("fw.again")}</Button>
-                <Button variant="primary" size="sm" {...may("app.navigate", { portHeld: inSeries })} onClick={onBack}>{t("fw.back")}</Button>
+                <Button variant={tab === "bus" && run.post ? "ghost" : "primary"} size="sm" {...may("app.navigate", { portHeld: inSeries })} onClick={onBack}>{t("fw.back")}</Button>
               </div>
             </div>
           )}

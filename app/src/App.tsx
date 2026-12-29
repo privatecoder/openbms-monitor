@@ -28,6 +28,7 @@ import { defaultName, type Monitor } from "./maint";
 import i18n from "./i18n";
 import { notifyTexts } from "./notifications";
 import { startUpdateChecks } from "./update";
+import { getRun, held, listenRun, useRun } from "./flashRun";
 
 const demoPack = isDemo ? new URLSearchParams(location.search).get("pack") : null;
 const demoView = isDemo ? new URLSearchParams(location.search).get("view") : null;
@@ -64,7 +65,13 @@ export default function App() {
   const [bus, setBus] = useState<Bus | null>(null);
   const [view, setView] = useState(demoView ?? "dashboard");
   useEffect(() => { startUpdateChecks(); }, []);
-  const [flashing, setFlashing] = useState(false);
+  // the firmware run lives here, not in its view: its end event is taken whatever view is open (`flashRun.ts`)
+  useEffect(() => listenRun(api), []);
+  const run = useRun();
+  const flashing = held(run);
+  useEffect(() => { if (run.last) void maint.loadLists(); }, [run.last?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  // „Wieder verbinden“ of the post-flash check: the sidebar connects once per request
+  const [connectRequest, setConnectRequest] = useState(0);
   const [boards, setBoards] = useState<BoardNotice[]>([]);
   // counts actions the user starts in the firmware view or the pack bus panel: the sidebar's wait for a busy port stops
   const [userActions, setUserActions] = useState(0);
@@ -85,11 +92,20 @@ export default function App() {
   }, []);
 
   const enableMaintenance = () => { localStorage.setItem("maint.enabled", "1"); setMaintenance(true); };
+  // every way to another view, and the maintenance switch, passes this one guard: never while a flash holds the port
+  // (read at the call, not from a render that may be older)
+  const mayNavigate = () => !decideUi("app.navigate", { source: null, chosen: null, portHeld: held(getRun()) }).locked;
+  const navigate = (v: string) => { if (!mayNavigate()) return; setView(v); setPack(null); };
+  const switchMaintenance = (v: boolean) => {
+    if (!mayNavigate()) return;
+    localStorage.setItem("maint.enabled", v ? "1" : "0"); setMaintenance(v); if (!v && MAINT_VIEWS.includes(view)) setView("dashboard");
+  };
   // the banner's „Anzeigen“: the firmware view with the pack bus panel of that installation. Another installation than
   // the connected one ends the connection first: the choice and the connection always belong together.
   const show = async (id: string) => {
+    if (!mayNavigate()) return;
     await maint.switchTo(id);
-    enableMaintenance(); setView("firmware"); setPack(null);
+    enableMaintenance(); navigate("firmware");
   };
   const packList = Object.keys(live.packs).map(Number).sort((a, b) => a - b);
   // the packs answering now (fresh telemetry or status): the connect message drops gaps that have answered since
@@ -109,9 +125,10 @@ export default function App() {
           lastUpdate={Math.max(0, live.system?.updated ?? 0, ...Object.values(live.packs).map((p) => Math.max(p.updated, p.statusUpdated)))}
           locked={flashing}
           maintenance={maintenance}
-          setMaintenance={(v) => { localStorage.setItem("maint.enabled", v ? "1" : "0"); setMaintenance(v); if (!v && MAINT_VIEWS.includes(view)) setView("dashboard"); }}
+          setMaintenance={switchMaintenance}
           view={view}
-          setView={(v) => { setView(v); setPack(null); }}
+          setView={navigate}
+          connectRequest={connectRequest}
           onConnected={(found, b) => { live.setDevices(found); setBus(b); setConnected(true); setMonitor("connected"); setBoards([]); if (!isDemo) setPack(null); }}
           onDevices={live.addDevices}
           onSerials={live.setSerials}
@@ -130,10 +147,10 @@ export default function App() {
           {view === "firmware" && maintenance && !decideUi("view.busTools", { source, chosen: scope }).visible ? (
             noBms
           ) : view === "firmware" && maintenance ? (
-            <Firmware connected={connected} maint={maint} onRunning={setFlashing} onBack={() => setView("dashboard")} onEditPorts={() => setView("installations")} onUserAction={userAction} onMonitorStopped={monitorStopped} />
+            <Firmware connected={connected} maint={maint} onBack={() => navigate("dashboard")} onEditPorts={() => navigate("installations")} onUserAction={userAction} onReconnect={() => setConnectRequest((n) => n + 1)} />
           ) : view === "installations" ? (
             <Installations maint={maint} connected={connected}
-              onParameters={(id) => { showStoredParameters(); void maint.switchTo(id).then(() => { enableMaintenance(); setView("params"); }); }} />
+              onParameters={(id) => { if (!mayNavigate()) return; showStoredParameters(); void maint.switchTo(id).then(() => { enableMaintenance(); navigate("params"); }); }} />
           ) : view === "about" ? (
             <About />
           ) : view === "cells" ? (

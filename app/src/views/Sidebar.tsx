@@ -42,8 +42,10 @@ interface SaveAsk { inst: string; name: string; bus: Bus; kind: PortKind; target
 
 const MQTT_EMPTY: MqttSettings = { host: "", port: 1883, user: "", password: "", tls: false, base: "seplos" };
 
-export function Sidebar({ userActions, connected, paused, lastUpdate, onConnected, onDevices, onSerials, onBoard, onDisconnected, view, setView, maint, packs, answering, locked, maintenance, setMaintenance }: {
+export function Sidebar({ userActions, connected, paused, lastUpdate, onConnected, onDevices, onSerials, onBoard, onDisconnected, view, setView, maint, packs, answering, locked, maintenance, setMaintenance, connectRequest = 0 }: {
   connected: boolean;
+  /** counts „Wieder verbinden“ requests from elsewhere (the post-flash check): each one connects once */
+  connectRequest?: number;
   /** the app stopped the monitor itself for a maintenance step (not lost, not closed by the user) */
   paused: boolean;
   /** the chosen installation (null: „Nur ansehen“) and the list */
@@ -395,6 +397,9 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
         return;
       }
       if (retry) await api.disconnect(true).catch(() => {});
+      // the backend drops the old link before it opens the port: after a failed reconnect the UI asks whether a link is
+      // left and shows none when there is none
+      if (connected && !(await api.linkTiming().catch(() => null))) { linkOpen.current = false; forgetBank(); onDisconnected(false); }
       // the bus rule sent nothing on this bus (`wiring.rs`): no other baud rate is tried either
       const refused = refusalOf(e);
       if (refused) { setFailed(true); setMsg(t(`wiring.refused.${refused}`)); return; }
@@ -421,6 +426,8 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
 
   // Browser preview: connect straight away so the recorded system is visible.
   useEffect(() => { if (isDemo) connect(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // the post-flash check's „Wieder verbinden“: the same connect as the button, with the form as it stands
+  useEffect(() => { if (connectRequest && !connected && !busy && !locked) void connect(); }, [connectRequest]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const disconnect = async () => {
     stopWaiting(); serialGen.current += 1; forgetBank(); linkOpen.current = false;

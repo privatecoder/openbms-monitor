@@ -326,7 +326,7 @@ const resources = {
           flash: { match: "Anlage geprüft.", stored: "BMS-Seriennummer des Masters gespeichert.", unchecked: "Anlage nicht geprüft." },
         },
         done: {
-          title: "Fertig", dip: "Falls du DIP 5–8 am Master für das Update auf OFF gestellt hast: jetzt zurückstellen. Sonst ist nichts zu tun.",
+          title: "Fertig", titleOpen: "Bus zurückgeben", dip: "Falls du DIP 5–8 am Master für das Update auf OFF gestellt hast: jetzt zurückstellen. Sonst ist nichts zu tun.",
           dipOff: "DIP 5–8 am Master stehen auf OFF (C′: der Master bekommt danach ein Image ohne Wartungsfunktion). Die Freigabe endet dann bei 0 Slaves.",
           hint: "Danach zeigt die Statuszeile „Master fragt … Slaves ab“ als Bestätigung.",
           back: "Wartung abgeschlossen: Der Master fragt seine Slaves wieder ab.",
@@ -1696,7 +1696,7 @@ const resources = {
           flash: { match: "Installation checked.", stored: "BMS serial number of the master stored.", unchecked: "Installation not checked." },
         },
         done: {
-          title: "Done", dip: "If you set DIP 5–8 of the master OFF for the update, set them back now. Otherwise nothing is to be done.",
+          title: "Done", titleOpen: "Give the bus back", dip: "If you set DIP 5–8 of the master OFF for the update, set them back now. Otherwise nothing is to be done.",
           dipOff: "DIP 5–8 of the master are OFF (C′: the master gets an image without maintenance functions next). The release then ends at 0 slaves.",
           hint: "The status line then shows “Master polls … slaves” as confirmation.",
           back: "Maintenance finished: the master polls its slaves again.",
