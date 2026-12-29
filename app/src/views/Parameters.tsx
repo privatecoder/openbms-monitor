@@ -9,7 +9,7 @@ import { Panel } from "../components/ui/card";
 import { InfoIcon, helpTitle, useHelpEntry } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
-import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, parseExport, refreshedStored, toExport, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
+import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
 import { afterUart1Write, capacityResets, blockers, keepProof, capacityEffects, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Raws, type TargetPlan, type Wire } from "../paramWrite";
 import { attemptAgain, failure, outcomeOf, runSeries, unclearWrites, RETRY_PAUSE_MS, type Outcome, type PackResult, type SeriesEnd } from "../multiWrite";
 import { EditBar, EditCell, EditSwitch, RefusedPanel, badInput, type Edit, type Full, type Note, type Refused } from "../components/ParamEdit";
@@ -304,7 +304,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   const open = async (files: FileList | null) => {
     for (const f of Array.from(files ?? [])) {
       const src = parseExport(await f.text(), f.name);
-      setSources((s) => [...s.filter((x) => x.id !== src.id), src]);
+      setSources((s) => withFile(s, src));
     }
     if (file.current) file.current.value = "";
   };
@@ -690,8 +690,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         <PackPicker packs={packs} address={chosen} setAddress={setChosen} locked={section()} />
         <PackScope.Provider value={chosen}>
         <ClockLine connected={connected} bus={bus} packs={packs} address={chosen} locked={section("clock")} onBusy={busyFor("clock")}
-          installation={!!installation} firmware={fwOf} powerLock={lockOf} />
-        <CanProtocolLine address={chosen} usable={offers("set-can-protocol")} locked={section("can")} onBusy={busyFor("can")} />
+          installation={!!installation} firmware={fwOf} powerLock={lockOf} linkKey={link} />
+        <CanProtocolLine address={chosen} usable={offers("set-can-protocol")} locked={section("can")} onBusy={busyFor("can")} linkKey={link} />
         {!negative && <HardStopLine address={chosen} read={chosen !== null ? targetRead(chosen) : undefined} known={chosen !== null ? flagsOf(chosen) : undefined}
           connected={connected && !!installation && !isDemo} linkKey={link} locked={section("hs")} onBusy={busyFor("hs")} write={writeHardStop} />}
         {!negative && <DiagnosisLine address={chosen} known={chosen !== null ? flagsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
@@ -781,7 +781,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
           {broken.map((c) => (
             <p key={c.id} className="flex items-start gap-2 rounded-md border border-alarm/40 bg-alarm/10 px-4 py-3 text-sm">
               <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-alarm" aria-hidden />
-              <span>{t(c.error === "foreign" ? "par.foreignExport" : "par.notExport", { file: c.label })}</span>
+              <span>{t(c.error === "foreign" ? "par.foreignExport" : c.error === "syntax" ? (c.errorLine ? "par.syntaxExport" : "par.syntaxExportNoLine") : "par.notExport", { file: c.label, line: c.errorLine })}</span>
             </p>
           ))}
         </div>
@@ -856,6 +856,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                   )}
                   {cols.map((c) => (
                     <ColumnHead key={c.id} c={c} onRead={c.kind === "pack" && c.address !== undefined && canRead && packs.includes(c.address) ? () => void readOne(c.address!) : undefined} twin={c.kind === "pack" && !!c.read && !c.lockUnclear && c.link === linkNow() && cols.some((x) => x.kind === "stored" && x.address === c.address)} busy={lockedFor("params.reread")} onSave={() => save(c)} onRemove={() => setSources((s) => s.filter((x) => x.id !== c.id))}
+                      onTakeNewer={c.newer ? () => { setSources((s) => takeNewer(s, c.id)); setStoredNote(null); } : undefined}
                       onConfirmPatch={c.kind === "pack" && c.path === "uart1" && !c.read?.patch && c.read?.bms_serial && installation && c.link === linkNow() ? () => void confirmPatch(c) : undefined}
                       onRevokePatch={c.kind === "pack" && installation && (c.read?.patch?.source === "flash" || c.read?.patch?.source === "user") ? () => void revokePatch(c) : undefined}
                       onEdit={editable(c) ? () => startEdit(c) : undefined} onPrevious={editable(c) && c.previous ? () => startEdit(c, c.previous) : undefined} />
@@ -964,7 +965,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   );
 }
 
-function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPrevious, onConfirmPatch, onRevokePatch }: {
+function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPrevious, onConfirmPatch, onRevokePatch, onTakeNewer }: {
   c: Source; busy: boolean; onSave: () => void; onRemove: () => void;
   /** set when this pack can be read alone now (connected, on the bus, nothing else running) */
   onRead?: () => void;
@@ -974,6 +975,8 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
   onEdit?: () => void; onPrevious?: () => void;
   /** a CAN socket column with a board identity and no proof: „Patch-Funktionen bestätigen“; a stored proof: take it back */
   onConfirmPatch?: () => void; onRevokePatch?: () => void;
+  /** a stored column with a newer block noted since it was loaded: „Neuer Stand verfügbar“ takes it */
+  onTakeNewer?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const pending = c.kind === "pack" && !c.values && !c.error && !c.notRead;
@@ -1020,6 +1023,10 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
           {t("par.storedAt", { at: new Date(c.stored.at).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" }) })} · {t(`par.kind.${c.stored.kind}`)}
           {c.stored.board === "previous" ? ` · ${t("par.previousBoardShort")}` : c.stored.board === "unclear" ? ` · ${t("par.boardUnclearShort")}` : ""}
         </div>
+      )}
+      {onTakeNewer && c.newer && (
+        <button className="text-xs whitespace-nowrap text-charge underline" onClick={onTakeNewer}
+          title={t("par.newerHint", { at: new Date(c.newer.at).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" }) })}>{t("par.newer")}</button>
       )}
       {c.stored?.unconfirmed && (
         <div className="text-xs whitespace-nowrap text-discharge" title={t("par.switchesUnconfirmed")}>{t("par.switchesUnconfirmedShort")}</div>

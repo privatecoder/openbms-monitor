@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FILE_NAMES, KEYS, UNITS, deviating, exportName, fromStored, group0Name, nameInputOk, parseExport, refreshedStored, toExport, withHistory, withPlaceholders, type Parameters, type Source } from "./params";
+import { FILE_NAMES, KEYS, UNITS, deviating, exportName, fromStored, group0Name, nameInputOk, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "./params";
 
 // a typical configuration (16S, 280 Ah)
 const VALUES = [3.45, 3.35, 2.9, 3.1, 3.65, 3.45, 2.7, 3.1, 3.4, 1.5, 55.2, 53.6, 46.4, 48, 56, 53.6, 43.2, 48, 63, 61,
@@ -56,13 +56,28 @@ describe("parameter file", () => {
     expect(parseExport(toml.replace("cell_high_voltage_alarm = 3.450", "cell_high_voltage_alarm = nan"), "n.toml").error).toBe("value");
     expect(parseExport(toml.replace("cell_high_voltage_alarm = 3.450", "cell_high_voltage_alarm = inf"), "i.toml").error).toBe("value");
     expect(parseExport(toml.replace("cell_high_voltage_alarm = 3.450", 'cell_high_voltage_alarm = "3,450"'), "d.toml").error).toBe("value");
-    expect(parseExport(toml.replace("cell_high_voltage_alarm = 3.450", "cell_high_voltage_alarm = 3,450"), "d2.toml").error).toBe("foreign");
+    // broken TOML names its line; a file of another kind is foreign
+    const comma = parseExport(toml.replace("cell_high_voltage_alarm = 3.450", "cell_high_voltage_alarm = 3,450"), "d2.toml");
+    expect(comma.error).toBe("syntax");
+    expect(comma.errorLine).toBe(toml.split("\n").findIndex((l) => l.startsWith("cell_high_voltage_alarm =")) + 1);
     expect(parseExport(toml.replace("[function_switches]", "unknown_parameter = 1\n\n[function_switches]"), "u.toml").error).toBe("structure");
     expect(parseExport(toml.replace(/\ngroup7 = 0x1F/, ""), "g.toml").error).toBe("structure");
-    expect(parseExport(toml.replace("cell_high_voltage_alarm = 3.450", "cell_high_voltage_alarm = 3.450\ncell_high_voltage_alarm = 3.5"), "dup.toml").error).toBe("foreign");
+    expect(parseExport(toml.replace("cell_high_voltage_alarm = 3.450", "cell_high_voltage_alarm = 3.450\ncell_high_voltage_alarm = 3.5"), "dup.toml").error).toBe("syntax");
     expect(parseExport(toml.replace("version = 1", "version = 2"), "v.toml").error).toBe("foreign");
     // BatteryMonitor XML and the app's earlier XML files
     expect(parseExport('<?xml version="1.0"?><paraGroup><parameter><Name>Monomer high voltage alarm</Name><Value>3.450</Value></parameter></paraGroup>', "bm.xml").error).toBe("foreign");
+  });
+
+  it("keeps two files of the same name apart unless their content is the same", () => {
+    const a = parseExport(toExport(pack), "Parameter_pack03.toml");
+    const b = parseExport(toExport({ ...pack, device_name: "OTHER" }), "Parameter_pack03.toml");
+    const one = withFile([], a), two = withFile(one, b);
+    expect(two.map((c) => [c.id, c.label])).toEqual([["file-1", "Parameter_pack03.toml"], ["file-2", "Parameter_pack03.toml (2)"]]);
+    expect(two[1].device).toBe("OTHER");
+    // the same file again replaces its column, no third one
+    expect(withFile(two, parseExport(toExport(pack), "Parameter_pack03.toml")).map((c) => c.id)).toEqual(["file-1", "file-2"]);
+    // an id freed by a removal is not shared with a column still there
+    expect(withFile([two[1]], parseExport(toExport({ ...pack, device_name: "THIRD" }), "x.toml"))[1].id).toBe("file-1");
   });
 
   it("flags a file whose values are shifted against the known order", () => {
@@ -148,20 +163,38 @@ describe("a stored read", () => {
 });
 
 describe("refreshedStored", () => {
-  it("gives the stored columns shown their place's newest block, leaves the rest and adds no place", () => {
+  it("an explicit load gives the stored columns their place's newest block, a refresh only notes it, and neither goes back", () => {
     const row = (address: number, at: number, board: "current" | "unclear") =>
       ({ id: at, address, at, kind: "read" as const, board, bms_serial: board === "current" ? `SYN-${address}` : null, parameters: null });
     const cols = [fromStored(row(1, 1, "current")), fromStored(row(2, 1, "unclear")), { id: "pack-2", kind: "pack" as const, label: "02" }];
-    const next = refreshedStored(cols, [row(1, 5, "current"), row(2, 5, "current"), row(3, 5, "current")]);
-    expect(next.map((c) => [c.id, c.stored?.at, c.stored?.board])).toEqual([["stored-1", 5, "current"], ["stored-2", 5, "current"], ["pack-2", undefined, undefined]]);
+    // a refresh adds no place and moves no column
+    const noted = refreshedStored(cols, [row(1, 5, "current"), row(2, 5, "current"), row(3, 5, "current")]);
+    expect(noted.map((c) => [c.id, c.stored?.at, c.newer?.at])).toEqual([["stored-1", 1, 5], ["stored-2", 1, 5], ["pack-2", undefined, undefined]]);
     expect(refreshedStored(cols, [])).toEqual(cols);
-    // An earlier explicit request finishes after refresh. It may still add a column.
-    const sameTime = { ...row(1, 5, "current"), id: 4 };
-    const loaded = refreshedStored(next, [sameTime, row(2, 4, "current"), row(3, 1, "current")], true);
-    expect(loaded.map((c) => c.stored?.id)).toEqual([5, 5, undefined, 1]);
-    expect(refreshedStored(loaded, [{ ...sameTime, id: 6 }])[0].stored?.id).toBe(6);
-    // a late answer of an earlier refresh does not take a column back to an older block
-    expect(refreshedStored(next, [row(1, 3, "current")])[0].stored?.at).toBe(5);
+    // an explicit load takes the newest and may add a column
+    const loaded = refreshedStored(cols, [row(1, 5, "current"), row(2, 4, "current"), row(3, 1, "current")], true);
+    expect(loaded.map((c) => c.stored?.id)).toEqual([5, 4, undefined, 1]);
+    expect(loaded[0].newer).toBeUndefined();
+    // an earlier explicit request finishing late does not go back
+    expect(refreshedStored(loaded, [{ ...row(1, 5, "current"), id: 4 }], true)[0].stored?.id).toBe(5);
+    // taking the newer block
+    const later = refreshedStored(loaded, [{ ...row(1, 5, "current"), id: 6 }]);
+    expect([later[0].stored?.id, later[0].newer?.id]).toEqual([5, 6]);
+    expect(takeNewer(later, "stored-1")[0].stored?.id).toBe(6);
+    expect(takeNewer(later, "stored-1")[0].newer).toBeUndefined();
+    // a late, older refresh answer changes neither the column nor its note
+    expect(refreshedStored(later, [row(1, 3, "current")])).toEqual(later);
+    expect(refreshedStored(later, [row(1, 5, "current")])[0].newer?.id).toBe(6);
+  });
+
+  it("keeps a loaded column on its revision when a read stores a newer one", () => {
+    const row = (at: number) => ({ id: at, address: 1, at, kind: "read" as const, board: "current" as const, bms_serial: "SYN-1", parameters: null });
+    const cols = refreshedStored([], [row(1)], true);
+    const after = refreshedStored(cols, [row(9)]);
+    expect(after[0].stored?.at).toBe(1);
+    expect(after[0].newer?.at).toBe(9);
+    // a new explicit load takes the newest
+    expect(refreshedStored(after, [row(9)], true)[0].stored?.at).toBe(9);
   });
 });
 

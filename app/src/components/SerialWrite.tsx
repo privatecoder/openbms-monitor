@@ -25,25 +25,26 @@ export function SerialLine({ address, usable, locked, onBusy, linkKey }: { addre
   const [readAt, setReadAt] = useState<Date | null>(null);
   // „BMS-Nummer übernehmen“ filled the battery field: what to know about the value (cut, CAN shows only part)
   const [fillNote, setFillNote] = useState<string | null>(null);
-  const current = useCurrent(address);
+  const current = useCurrent(`${linkKey}|${address}`);
   useEffect(() => onBusy?.(busy !== null), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
-  // nothing typed for one pack may be written to another, nor to the same address of another bank or connection
-  useEffect(() => { setInput({ battery: "", bms: "" }); setNote({}); setFillNote(null); }, [address, linkKey]);
+  // nothing typed for one pack may be written to another, nor to the same address of another bank or connection; its
+  // read time is not this one's
+  useEffect(() => { setInput({ battery: "", bms: "" }); setNote({}); setFillNote(null); setReadAt(null); }, [address, linkKey]);
   useEffect(() => {
     setRead(null);
     if (address === null || !usable) return;
     let alive = true;
     api.serialNumbers(address).then((r) => { if (alive) { setRead(r); setReadAt(new Date()); } }, (e) => alive && setRead({ error: errorText(e, t) }));
     return () => { alive = false; };
-  }, [address, usable, reload]);
+  }, [address, usable, reload, linkKey]); // eslint-disable-line react-hooks/exhaustive-deps
   if (address === null || !decideUi("pack.section", { source: null, chosen: null, address, connected: usable, offered: true }).visible) return null;
 
   const write = async (which: Which) => {
-    const a = address, text = input[which].trim();
+    const a = address, text = input[which].trim(), key = `${linkKey}|${a}`;
     setBusy(which); setNote((n) => ({ ...n, [which]: null }));
     try {
       const r = await api.setSerial(a, which, text);
-      if (current.current !== a) return; // another pack is shown now
+      if (current.current !== key) return; // another pack or connection is shown now
       if (r.value) setRead((s) => (s && "battery" in s ? { ...s, [which]: r.value } : s));
       const res = serialSetResult(text, r.value);
       const extra = r.master_unchecked ? ` ${t("snw.masterUnchecked")}`
@@ -55,7 +56,7 @@ export function SerialLine({ address, usable, locked, onBusy, linkKey }: { addre
       } }));
       if (res === "done") { setInput((i) => ({ ...i, [which]: "" })); if (which === "battery") setFillNote(null); }
     } catch (e) {
-      if (current.current === a) setNote((n) => ({ ...n, [which]: { text: refusal(e) ? t("snw.refused") : String(e).startsWith("pre-read") ? t("snw.preRead") : writeError(e, t, (err) => t("snw.error", { err })), error: true } }));
+      if (current.current === key) setNote((n) => ({ ...n, [which]: { text: refusal(e) ? t("snw.refused") : String(e).startsWith("pre-read") ? t("snw.preRead") : writeError(e, t, (err) => t("snw.error", { err })), error: true } }));
     } finally { setBusy(null); }
   };
 

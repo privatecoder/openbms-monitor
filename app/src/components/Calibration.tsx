@@ -27,7 +27,7 @@ export function useCurrent<T>(v: T) {
 const protocolName = (text: string) => protocolOf(text)?.name ?? text;
 
 /** CAN inverter protocol of the chosen pack (0x51) and setting it (0xA6, 1…6). */
-export function CanProtocolLine({ address, usable, locked, onBusy }: WriteProps) {
+export function CanProtocolLine({ address, usable, locked, onBusy, linkKey = "" }: WriteProps & { linkKey?: string }) {
   const { t } = useTranslation();
   const [device, setDevice] = useState<DeviceInfo | { error: string } | null>(null);
   const [choice, setChoice] = useState<number | null>(null);
@@ -35,8 +35,10 @@ export function CanProtocolLine({ address, usable, locked, onBusy }: WriteProps)
   const [note, setNote] = useState<Note>(null);
   const [reload, setReload] = useState(0);
   const [readAt, setReadAt] = useState<Date | null>(null);
-  const current = useCurrent(address);
+  const current = useCurrent(`${linkKey}|${address}`);
   useEffect(() => onBusy?.(busy), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
+  // a read time of another pack or connection is not this one's
+  useEffect(() => setReadAt(null), [address, linkKey]);
   useEffect(() => {
     setDevice(null); setNote(null); setChoice(null);
     if (address === null || !usable) return;
@@ -49,16 +51,16 @@ export function CanProtocolLine({ address, usable, locked, onBusy }: WriteProps)
       setChoice(protocolOf(d?.can_protocol)?.n ?? null);
     }, (e) => alive && setDevice({ error: String(e) }));
     return () => { alive = false; };
-  }, [address, usable, reload]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [address, usable, reload, linkKey]); // eslint-disable-line react-hooks/exhaustive-deps
   if (address === null || !decideUi("pack.section", { source: null, chosen: null, address, connected: usable, offered: true }).visible) return null;
 
   const set = async () => {
     if (choice === null) return;
-    const a = address;
+    const a = address, key = `${linkKey}|${a}`;
     setBusy(true); setNote(null);
     try {
       const r = await api.setCanProtocol(a, choice);
-      if (current.current !== a) return; // another pack is shown now
+      if (current.current !== key) return; // another pack or connection is shown now
       const d = r.device;
       if (d) setDevice(d);
       const res = protocolSetResult(choice, d?.can_protocol);
@@ -69,7 +71,7 @@ export function CanProtocolLine({ address, usable, locked, onBusy }: WriteProps)
         error: res === "mismatch",
       });
     } catch (e) {
-      if (current.current === a) setNote({ text: refusal(e) ? t("can.refused") : writeError(e, t, (err) => t("can.error", { err })), error: true });
+      if (current.current === key) setNote({ text: refusal(e) ? t("can.refused") : writeError(e, t, (err) => t("can.error", { err })), error: true });
     } finally { setBusy(false); }
   };
 
@@ -111,14 +113,16 @@ export function CalibrationSection({ address, usable, locked, onBusy, linkKey }:
   const [kick, setKick] = useState(0);
   const [readAt, setReadAt] = useState<Date | null>(null);
   const gen = useRef(0);
-  const current = useCurrent(address);
+  const current = useCurrent(`${linkKey}|${address}`);
   useEffect(() => onBusy?.(busy !== null), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
-  // values measured on one pack must never be sent to another, nor to the same address of another bank or connection
-  useEffect(() => { setAmps(""); setVolts(""); setOutcome({}); }, [address, linkKey]);
+  // values measured on one pack must never be sent to another, nor to the same address of another bank or connection;
+  // the last result and read time belong to that pack too
+  useEffect(() => { setAmps(""); setVolts(""); setOutcome({}); setReadAt(null); }, [address, linkKey]);
 
-  // one read after the other, 2 s apart, so a slow answer cannot pile up requests
+  // one read after the other, 2 s apart, so a slow answer cannot pile up requests; „neu lesen“ restarts the live read
+  // only, the result of the last calibration stays until the pack or connection changes
   useEffect(() => {
-    setLive(null); setOutcome({});
+    setLive(null);
     if (!open || !usable || address === null) return;
     const mine = ++gen.current;
     let timer: number | undefined;
@@ -129,7 +133,7 @@ export function CalibrationSection({ address, usable, locked, onBusy, linkKey }:
     };
     void tick();
     return () => { gen.current++; window.clearTimeout(timer); };
-  }, [open, usable, address, kick]);
+  }, [open, usable, address, kick, linkKey]);
   if (address === null || !decideUi("pack.section", { source: null, chosen: null, address, connected: usable, offered: true }).visible) return null;
 
   const nf = (d: number) => new Intl.NumberFormat(lang, { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -144,18 +148,18 @@ export function CalibrationSection({ address, usable, locked, onBusy, linkKey }:
 
   const run = async (cal: Calibration) => {
     const k = cal.kind;
-    const a = address;
+    const a = address, key = `${linkKey}|${a}`;
     setBusy(k); setOutcome((o) => ({ ...o, [k]: undefined }));
     try {
       await api.bmsCalibrate(a, cal);
       // read again at once: the new value and whether the flag is gone (RAM; stored shows after a restart)
       const l = await api.packLive(a).catch(() => null);
-      if (current.current !== a) return; // another pack is shown now
+      if (current.current !== key) return; // another pack or connection is shown now
       if (l) setLive(l);
       const value = !l ? "–" : k === "voltage" ? `${nf(3).format(cellStats(l.telemetry.cell_voltages)?.mean ?? 0)} V` : `${nf(2).format(l.telemetry.current)} A`;
       setOutcome((o) => ({ ...o, [k]: { ok: true, value, flag: flagAfter(l?.status.events, k) } }));
     } catch (e) {
-      if (current.current !== a) return;
+      if (current.current !== key) return;
       const r = refusal(e);
       const text = r === "refused" ? t("cal.refused", { cond: t(`cal.cond.${k}`) }) : r === "invalid" ? t("cal.invalid") : writeError(e, t, (err) => t("cal.error", { err }));
       setOutcome((o) => ({ ...o, [k]: { ok: false, text } }));
