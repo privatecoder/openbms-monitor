@@ -6,15 +6,17 @@ export type TotalsSource = { kind: "master" } | { kind: "sum"; fresh: number; of
 
 export interface BankTotals { voltage: number; current: number; soc: number; fullAh: number; remainAh: number; source: TotalsSource }
 
-/** What the master's system values cover: itself and the slaves it polls now (its profile's slave count; none while
- *  its marker is on). `count`: the packs the totals are over; `whole`: every listed pack; null while that is not
- *  known (the label claims no coverage then). */
-export function masterScope(profile: { slaves: number | null; marker: string | null } | null, listed: number): { count: number; whole: boolean } | null {
+/** What the master's system values cover: itself and the slaves it polls now, addresses 00…N (its profile's slave
+ *  count N). `master`: its marker is on, only its own pack, whatever is monitored; `whole`: every monitored address is
+ *  among 00…N; `part`: some monitored pack is outside (`of`: the packs seen in all). null while the coverage is not
+ *  known: the label then claims none and counts no packs. */
+export function masterScope(profile: { slaves: number | null; marker: string | null } | null, monitored: number[]): { kind: "master" | "whole" | "part"; count: number; of: number } | null {
   if (!profile) return null;
-  const polled = profile.marker === "on" ? 0 : profile.slaves;
-  if (polled === null) return null;
-  const count = polled + 1;
-  return { count, whole: count >= listed };
+  if (profile.marker === "on") return { kind: "master", count: 1, of: 1 };
+  if (profile.slaves === null) return null;
+  const n = profile.slaves;
+  const outside = monitored.filter((a) => a > n).length;
+  return { kind: outside ? "part" : "whole", count: n + 1, of: n + 1 + outside };
 }
 
 /** Voltage, current and SOC of the bank: the master's when fresh, else from the fresh packs (RS485-1/2 has no system

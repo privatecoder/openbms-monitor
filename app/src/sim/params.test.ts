@@ -70,6 +70,18 @@ describe("a master polling its slaves on RS485-1/2: search and poll rounds", () 
     const all = await call("scan", { addresses: null, gen: w.link!.gen }) as [number, unknown][];
     expect(all.map(([a]) => a)).toEqual([0, 1, 2, 3]);
   });
+  it("the other-bus probe asks like the connect check: 01 while the master polls, 00 with DIP 5–8 OFF; the retry agrees", async () => {
+    const { w, call } = await boot("bank4-oem", RS485);
+    await call("disconnect", {});
+    const wrong: Endpoint = { kind: "serial", path: RS, bus: "can" };
+    await expect(call("connect", { endpoint: wrong, installation: "sim-b", addresses: null })).rejects.toMatch(/no-answer/);
+    expect(await call("probe_other_bus", { path: RS, bus: "can", addresses: null })).toMatchObject({ answered: 1 });
+    expect(await call("connect", { endpoint: RS485, installation: "sim-b", addresses: null })).toMatchObject({ answered: 1 });
+    await call("disconnect", {});
+    w.bank.get(0)!.dip_slaves = 0; w.bank.get(0)!.slaves = 0;
+    expect(await call("probe_other_bus", { path: RS, bus: "can", addresses: null })).toMatchObject({ answered: 0 });
+    expect(await call("connect", { endpoint: RS485, installation: "sim-b", addresses: null })).toMatchObject({ answered: 0 });
+  });
   it("the CAN socket: the polling master answers there", async () => {
     const { w, call } = await boot("bank4-full167", CAN);
     const found = await call("scan", { addresses: null, gen: w.link!.gen }) as [number, unknown][];

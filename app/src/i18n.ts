@@ -425,6 +425,7 @@ const resources = {
             "series-target-changed": "Die BMS-Seriennummer des Packs stimmt nicht mehr mit der bestätigten Suche überein. Serie gestoppt. Anschluss prüfen und neu suchen.",
             "control-master-unverified": "Der Marker an der CAN-Buchse lässt sich über die Seriennummer nicht dem Master dieser Anlage zuordnen. Anschlüsse und Seriennummer prüfen.",
             monitor: "Der Monitor nutzt diesen Port. Erst „Monitoring anhalten und Bus prüfen“.",
+            "release-series-open": "Eine Flash-Serie dieser Anlage ist noch offen: Der Master wird erst nach ihrem Ende freigegeben, sonst fragt er wieder ab und die Serie scheitert. Läuft keine Serie mehr, „Offene Serie beenden“.",
             "series-open": "Eine Flash-Serie ist noch offen: Einzelnes Flashen und Wiederherstellung warten, bis sie endet. Läuft keine Serie mehr (etwa nach dem Schließen der Ansicht), „Offene Serie beenden“; notfalls die App neu starten, wenn gerade kein Update läuft.",
             "flash-admitted": "Ein einzelnes Update wird gerade geprüft oder läuft: erst danach eine Serie starten.",
             "series-busy": "Ein Pack der laufenden Flash-Serie wird gerade geprüft oder geflasht: keine neue Serie.",
@@ -1301,7 +1302,7 @@ const resources = {
       dash: {
         empty: "Wähle links Gateway oder Adapter und verbinde dich mit der Batterie.",
         head: { charging: "Lädt mit {{p}}", discharging: "Entlädt mit {{p}}", standby: "Im Leerlauf", off: "Ausgeschaltet", unknown: "Wartet auf Daten" },
-        sub_one: "{{v}} und {{a}} über {{count}} Pack", sub_other: "{{v}} und {{a}} über {{count}} Packs", srcMaster: "Master · gesamte Bank", srcMasterPart_one: "nur der Master selbst ({{of}} Packs gefunden)", srcMasterPart_other: "Master · {{count}} von {{of}} Packs", srcMasterUnknown: "Master", srcSum: "Summe der Packs", srcPartial: "Summe · {{a}} von {{b}} aktuell",
+        sub_one: "{{v}} und {{a}} über {{count}} Pack", sub_other: "{{v}} und {{a}} über {{count}} Packs", srcMaster: "Master · gesamte Bank", srcMasterPart_one: "nur der Master selbst ({{of}} Packs gefunden)", srcMasterPart_other: "Master · {{count}} von {{of}} Packs", srcMasterUnknown: "Master", srcMasterOnly: "Master · nur sein eigenes Pack (Marker an)", subNoCount: "{{v}} und {{a}}", srcSum: "Summe der Packs", srcPartial: "Summe · {{a}} von {{b}} aktuell",
         tank: "{{remain}} von {{total}} Ah",
         valuesOld: "Werte alt: keine aktuelle Antwort seit {{s}} s", statusOldFor: "Status alt (vor {{s}} s): Schalter und Meldungen sind nicht aktuell",
         statusMissing_one: "1 Pack ohne aktuellen Status (unbekannt oder alt): Meldungen unvollständig", statusMissing_other: "{{count}} Packs ohne aktuellen Status (unbekannt oder alt): Meldungen unvollständig", statusUnknown: "Status unbekannt",
@@ -2052,6 +2053,7 @@ const resources = {
             "series-target-changed": "The pack’s BMS serial number no longer matches the confirmed scan. The series has stopped. Check the connection and scan again.",
             "control-master-unverified": "The serial number could not link the marker at the CAN socket to this installation’s master. Check the connections and serial number.",
             monitor: "The monitor uses this port. First “Stop monitoring and check the bus”.",
+            "release-series-open": "A flash series of this installation is still open: the master is released only after it ends, otherwise it polls again and the series fails. If no series runs any more, use “End open series”.",
             "series-open": "A flash series is still open: a single flash and a recovery wait until it ends. If no series runs any more (for example after its view was closed), use “End open series”; as a fallback restart the app while no update runs.",
             "flash-admitted": "A single update is being checked or runs: start a series after it.",
             "series-busy": "A pack of the running flash series is being checked or flashed: no new series.",
@@ -2927,7 +2929,7 @@ const resources = {
       dash: {
         empty: "Choose a gateway or adapter on the left and connect to the battery.",
         head: { charging: "Charging at {{p}}", discharging: "Discharging at {{p}}", standby: "Idle", off: "Switched off", unknown: "Waiting for data" },
-        sub_one: "{{v}} and {{a}} across {{count}} pack", sub_other: "{{v}} and {{a}} across {{count}} packs", srcMaster: "Master · whole bank", srcMasterPart_one: "the master only ({{of}} packs found)", srcMasterPart_other: "master · {{count}} of {{of}} packs", srcMasterUnknown: "master", srcSum: "sum of the packs", srcPartial: "sum · {{a}} of {{b}} current",
+        sub_one: "{{v}} and {{a}} across {{count}} pack", sub_other: "{{v}} and {{a}} across {{count}} packs", srcMaster: "Master · whole bank", srcMasterPart_one: "the master only ({{of}} packs found)", srcMasterPart_other: "master · {{count}} of {{of}} packs", srcMasterUnknown: "master", srcMasterOnly: "master · its own pack only (marker on)", subNoCount: "{{v}} and {{a}}", srcSum: "sum of the packs", srcPartial: "sum · {{a}} of {{b}} current",
         tank: "{{remain}} of {{total}} Ah",
         valuesOld: "Values old: no current answer for {{s}} s", statusOldFor: "Status old ({{s}} s ago): switches and messages are not current",
         statusMissing_one: "1 pack without a current status (unknown or old): messages incomplete", statusMissing_other: "{{count}} packs without a current status (unknown or old): messages incomplete", statusUnknown: "status unknown",

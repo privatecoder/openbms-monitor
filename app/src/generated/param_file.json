@@ -444,7 +444,7 @@
   "4": "Enable mask for event 5 (current): charge and discharge over-current, transient over-current, short-circuit detection and the locks after repeated transient or short-circuit events. A bit at 0 switches off the message and every reaction that depends on the event; rules that read a parameter or measured value directly stay active.",
   "5": "Enable mask for event 6 (miscellaneous): charger over-voltage, intermittent recharge, SOC warning and protection, charge block for a deep cell, output connection fault, current limiter feedback. Bit 5 (reverse polarity) is set by no code. A bit at 0 switches off the message and every reaction that depends on the event; rules that read a parameter or measured value directly stay active.",
   "6": "Function switches, not a mask: balancing (bits 0–3), automatic and manual charge activation (bits 4/5) and active and passive limiting through the hardware current limiter (bits 6/7).",
-  "7": "Function switches, not a mask: external on/off switch, standby shutdown, binary protocol on RS232/TTL and its format, automatic addressing including avoiding address 0 (bits 5/6) and the charge limit mode (bit 7). Bit 2 has no function."
+  "7": "Function switches, not a mask: external on/off switch, standby shutdown, binary protocol on RS232/TTL and its format, automatic addressing including avoiding address 00 (bits 5/6) and the charge limit mode (bit 7). Bit 2 has no function."
  },
  "switches": {
   "0.0": {
@@ -692,8 +692,8 @@
    "short": "Ignores the DIP address and assigns addresses over a pulse chain. While it is on, patched firmware refuses: “Start maintenance” via the CAN socket (“Halt master”)."
   },
   "7.6": {
-   "name": "Avoid automatic address 0",
-   "short": "Only together with bit 5 (automatic addressing): if the pulse chain gives address 0, the pack takes 1, so it does not become master. Without bit 5 no effect. Code certain (0x9466, 16.06.13), the purpose is an interpretation."
+   "name": "Avoid automatic address 00",
+   "short": "Only together with bit 5 (automatic addressing): if the pulse chain gives address 00, the pack takes 1, so it does not become master. Without bit 5 no effect. Code certain (0x9466, 16.06.13), the purpose is an interpretation."
   },
   "7.7": {
    "name": "Charge limit: warning − 10 A",

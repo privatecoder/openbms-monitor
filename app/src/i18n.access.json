@@ -123,7 +123,7 @@
   "slavesUnknown": "nur am Master mit Slaves; Slavezahl nicht bekannt",
   "reason": {
    "view-only": "„Nur ansehen“: Schreiben braucht eine Verbindung mit Anlage",
-   "master-only": "nur am Master (Adresse 0)",
+   "master-only": "nur am Master (Adresse 00)",
    "quiet-bus": "RS485-1/2: zuverlässig nur bei angehaltenem Master oder einzelnem Pack",
    "local-board": "nur die Platine, an deren Displayport das Display bzw. Bluetooth-Modul steckt (Displayport aktiv, Group7.Bit3)",
    "not-implemented": "Die Firmware hat diesen Weg; die App nutzt ihn nicht."
@@ -141,7 +141,7 @@
    "base": "Originalfirmware ab {{v}}",
    "bit": "Group{{g}}.Bit{{b}} ({{name}}) = {{want}}",
    "bitBuild": "Freigabe in Group{{g}}.Bit{{b}} ({{name}}), Wert je Build (siehe Funktionsschalter {{g}})",
-   "masterOnly": "nur am Master, Adresse 0",
+   "masterOnly": "nur am Master, Adresse 00",
    "marker": "Wartungsmarker {{state}}",
    "withSlaves": "nur am Master mit Slaves",
    "localBoard": "nur die Platine am Displayport",
@@ -305,7 +305,7 @@
   "slavesUnknown": "only at a master with slaves; slave count not known",
   "reason": {
    "view-only": "“View only”: writing needs a connection with an installation",
-   "master-only": "only at the master (address 0)",
+   "master-only": "only at the master (address 00)",
    "quiet-bus": "RS485-1/2: reliable only with the master halted or a single pack",
    "local-board": "only the board whose display port the display or Bluetooth module is plugged into (display port on, Group7.bit3)",
    "not-implemented": "The firmware has this path; the app does not use it."
@@ -323,7 +323,7 @@
    "base": "original firmware from {{v}}",
    "bit": "Group{{g}}.bit{{b}} ({{name}}) = {{want}}",
    "bitBuild": "release in Group{{g}}.bit{{b}} ({{name}}), value per build (see function switch {{g}})",
-   "masterOnly": "only at the master, address 0",
+   "masterOnly": "only at the master, address 00",
    "marker": "maintenance marker {{state}}",
    "withSlaves": "only at a master with slaves",
    "localBoard": "only the board at the display port",

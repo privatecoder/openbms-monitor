@@ -43,10 +43,18 @@ describe("bank totals", () => {
 
 describe("what the master's system values cover", () => {
   it("itself and the slaves it polls now; halted only itself; unknown without a profile", () => {
-    expect(masterScope({ slaves: 2, marker: "off" }, 3)).toEqual({ count: 3, whole: true });
-    expect(masterScope({ slaves: 2, marker: "on" }, 3)).toEqual({ count: 1, whole: false });
-    expect(masterScope({ slaves: 0, marker: "off" }, 3)).toEqual({ count: 1, whole: false });
-    expect(masterScope({ slaves: null, marker: null }, 3)).toBeNull();
-    expect(masterScope(null, 3)).toBeNull();
+    expect(masterScope({ slaves: 2, marker: "off" }, [0, 1, 2])).toEqual({ kind: "whole", count: 3, of: 3 });
+    // marker on: only its own pack, whatever is monitored (also a fixed 01 or 00)
+    expect(masterScope({ slaves: 2, marker: "on" }, [0, 1, 2])).toEqual({ kind: "master", count: 1, of: 1 });
+    expect(masterScope({ slaves: 2, marker: "on" }, [1])).toMatchObject({ kind: "master" });
+    expect(masterScope({ slaves: 2, marker: "on" }, [0])).toMatchObject({ kind: "master" });
+    // a fixed address inside 00…N: the totals are the bank's 00…N
+    expect(masterScope({ slaves: 2, marker: "off" }, [1])).toEqual({ kind: "whole", count: 3, of: 3 });
+    expect(masterScope({ slaves: 0, marker: "off" }, [0])).toEqual({ kind: "whole", count: 1, of: 1 });
+    // a monitored pack outside 00…N is not covered
+    expect(masterScope({ slaves: 0, marker: "off" }, [0, 1, 2])).toEqual({ kind: "part", count: 1, of: 3 });
+    // unknown coverage: no claim
+    expect(masterScope({ slaves: null, marker: null }, [1])).toBeNull();
+    expect(masterScope(null, [0, 1, 2])).toBeNull();
   });
 });

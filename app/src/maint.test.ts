@@ -278,7 +278,7 @@ describe("a recovery's pending record", () => {
 describe("errors of the flash crate", () => {
   it("are worded from their code in the UI's language, never as the crate's English text", async () => {
     const { default: i18n } = await import("./i18n");
-    const { errorText } = await import("./maint");
+    const { errorText, seriesOpen } = await import("./maint");
     await i18n.changeLanguage("de");
     const de = i18n.getFixedT("de");
     expect(errorKey('{"kind":"flash","code":"image.no-colon","line":"1"}')).toEqual({ key: "fw.err.image.no-colon", params: { line: "1" } });
@@ -298,6 +298,9 @@ describe("errors of the flash crate", () => {
     expect(errorText({ kind: "timeout", marker: "off", slaves: 2 }, de)).toBe("Der Master hat den neuen Zustand nicht rechtzeitig gemeldet (zuletzt Marker gelöscht, 2 Slaves).");
     // no English in any German flash text, whatever the code
     for (const s of ['{"kind":"flash","code":"io","detail":"x"}', '{"kind":"flash","code":"timeout","what":"bootloader","ms":"1"}']) expect(errorText(s, de)).not.toMatch(/bootloader\b|application/);
+    // a release refused for an open series says so in its own words, and offers to end an idle one
+    expect(errorText({ kind: "refused", reason: "release-series-open" }, de)).toMatch(/^Eine Flash-Serie dieser Anlage ist noch offen: Der Master wird erst nach ihrem Ende freigegeben/)
+    expect(seriesOpen({ kind: "refused", reason: "release-series-open" })).toBe(true);
     // the bus rule's refusal stays its own
     expect(errorKey(`{"kind":"bus-refused","reason":"bus-polled"}`).key).toBe("wiring.refused.bus-polled");
   });

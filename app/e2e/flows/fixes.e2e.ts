@@ -105,7 +105,7 @@ test("X7 a halted master's values are labelled as its own, not the bank's", asyn
   await connect(page, sim);
   await page.waitForTimeout(2500);
   // over the CAN socket: the master's system values, while halted only its own pack
-  await seeKey(page, sim, "dash.srcMasterPart", { count: 1, of: 3 });
+  await seeKey(page, sim, "dash.srcMasterOnly");
   await expect(page.getByText(new RegExp(`${(await sim.key("dash.srcMaster")).source}$`))).toHaveCount(0);
   await shot("halted-master");
 });

@@ -11,10 +11,10 @@ related: topic.maintenance, topic.buses, topic.access, guide.firmware
   - UART1 · CAN socket: detection query; only patched firmware reports an identity.
 - **Read maintenance state**
   - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00.
 - **End maintenance**
   - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); maintenance marker set; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0; maintenance marker set.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00; maintenance marker set.
 - **Why the bus must be quiet:** the bootloader's frames carry no pack address. A master polling its slaves, or a second program, disturbs the update. How to make a bank's bus quiet is explained under *Maintenance on the RS485-1/2 bus*.
 - **What the app checks right before every update:** no byte on the bus for about 2 s, then the target pack answers 0x51 and 0x47 at its address. Nothing has to be ticked; if a check fails, the pack stays unchanged.
 - **Sequence:** the app sends one restart command, then asks for the bootloader every 120 ms for up to 10 s (EMU1101-EXT Full first saves its charge state, which takes a moment; if it refuses with RTN 08 nothing is flashed and nothing is repeated); the app logs in, erases, writes the blocks and finishes. Then the new firmware starts, and the app reads version and values as a check.

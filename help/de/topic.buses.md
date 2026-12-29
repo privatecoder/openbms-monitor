@@ -56,6 +56,6 @@ Für die Überwachung mehrerer Packs ist der Bus der CAN-Buchse ideal. Wo sich d
 - **Seriennummern lesen**
   - UART0 · RS485-1/2: Originalfirmware genügt; liefert Batterie- und BMS-Seriennummer, je bis 30 Zeichen; Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; liefert Batterie- und BMS-Seriennummer, je bis 30 Zeichen.
-  - UART1 · CAN-Buchse: Originalfirmware ab 16.06.11; nur am Master, Adresse 0; liefert nur die Batterie-Seriennummer (String 1), die ersten 22 Zeichen.
+  - UART1 · CAN-Buchse: Originalfirmware ab 16.06.11; nur am Master, Adresse 00; liefert nur die Batterie-Seriennummer (String 1), die ersten 22 Zeichen.
 
 „Nicht gesetzt (Platzhalter)“ heißt: Es steht noch der Werkseintrag `EMU110110S-XXXX-…` darin, niemand hat eine eigene Nummer vergeben. Die App liest die Nummern einmal nach dem Verbinden und ändert von sich aus nichts; das Schreiben ist eine eigene Aktion unter Parameter (Wartungsfunktionen).

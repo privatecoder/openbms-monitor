@@ -9,6 +9,14 @@ import type { World } from "../world";
 import { LINK_CHANGED, maintErr, type Handlers } from "./types";
 
 const RANGE = Array.from({ length: 16 }, (_, i) => i);
+/** the connect check's order (`check_link`): the addresses asked for first, then the rest of 0–15 */
+const checkOrder = (addresses: number[] | null | undefined) => [...(addresses ?? []), ...RANGE.filter((x) => !(addresses ?? []).includes(x))];
+/** what the connect check finds on a port as it really is: the master over the CAN socket, else the first address in
+ *  order that answers 0x51 there (`device51`: no polling master, no 9600-only pack on RS485-1/2) */
+function firstAnswer(w: World, key: string, addresses: number[] | null | undefined): number | null {
+  if (w.port(key)?.bus === "can" && w.answers(w.packsOn(key).get(0))) return 0;
+  return checkOrder(addresses).find((x) => w.device51(key, x) !== null) ?? null;
+}
 
 /** a step the UI began for connection `gen` (`same_link` in lib.rs) */
 export function sameLink(w: World, gen: number | null | undefined) {
@@ -70,7 +78,7 @@ export const connection: Handlers = {
     if (!port) throw ep.kind === "tcp" ? w.pick(`Verbindung zu ${ep.addr} fehlgeschlagen: Zeitüberschreitung`, `connection to ${ep.addr} failed: timed out`) : w.pick(`Port ${ep.path} nicht gefunden`, `port ${ep.path} not found`);
     if (w.connectCancel) throw w.pick("Abgebrochen", "cancelled");
     const packs = w.packsOn(key);
-    const order = [...(a.addresses as number[] | null ?? []), ...RANGE.filter((x) => !(a.addresses ?? []).includes(x))];
+    const order = checkOrder(a.addresses as number[] | null);
     let answered: number | null = null;
     let system = false;
     if (ep.bus === "can" && port.bus === "can" && w.answers(packs.get(0))) { answered = 0; system = true; }
@@ -101,7 +109,8 @@ export const connection: Handlers = {
     const packs = w.packsOn(key);
     const p9600 = [...packs.values()].find((p) => w.only9600(p) && w.answers(p));
     const port = w.port(key);
-    const other = port && port.bus !== a.bus ? [...packs.keys()].find((x) => w.answers(packs.get(x))) ?? null : null;
+    // the other bus with the connect check's own order and answers: a polling master is silent on RS485-1/2 there too
+    const other = port && port.bus !== a.bus ? firstAnswer(w, key, a.addresses as number[] | null) : null;
     // a pack of an old firmware answering 0x47 at 9600 on RS485-1/2 names its address too
     return { answered: p9600 ? p9600.address : other, noise: false, intra: false, busy: false, pack_at_9600: !!p9600 };
   },

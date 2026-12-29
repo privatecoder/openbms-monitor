@@ -13,13 +13,13 @@ related: topic.firmware, topic.buses, topic.access, guide.firmware
 - **What the master reports:** patched firmware reports base, patch version and build ID in its identity, and separately in its maintenance state the raw marker word and the slave count it works with. The app offers halt and release once the master meets the conditions under *Ways*, also for an unlisted build or a later base (what it can do, its image flags report). Patch levels before EMU1101-EXT Light 1.5.4 / Full 1.6.4 or other ones are only shown as “unknown patched firmware”. The original firmware does not know the command (“0x64 not supported”; this does not prove which image runs). If the marker was last seen on, the warning then stays as “latent – cannot be checked under the current image”: the marker word lives in its own flash area, and a later patched image starts with it without polling slaves. After such a flash use “Release master”. If the bank stays on original firmware, the notice can be removed with “Discard latent marker” (asks once more); only a patched image checks the real marker word. A marker word other than “off” and “on” reads “marker sector with unknown content”: then the app offers neither halt nor release. The app sends “Release master” only on the button and only while the master reports the marker on; never by itself.
 - **Ways:** what halt, release, maintenance state and identity need over which port (every way under “Access paths”):
 - **Start maintenance**
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0; maintenance marker cleared; Group0.bit2 (maintenance start release) = 1; Group7.bit5 (automatic addressing) = 0.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00; maintenance marker cleared; Group0.bit2 (maintenance start release) = 1; Group7.bit5 (automatic addressing) = 0.
 - **End maintenance**
   - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); maintenance marker set; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0; maintenance marker set.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00; maintenance marker set.
 - **Read maintenance state**
   - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 00.
 - **Ask the firmware identity**
   - UART0 · RS485-1/2: detection query; only patched firmware reports an identity; EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
   - UART1 · CAN socket: detection query; only patched firmware reports an identity.

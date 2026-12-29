@@ -256,8 +256,8 @@ SWITCHES.update({
 "switch.7.4": ("Erweitertes Display-Format", "Binärprotokoll im erweiterten Format.", "Extended display format", "Binary protocol in the extended format."),
 "switch.7.5": ("Automatische Adressvergabe", "Ignoriert die DIP-Adresse und vergibt Adressen über eine Puls-Kette. Solange es an ist, lehnt Patch-Firmware ab: {GATE:7.5} („Master anhalten“).",
  "Automatic addressing", "Ignores the DIP address and assigns addresses over a pulse chain. While it is on, patched firmware refuses: {GATE:7.5} (“Halt master”)."),
-"switch.7.6": ("Automatische Adresse 0 vermeiden", "Nur zusammen mit Bit 5 (automatische Adressvergabe): Ergibt die Puls-Kette Adresse 0, nimmt das Pack 1; es wird so nicht Master. Ohne Bit 5 ohne Wirkung. Code sicher (0x9466, 16.06.13), der Zweck ist eine Deutung.",
- "Avoid automatic address 0", "Only together with bit 5 (automatic addressing): if the pulse chain gives address 0, the pack takes 1, so it does not become master. Without bit 5 no effect. Code certain (0x9466, 16.06.13), the purpose is an interpretation."),
+"switch.7.6": ("Automatische Adresse 00 vermeiden", "Nur zusammen mit Bit 5 (automatische Adressvergabe): Ergibt die Puls-Kette Adresse 00, nimmt das Pack 1; es wird so nicht Master. Ohne Bit 5 ohne Wirkung. Code sicher (0x9466, 16.06.13), der Zweck ist eine Deutung.",
+ "Avoid automatic address 00", "Only together with bit 5 (automatic addressing): if the pulse chain gives address 00, the pack takes 1, so it does not become master. Without bit 5 no effect. Code certain (0x9466, 16.06.13), the purpose is an interpretation."),
 "switch.7.7": ("Ladegrenze: Warnung − 10 A", "An: Ladegrenze je Pack = Lade-Überstrom-Warnung − 10 A. Aus: die Hälfte davon.",
  "Charge limit: warning − 10 A", "On: charge limit per pack = charge over-current warning − 10 A. Off: half of it."),
 })
@@ -461,6 +461,6 @@ GROUP_DETAILS = {
  "Funktionsschalter, keine Maske: Balancing (Bit 0–3), Ladeaktivierung automatisch und manuell (Bit 4/5) sowie aktive und passive Strombegrenzung über den Hardware-Strombegrenzer (Bit 6/7).",
  "Function switches, not a mask: balancing (bits 0–3), automatic and manual charge activation (bits 4/5) and active and passive limiting through the hardware current limiter (bits 6/7)."),
 "group.7": (
- "Funktionsschalter, keine Maske: externer Ein/Aus-Schalter, Standby-Selbstabschaltung, Binärprotokoll an RS232/TTL und sein Format, automatische Adressvergabe samt Vermeidung von Adresse 0 (Bit 5/6) und der Modus der Ladegrenze (Bit 7). Bit 2 hat keine Funktion.",
- "Function switches, not a mask: external on/off switch, standby shutdown, binary protocol on RS232/TTL and its format, automatic addressing including avoiding address 0 (bits 5/6) and the charge limit mode (bit 7). Bit 2 has no function."),
+ "Funktionsschalter, keine Maske: externer Ein/Aus-Schalter, Standby-Selbstabschaltung, Binärprotokoll an RS232/TTL und sein Format, automatische Adressvergabe samt Vermeidung von Adresse 00 (Bit 5/6) und der Modus der Ladegrenze (Bit 7). Bit 2 hat keine Funktion.",
+ "Function switches, not a mask: external on/off switch, standby shutdown, binary protocol on RS232/TTL and its format, automatic addressing including avoiding address 00 (bits 5/6) and the charge limit mode (bit 7). Bit 2 has no function."),
 }

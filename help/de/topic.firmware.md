@@ -11,10 +11,10 @@ related: topic.maintenance, topic.buses, topic.access, guide.firmware
   - UART1 · CAN-Buchse: Erkennungsabfrage; eine Kennung meldet nur Patch-Firmware.
 - **Wartungsstatus lesen**
   - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 00.
 - **Wartung beenden**
   - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Wartungsmarker gesetzt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0; Wartungsmarker gesetzt.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 00; Wartungsmarker gesetzt.
 - **Warum der Bus ruhig sein muss:** Die Rahmen des Bootloaders tragen keine Pack-Adresse. Ein Master, der seine Slaves abfragt, oder ein zweites Programm stört das Update. Wie man den Bus einer Bank ruhig bekommt, steht unter *Wartung am RS485-1/2-Bus*.
 - **Was die App direkt vor jedem Update prüft:** etwa 2 s lang kein Byte am Bus, dann antwortet das Ziel-Pack an seiner Adresse auf 0x51 und 0x47. Nichts davon muss man abhaken; schlägt eine Prüfung fehl, bleibt das Pack unverändert.
 - **Ablauf:** Die App sendet einen Neustart-Befehl und fragt dann alle 120 ms bis zu 10 s nach dem Bootloader (EMU1101-EXT Full sichert vorher den Ladestand, das dauert einen Moment; lehnt es mit RTN 08 ab, wird nichts geflasht und nichts wiederholt); die App meldet sich an, löscht, schreibt die Blöcke und schließt ab. Danach startet die neue Firmware, und die App liest Version und Werte zur Kontrolle.
