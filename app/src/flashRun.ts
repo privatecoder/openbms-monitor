@@ -216,7 +216,7 @@ export function listenRun(api: { onFirmwareProgress: (f: (p: FirmwareProgress) =
 export type PostState = "verified" | "changed" | "failed" | "pending" | "unconfirmed" | "untouched";
 export type PostWhy = "identity" | "data" | "evidence";
 
-export function postState(row: PostRow | null, pending: boolean): { state: PostState; why: PostWhy[]; custom?: boolean } {
+export function postState(row: PostRow | null, pending: boolean): { state: PostState; why: PostWhy[]; custom?: boolean; silentNow?: boolean } {
   if (!row?.flash) return { state: pending ? "pending" : "untouched", why: [] };
   // an open bootloader record first: the board is not operational until it is settled
   if (pending) return { state: "pending", why: [] };
@@ -228,12 +228,14 @@ export function postState(row: PostRow | null, pending: boolean): { state: PostS
   if (row.comparison?.verdict !== "same") why.push("data");
   // the proof is the flash's own: a read never stores a missing one
   if (row.flash.evidenceError || row.flash.proof === "absent" || row.flash.proof === "failed") why.push("evidence");
-  return { state: why.length ? "unconfirmed" : "verified", why, ...(row.flash.image.kind === "custom" ? { custom: true } : {}) };
+  // the latest read got no answer: what was verified stays, but it says when, and the silence shows on its own
+  const silentNow = !!row.reread && (row.reread.bus === "error" || (row.reread.bus === "quiet" && !row.reread.version));
+  return { state: why.length ? "unconfirmed" : "verified", why, ...(row.flash.image.kind === "custom" ? { custom: true } : {}), ...(silentNow ? { silentNow } : {}) };
 }
 
 /** Every address of the check: the flashed ones and the rest of its roster, with their state. `pendingAt`: an open
  *  bootloader record at that address on the check's port. */
-export function postRows(p: PostCheck, pendingAt: (address: number) => boolean = () => false): { address: number; state: PostState; why: PostWhy[]; custom?: boolean; row: PostRow | null }[] {
+export function postRows(p: PostCheck, pendingAt: (address: number) => boolean = () => false): { address: number; state: PostState; why: PostWhy[]; custom?: boolean; silentNow?: boolean; row: PostRow | null }[] {
   const addresses = union(p.roster, p.rows.map((r) => r.address));
   return addresses.map((address) => {
     const row = p.rows.find((r) => r.address === address) ?? null;

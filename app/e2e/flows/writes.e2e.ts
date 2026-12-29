@@ -47,6 +47,12 @@ test("P3 write without answer: unanswered (read-back matches), then unclear (hel
   await sim.fault("write:unclear:00");
   await editWrite(page, sim, 0, 8, "3.43");
   await shot("unclear-held");
+  // the draft of the unclear write is frozen until a read compared it: no edit, no copy into it, no second write
+  const field = page.getByLabel("P8", { exact: true }).first();
+  if (await field.count()) await expect(field).toBeDisabled();
+  const takeOver = page.getByRole("combobox", { name: await sim.key("pw.takeOver") });
+  if (await takeOver.count()) await expect(takeOver.first()).toBeDisabled();
+  expect(await writes(sim)).toBe(2);
 });
 
 test("P7 stale: the pack changed an untouched value between read and write", async ({ page, sim, shot }) => {

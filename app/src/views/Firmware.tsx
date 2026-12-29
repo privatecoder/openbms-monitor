@@ -19,10 +19,11 @@ import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
 import { benchMarkerKey, benchPick, customIdentity, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, flashGateKeys, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, transferSummary } from "../firmware";
 import { chargeLine } from "../control";
 import { useWriteTexts } from "../components/ParamEdit";
-import { errorKey, keyParts, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
+import { errorKey, errorText, keyParts, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
 import type { Maint } from "../maintStore";
 import { KindSelect, PortInput } from "./MaintSetup";
 import { EndIdleSeries, PackBusPanel } from "./PackBusPanel";
+import { packNo } from "../format";
 
 export function Firmware({ connected, bus, plan, answering, maint, onBack, onUserAction, onEditPorts, onReconnect, onParams }: {
   connected: boolean;
@@ -120,7 +121,7 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
       if (!allowCustom) {
         try { setPending({ path: picked, info: await api.firmwareCheckImage(picked, true, lang) }); return; } catch { /* a real format error: show the first one */ }
       }
-      setImageError(String(e));
+      setImageError(errorText(e, t));
     }
   };
 
@@ -313,7 +314,7 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
             {scan.packs.map((p) => (
               <label key={p.address} className="flex items-center gap-2">
                 <input type="radio" name="bench-pack" checked={address === p.address} disabled={inputsLocked} onChange={() => setAddress(p.address)} />
-                <span className="font-medium">{t("maint.packs.pack", { address: p.address })}</span>
+                <span className="font-medium">{t("maint.packs.pack", { address: packNo(p.address) })}</span>
                 <span className="text-muted">{p.info.device_name} · {p.info.firmware_version} · {p.serial ? t("fw.bench.serial", { serial: p.serial }) : t("fw.bench.noSerial")}
                   {p.version && ` · ${p.version}`}{p.marker && ` · ${t(`fw.bench.marker.${p.marker}`)}`}</span>
               </label>
@@ -321,12 +322,12 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
           </div>
         )}
         {markerKey && <p className={cn("text-sm", markerKey === "fw.bench.markerOn" ? "text-ink" : "text-muted")}>{t(markerKey)}</p>}
-        {chosen && image && <p className="font-medium">{t("fw.summary", { address: chosen.address, from: chosen.info.firmware_version, to: imageLabel(image, t) })}</p>}
+        {chosen && image && <p className="font-medium">{t("fw.summary", { address: packNo(chosen.address), from: chosen.info.firmware_version, to: imageLabel(image, t) })}</p>}
         {/* a custom image at the action: its file, a short digest and the port */}
         {chosen && customIdentity(image, path) && <p className="text-sm text-alarm">{t("fw.consent", { ...customIdentity(image, path)!, port: benchPort.target })}</p>}
         <p className="text-sm text-alarm">{t("fw.risks")}</p>
         {benchPort.kind === "tcp" && <p className="text-sm text-discharge">{t("fw.tcpUntested")}</p>}
-        <Button variant="primary" disabled={decideUi("firmware.benchFlash", { ...fw, target: !!chosen }).locked} title={phrase} onClick={() => void benchFlash()}>{chosen ? t("fw.bench.flash", { address: chosen.address }) : t("fw.bench.flashPick")}</Button>
+        <Button variant="primary" disabled={decideUi("firmware.benchFlash", { ...fw, target: !!chosen }).locked} title={phrase} onClick={() => void benchFlash()}>{chosen ? t("fw.bench.flash", { address: packNo(chosen.address) }) : t("fw.bench.flashPick")}</Button>
         {error && <p className="text-sm text-alarm">{error}</p>}
         {orphan && <EndIdleSeries busy={busy} running={running || inSeries} onEnded={() => { setOrphan(false); setError(null); }} />}
         {/* a board whose application is gone answers no search: its bootloader may still wait on the line */}
@@ -354,7 +355,7 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
       {/* progress and result below the tab that started the flash, for its installation and port only */}
       {(running || (done && resultHere)) && (
         <section className="space-y-3 border-t border-line pt-5">
-          <h2 className="font-display text-lg font-semibold">{flashed?.recovery ? t("fw.rec.runTitle") : flashed ? t("fw.runTitle", { address: flashed.address }) : t("fw.s5")}</h2>
+          <h2 className="font-display text-lg font-semibold">{flashed?.recovery ? t("fw.rec.runTitle") : flashed ? t("fw.runTitle", { address: packNo(flashed.address) }) : t("fw.s5")}</h2>
           {resultPort && <p className="text-sm text-muted">{t("fw.resultAt", { port: resultPort })}</p>}
           {flashed && flashed.bank !== "none" && <p className="text-sm text-muted">{t(`maint.bank.flash.${flashed.bank}`)}</p>}
           {flashed?.marker === "unchecked" && (!flashed.bench || flashed.address === 0) && <p className="text-sm text-discharge">{t(flashed.bench ? "fw.bench.markerUnchecked" : "fw.markerUnchecked")}</p>}
@@ -381,7 +382,7 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
               ) : (
                 <>
                   <p className="flex items-center gap-2 font-medium text-alarm"><TriangleAlert className="h-5 w-5" />{t("fw.failTitle")}</p>
-                  <p className="text-sm">{done.error}</p>
+                  <p className="text-sm">{done.error && errorText(done.error, t)}</p>
                   {done.stage && <p className="text-sm text-muted">{t("fw.failStage", { stage: t(`fw.stage.${done.stage}`, { n: (progress?.block ?? 0) + 1, total: progress?.total ?? 0 }) })}</p>}
                   <p className={cn("text-sm", done.written ? "text-alarm" : "text-muted")}>{done.stage === "post_check" ? t("fw.failPostCheck") : done.written ? t("fw.failAfter") : done.recovery ? t("fw.rec.failBefore") : t("fw.failBefore")}</p>
                 </>
@@ -429,7 +430,6 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
   const [open, setOpen] = useState<number | null>(null);
   const waitAt = (a: number) => pending.find((p) => p.endpoint === post.port && p.pack === a);
   const rows = postRows(post, (a) => !!waitAt(a));
-  const pad = (a: number) => String(a).padStart(2, "0");
   // reads stop once the view went away: a fresh token on every setup, ended by its cleanup (StrictMode runs both once
   // more, so a token set only at first render would stay ended)
   const alive = useRef({ on: false });
@@ -478,15 +478,15 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
       <h2 className="flex items-center gap-1.5 font-display text-lg font-semibold">{t("fw.post.title")}<InfoIcon id="topic.firmware" /><GuideButton place="firmware" /></h2>
       <p className="text-muted">{t("fw.post.step1")}</p>
       <ul className="space-y-1.5">
-        {rows.map(({ address: a, state, why, custom, row }) => {
+        {rows.map(({ address: a, state, why, custom, silentNow, row }) => {
           const wait = waitAt(a);
           const rr = row?.reread;
           return (
             <li key={a} className="space-y-1 rounded-md border border-line p-2">
               <div className="flex flex-wrap items-center gap-3">
-                <span className="font-medium">{t("maint.packs.pack", { address: a })}</span>
-                <span className={postTone[state]}>{t(`fw.post.state.${state}`)}</span>
-                {rr?.bus === "quiet" && <span className="text-muted">{[rr.version, rr.name].filter(Boolean).join(" · ") || t("fw.post.noAnswer")}</span>}
+                <span className="font-medium">{t("maint.packs.pack", { address: packNo(a) })}</span>
+                <span className={postTone[state]}>{t(silentNow && state === "verified" ? "fw.post.verifiedAtFlash" : `fw.post.state.${state}`)}</span>
+                {rr?.bus === "quiet" && <span className="text-muted">{[rr.version, row?.comparison?.after.build?.version, rr.name].filter(Boolean).join(" · ") || t("fw.post.noAnswer")}</span>}
                 {rr?.bus === "traffic" && <span className="text-discharge">{t("fw.post.notQuiet")}</span>}
                 {rr?.bus === "monitor" && <span className="text-discharge">{t("fw.post.monitor")}</span>}
                 {rr?.bus === "error" && <span className="text-alarm">{rr.error}</span>}
@@ -495,16 +495,17 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
                   <Button variant="secondary" size="sm" {...lockProps(locked, t)} onClick={() => { onUserAction(); void read(a, row?.flash?.attempt ?? null); }}>{reading === a ? t("rdiag.reading") : t(rr ? "fw.post.again" : "fw.post.read")}</Button>
                 </span>
               </div>
+              {silentNow && <p className="text-discharge">{t("fw.post.silentNow")}</p>}
               {/* what is still open, each fact on its own */}
               {state === "unconfirmed" && <p className="text-muted">{why.map((w) => t(`fw.post.why.${w}`)).join(" · ")}</p>}
               {/* a read never stores a missing proof: the way that does */}
-              {why.includes("evidence") && row?.flash?.proof === "absent" && <p className="text-discharge">{t("fw.post.proofOpen")}</p>}
+              {why.includes("evidence") && <p className="text-discharge">{t(row?.flash?.evidenceError || row?.flash?.proof === "failed" ? "fw.post.proofFailed" : "fw.post.proofOpen")}</p>}
               {/* an unknown custom image: any answer counts as its identity, its version is not checked */}
               {custom && state === "verified" && <p className="text-muted">{t("fw.outcome.customChecked")}</p>}
               {row?.mismatch && <p className="text-alarm">{t("fw.reports", { v: row.mismatch })}</p>}
               {row?.flash?.evidenceError && <p className="text-alarm">{t("fw.evidenceError", { err: row.flash.evidenceError })}</p>}
               {/* a pending bootloader record first: the board is not operational until it is settled */}
-              {wait && <p className="text-alarm">{t("fw.post.pending", { pack: pad(a) })}</p>}
+              {wait && <p className="text-alarm">{t("fw.post.pending", { pack: packNo(a) })}</p>}
               {/* compared under the image this address was flashed with */}
               {open === a && row?.comparison && <FlashCompare c={row.comparison} image={row.flash?.image ?? null} />}
             </li>
@@ -526,7 +527,7 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
       )}
       <div className="flex flex-wrap items-center gap-2">
         {!connected && again?.visible && <Button variant="primary" size="sm" {...lockProps(again, t)} onClick={() => onReconnect(key)}>{t("fw.post.reconnect")}</Button>}
-        {connected && <p className={missing.length ? "text-discharge" : "text-ok"}>{missing.length ? t("fw.post.missing", { list: missing.map(pad).join(", ") }) : t("fw.post.allAnswer")}</p>}
+        {connected && <p className={missing.length ? "text-discharge" : "text-ok"}>{missing.length ? t("fw.post.missing", { list: missing.map(packNo).join(", ") }) : t("fw.post.allAnswer")}</p>}
       </div>
       {/* what this check does not read itself: named as not checked, with the way there */}
       <p className="text-muted">{t("fw.post.step3")}</p>

@@ -3,6 +3,8 @@ import { hardStopConfigurable } from "./access";
 import { buildName, patchName } from "./profile";
 import { refusalOf } from "./wiring";
 import { decode } from "./errors";
+import { packNo } from "./format";
+import i18next from "i18next";
 
 /** The monitor connection (sidebar): connected, paused by the app for a maintenance step (`monitor-stopped`),
  *  not connected (never, or closed by the user), or lost (link-lost or data timeout). */
@@ -157,6 +159,8 @@ export function errorKey(e: unknown): { key: string; params?: Record<string, unk
   if (r) return { key: `wiring.refused.${r}` };
   // a bare key (`refused`) is a refusal of the store or a maintenance step
   const v: unknown = decode(e) ?? (typeof e === "string" && /^[a-z0-9-]+$/.test(e) ? { kind: "refused", reason: e } : e);
+  const f = flashErrorKey(v);
+  if (f) return f;
   if (v && typeof v === "object" && "kind" in v && KINDS.includes(String((v as MaintError).kind))) {
     const m = v as MaintError;
     switch (m.kind) {
@@ -172,6 +176,21 @@ export function errorKey(e: unknown): { key: string; params?: Record<string, unk
   }
   return { key: "maint.err.text", params: { text: String(e) } };
 }
+
+/** An error of the flash crate as its code (`firmware.rs` `flash_error`): `fw.err.<code>` with its values. An error
+ *  left after a step that may leave the board in update mode names the step and the error inside it. */
+export function flashErrorKey(v: unknown): { key: string; params: Record<string, unknown> } | null {
+  if (!v || typeof v !== "object" || (v as { kind?: unknown }).kind !== "flash") return null;
+  const { kind: _k, code, ...params } = v as Record<string, unknown>;
+  if (code === "unexpected.uncertain") {
+    const { stage, inner, ...rest } = params;
+    return { key: "fw.err.unexpected.uncertain", params: { ...rest, stageText: i18next.t(`fw.err.stage.${String(stage)}`, rest), innerText: i18next.t(`fw.err.${String(inner)}`, rest) } };
+  }
+  return { key: `fw.err.${String(code)}`, params };
+}
+
+/** A firmware error as the UI says it, whatever form it came in (`errorKey`). */
+export const errorText = (e: unknown, t: T): string => { const k = errorKey(e); return t(k.key, k.params); };
 
 /** A refusal because a flash series is still open (`series-open`): the panel then offers to end an idle one. */
 export const seriesOpen = (e: unknown): boolean => errorKey(e).key === "maint.err.refused.series-open";
@@ -299,21 +318,27 @@ export function refusalParams(inst: Pick<Installation, "endpoints">, pending: Pe
 }
 
 /** Why a pack row's „Flashen“ is not usable now (text key and params), or null. The backend checks again. */
-export function flashBlocked(f: { image: FirmwareImage | null; quiet: boolean; busy: boolean; running: boolean; address: number; master: MasterView | null; pending: Pending[]; port: string }): { key: string; params?: Record<string, unknown> } | null {
+export function flashBlocked(f: { image: FirmwareImage | null; quiet: boolean; busy: boolean; running: boolean; address: number; master: MasterView | null; pending: Pending[]; port: string; otherBank?: boolean }): { key: string; params?: Record<string, unknown> } | null {
   if (f.running) return { key: "maint.packs.why.running" };
   if (!f.image) return { key: "maint.packs.why.image" };
   if (f.busy) return { key: "maint.packs.why.busy" };
   if (!f.quiet) return { key: "maint.packs.why.quiet" };
+  // the search found another bank's master (`scan.bank` mismatch): the backend refuses `other-bank` until it is adopted
+  if (f.otherBank) return { key: "maint.packs.why.otherBank" };
   const p = pendingBlock(f.pending, f.port, f.address);
   if (p) return { key: "maint.err.bootloader-pending", params: { pack: pendingPackLabel(p.pack), port: keyLabel(p.endpoint) } };
   if (releaseFirst(f.master, f.address, f.image.kind)) return { key: "maint.packs.why.releaseFirst" };
   return null;
 }
 
-/** „Fertig“ is shown after at least one flash in this panel, or while the master reports its marker on. */
-export function showDone(flashed: boolean, master: MasterView | null): boolean {
-  return flashed || master?.marker === "on";
+/** „Fertig“ is shown after at least one flash in this panel on a bank with slaves (a single pack has no DIP 5–8 to set
+ *  back and no master to release), or while the master reports its marker on. */
+export function showDone(flashed: boolean, master: MasterView | null, slaves = true): boolean {
+  return (flashed && slaves) || master?.marker === "on";
 }
+
+/** The bank has slaves: a pack other than the master answered, or the master reports a slave count. */
+export const hasSlaves = (packs: number[], master: MasterView | null): boolean => packs.some((a) => a !== 0) || (master?.slaves ?? 0) > 0;
 
 /** The pack list's version: with the pack's own 64/03 (proven) „Firmware 16.06.13 · EMU1101-EXT Full 1.6.5 (Build
  *  13464fc9…, Hard-Stop wählbar, aus)“; else the 0x51 version with „ohne Patch-Funktionen“ (another identity) or „Patch
@@ -333,4 +358,16 @@ export function packVersionText(firmware: string, probe: PackProbeView | undefin
 /** The pack number of a recovery's pending record (backend `maint::RECOVERY_PACK`): no DIP address, the bootloader has
  *  none. Shown as "?". */
 export const RECOVERY_PACK = 255;
-export const pendingPackLabel = (pack: number): number | string => (pack === RECOVERY_PACK ? "?" : pack);
+export const pendingPackLabel = (pack: number): string => (pack === RECOVERY_PACK ? "?" : packNo(pack));
+
+/** On RS485-1/2 a master that polls its slaves never answers there: the hints about it only where address 0 is not
+ *  among the packs that answer (a single pack, or a master that answered, polls nobody). */
+export const masterMayPoll = (bus: Bus | null, packs: number[]): boolean => bus === "pack" && !packs.includes(0);
+
+/** The DIP slave count typed for a release: a whole number 0–15, else null (the release stays locked). */
+export function slaveCount(text: string): number | null {
+  const s = text.trim();
+  if (!/^\d{1,2}$/.test(s)) return null;
+  const n = Number(s);
+  return n <= 15 ? n : null;
+}

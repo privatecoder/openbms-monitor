@@ -6,8 +6,9 @@ import { api, type ImportApplied, type ImportInto, type ImportPreview, type Inst
 import { Button } from "../components/ui/button";
 import { Panel } from "../components/ui/card";
 import { errorKey } from "../maint";
+import { numUpTo } from "../format";
 
-const mb = (b: number) => (b / 1e6).toLocaleString(undefined, { maximumFractionDigits: 1 });
+const mb = (b: number) => numUpTo(b / 1e6, 1);
 
 /** `openbms-<name>-<YYYY-MM-DD>.zip`, the name reduced to safe characters. */
 export function bundleName(name: string, now = new Date()): string {

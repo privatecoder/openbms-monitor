@@ -7,6 +7,7 @@ import { durationText } from "../bmsMemory";
 import { captureName } from "../capture";
 import { Button } from "./ui/button";
 import { SectionHead, StatusLine } from "./Section";
+import { num } from "../format";
 
 /** „Mitschnitt“ under Diagnosis: records what the app sends and receives on every connection, for an export. Works
  *  without a connection (export or clear an earlier capture; a started capture records the next connect). */
@@ -90,4 +91,4 @@ export function FrameCapture() {
   );
 }
 
-const msText = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1).replace(".", ",")} s`);
+const msText = (ms: number) => (ms < 1000 ? `${ms} ms` : `${num(ms / 1000, 1)} s`);

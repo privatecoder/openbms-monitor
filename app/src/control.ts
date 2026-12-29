@@ -6,6 +6,7 @@ import { refusalOf } from "./wiring";
 import { decode, kindOf } from "./errors";
 import { accessHint } from "./access";
 import i18next from "i18next";
+import { packNo } from "./format";
 
 /** System status bit 5: switched off by command (0x45 type 4). */
 export const OFF_BIT = 0x20;
@@ -200,7 +201,7 @@ export function bankRefusal(e: unknown): BankRefusal | null {
 
 /** The text of a bank refusal: what the pack is and where to confirm it; always says that nothing was written. */
 export function bankText(b: BankRefusal, t: (k: string, o?: Record<string, unknown>) => string): string {
-  const pack = String(b.address).padStart(2, "0");
+  const pack = packNo(b.address);
   if (b.state === "failed") {
     if (b.error === "no-answer") return t("bank.refused.silent", { pack });
     const reason = ["connection", "store", "no-installation"].includes(b.error ?? "") ? b.error! : "connection";
@@ -258,7 +259,7 @@ export function errorText(e: unknown, t: (k: string, o?: Record<string, unknown>
   const u = uart1Error(e);
   // RTN 05 from the pack itself (locked meanwhile, or data it does not take) reads apart from the app's own refusal
   if (u) {
-    const text = t(`uart1.${u.error === "power-locked" && u.code !== undefined ? "power-refused" : u.error}`, { code: (u.code ?? 0).toString(16).toUpperCase().padStart(2, "0"), pack: String(u.address ?? 0).padStart(2, "0"), group: u.group, bit: u.bit });
+    const text = t(`uart1.${u.error === "power-locked" && u.code !== undefined ? "power-refused" : u.error}`, { code: (u.code ?? 0).toString(16).toUpperCase().padStart(2, "0"), pack: packNo(u.address ?? 0), group: u.group, bit: u.bit });
     // a save of the CCL step or the full detection names what the pack holds after it (read once, never a second save)
     if (u.now === undefined) return text;
     if (u.error.startsWith("fd-")) {
@@ -278,5 +279,5 @@ export function errorText(e: unknown, t: (k: string, o?: Record<string, unknown>
   if (typeof e === "string" && e.startsWith("no-cap:")) return accessHint(t, "rdiag.noCap");
   const b = packBusy(e);
   if (!b) return String(e);
-  return t("ctl.busy", { pack: String(b.address).padStart(2, "0"), action: t(`ctl.action.${b.action}`) });
+  return t("ctl.busy", { pack: packNo(b.address), action: t(`ctl.action.${b.action}`) });
 }

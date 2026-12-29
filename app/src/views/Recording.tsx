@@ -10,6 +10,7 @@ import { PackPicker, Segmented, Switch, packSections } from "../components/PackP
 import { useGroups } from "../groups";
 import { InfoIcon } from "../help";
 import { cn, fmt } from "../lib/utils";
+import { count, dateTime, packNo } from "../format";
 import { settingsSync } from "../history/settingsSync";
 import { useSettings } from "../installData";
 import { errorKey } from "../maint";
@@ -99,7 +100,7 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, answering, syst
   const chosen = target === null ? packs : target.filter((a) => packs.includes(a));
   // what this connection saved, only when the status is of this installation's connection
   const here = rec.current && savedHere(rec.current, scope, target, packs, answering, system && systemAvailable);
-  const list = (xs: number[]) => xs.map((a) => String(a).padStart(2, "0")).join(", ");
+  const list = (xs: number[]) => xs.map((a) => packNo(a)).join(", ");
 
   const update = async (next: HistorySettings) => {
     setErr(null);
@@ -140,9 +141,9 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, answering, syst
             </label>
             <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
               <dt className="text-muted">{t("rec.database")}</dt><dd className="tabular-nums">{size(s.bytes)}</dd>
-              {s.rows > 0 && <><dt className="text-muted">{t("rec.rows")}</dt><dd className="tabular-nums">{s.rows.toLocaleString()}</dd></>}
+              {s.rows > 0 && <><dt className="text-muted">{t("rec.rows")}</dt><dd className="tabular-nums">{count(s.rows)}</dd></>}
               {/* the latest row actually written, apart from whether the recorder is ready */}
-              {here && s.last_row != null && <><dt className="text-muted">{t("rec.lastRow")}</dt><dd className="tabular-nums">{new Date(s.last_row).toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" })}</dd></>}
+              {here && s.last_row != null && <><dt className="text-muted">{t("rec.lastRow")}</dt><dd className="tabular-nums">{dateTime(s.last_row, true)}</dd></>}
               {here && s.last_row == null && s.active && <><dt className="text-muted">{t("rec.lastRow")}</dt><dd>{t("rec.firstSample")}</dd></>}
             </dl>
             {s.preparing && <p className="mt-2 text-sm text-muted">{t("rec.preparing")}</p>}

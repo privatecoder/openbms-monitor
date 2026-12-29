@@ -20,9 +20,9 @@ import { cellName } from "./CellAssign";
 import { DevicesPanel } from "./DevicesPanel";
 import { ExportRow, ImportPanel } from "./InstallationTransfer";
 import { MaintSetup } from "./MaintSetup";
+import { packNo } from "../format";
 
 const input = "h-8 rounded-md border border-line bg-surface px-2 text-sm text-ink outline-none focus:border-charge disabled:opacity-50";
-const packNo = (a: number) => String(a).padStart(2, "0");
 const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 
 /** The installations: everything the app keeps about a bank belongs to one (recording, boards, cell types, groups and

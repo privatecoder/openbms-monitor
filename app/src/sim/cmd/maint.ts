@@ -3,6 +3,7 @@
 import type { Alerts, BankView, Installation, LiveStatus, PackScan, PackProbeView } from "../../api";
 import { packPortOf } from "../../maint";
 import type { SimPack } from "../pack";
+import { pollingAfterRelease, releaseTarget } from "../rules";
 import type { World } from "../world";
 import { maintErr, refused, type Handlers } from "./types";
 
@@ -155,12 +156,18 @@ export const maint: Handlers = {
     if (w.flashing) throw maintErr({ kind: "busy" });
     const m = controlMaster(w, a.installation);
     const inst = w.store.get(a.installation);
-    const n = a.dipOff ? 0 : a.expectedSlaves ?? inst.expected_slaves;
+    if (!w.masterView(m).may_release) throw refused("release-not-offered");
+    // `release_target`: the count the stop waits for (the kept one wins over the user's)
+    const n = releaseTarget(inst.expected_slaves, a.expectedSlaves ?? null, !!a.dipOff);
     if (n == null) throw refused("expected-slaves-needed");
     await w.clock.sleep(800);
-    m.marker = "off"; m.slaves = Math.min(n, m.dip_slaves || n);
-    inst.marker_last_on = false; inst.expected_slaves = null; w.store.writes += 1;
-    return { ...w.masterView(m), polling: m.slaves > 0 ? "unverified" : "no-slaves" };
+    // the stop clears the marker; the master then polls what its DIP switches give, whatever was expected
+    m.marker = "off"; m.slaves = m.dip_slaves;
+    inst.marker_last_on = false; w.store.writes += 1;
+    // `dialog::reached` never sees the expected count: the dialog times out with the last state, the kept count stays
+    if (m.slaves !== n) throw maintErr({ kind: "timeout", marker: "off", slaves: m.slaves });
+    inst.expected_slaves = null;
+    return { ...w.masterView(m), polling: pollingAfterRelease(n) };
   },
 };
 

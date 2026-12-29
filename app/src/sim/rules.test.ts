@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { FirmwareImage } from "../api";
+import type { FirmwareImage, FlashSide } from "../api";
+import { KEYS, UNITS, type Parameters } from "../params";
+import { fromRaw } from "../paramWrite";
+import { compare } from "./flash";
 import { V } from "./fixtures";
 import * as R from "./rules";
 
@@ -78,6 +81,26 @@ describe("the simulator's mirrors of the backend's rules (sim.vectors.json)", ()
     }
   });
   it("u0_marker", () => { for (const c of table("u0_marker")) expect(R.u0Marker(...(c.in as [string, boolean, R.ImageKind])), JSON.stringify(c.in)).toEqual(c.out); });
+  it("release_target, polling_after_release", () => {
+    for (const c of table("release_target")) expect(R.releaseTarget(...(c.in as [number | null, number | null, boolean])), JSON.stringify(c.in)).toBe(c.out);
+    for (const c of table("polling_after_release")) expect(R.pollingAfterRelease(c.in[0] as number), JSON.stringify(c.in)).toBe(c.out);
+  });
+  it("proof_state, proof_serial", () => {
+    for (const c of table("proof_state")) expect(R.proofState(...(c.in as [boolean, boolean, boolean])), JSON.stringify(c.in)).toBe(c.out);
+    for (const c of table("proof_serial")) expect(R.proofSerial(...(c.in as [string | null, string | null])), JSON.stringify(c.in)).toBe(c.out);
+  });
+  it("flash_check_compare (the engine's compare)", () => {
+    type SideIn = { serial: string | null; p10: number | null; group0: number; charge: FlashSide["charge"] };
+    const params = (s: SideIn): Parameters | null => s.p10 === null ? null : {
+      address: 0, device_name: "", function_switches: [s.group0, 0, 0, 0, 0, 0, 0, 0],
+      parameters: KEYS.map((key, i) => { const raw = i === 10 ? s.p10! : i < 60 ? 1000 + i : i; return { index: i, key, raw, value: fromRaw(i, raw), unit: UNITS[i] }; }),
+    };
+    const side = (s: SideIn): FlashSide => ({ serial: s.serial, build: null, positive: null, switches: s.p10 === null ? null : [s.group0, 0, 0, 0, 0, 0, 0, 0], charge: s.charge });
+    for (const c of table("flash_check_compare")) {
+      const [b, a] = c.in as [SideIn, SideIn];
+      expect(compare(side(b), side(a), params(b), params(a)), JSON.stringify(c.in)).toEqual(c.out);
+    }
+  });
   it("serial_states", () => {
     for (const c of table("serial_states")) expect(R.serialStates(c.in[0] as number[], c.in[1] as [number, string | null][], c.in[2] as number[]), JSON.stringify(c.in)).toEqual(c.out);
   });

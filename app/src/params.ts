@@ -4,6 +4,7 @@ import CATALOG from "./generated/access.json";
 import PARAM_FILE from "./generated/param_file.json";
 import { parse as parseToml, TomlError } from "smol-toml";
 import { hardStopConfigurable } from "./access";
+import { packNo } from "./format";
 
 export interface Parameter { index: number; key: string; raw: number; value: number; unit: string }
 /** `bms_serial`: over the CAN socket the String 2 read with the block, when it identifies the board; a
@@ -122,7 +123,7 @@ export interface Source {
 
 /** A stored block keeps the firmware proof that gives its release bits their meaning. */
 export const fromStored = (s: SnapshotParams): Source => ({
-  id: `stored-${s.address}`, kind: "stored", address: s.address, label: String(s.address).padStart(2, "0"),
+  id: `stored-${s.address}`, kind: "stored", address: s.address, label: packNo(s.address),
   device: s.parameters?.device_name, values: s.parameters?.parameters.map((x) => x.value), switches: s.parameters?.function_switches,
   read: s.parameters ? { ...s.parameters, patch: s.patch ?? undefined } : undefined, error: s.parameters ? undefined : "unreadable",
   stored: { id: s.id, at: s.at, kind: s.kind, board: s.board, serial: s.bms_serial, unconfirmed: !!s.switches_unconfirmed },
@@ -153,7 +154,7 @@ export const takeNewer = (cols: Source[], id: string): Source[] =>
 
 /** A pack column; `address` is the address asked, not byte 0 of the answer, so a write goes where the column says. */
 export const fromPack = (p: Parameters, address = p.address): Source => ({
-  id: `pack-${address}`, kind: "pack", address, label: String(address).padStart(2, "0"), device: p.device_name,
+  id: `pack-${address}`, kind: "pack", address, label: packNo(address), device: p.device_name,
   values: p.parameters.map((x) => x.value), switches: p.function_switches, read: p,
 });
 
@@ -338,7 +339,7 @@ export function withPlaceholders(s: Source[], packs: number[], readsBus: boolean
   if (!readsBus) return rest.length === s.length ? s : rest;
   const id = (a: number) => `pack-${a}`;
   const next = [
-    ...packs.map((a) => rest.find((x) => x.id === id(a)) ?? s.find((x) => x.id === id(a)) ?? { id: id(a), kind: "pack" as const, address: a, label: String(a).padStart(2, "0"), notRead: true }),
+    ...packs.map((a) => rest.find((x) => x.id === id(a)) ?? s.find((x) => x.id === id(a)) ?? { id: id(a), kind: "pack" as const, address: a, label: packNo(a), notRead: true }),
     ...rest.filter((x) => !packs.some((a) => x.id === id(a))),
   ];
   return next.length === s.length && next.every((x, i) => x === s[i]) ? s : next;

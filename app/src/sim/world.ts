@@ -129,6 +129,14 @@ export class World {
   delay(p: SimPack | undefined, base = 60): number {
     return p && (p.answers === "slow" || this.faults.has("pack:slow", p.address)) ? 1400 : base;
   }
+  /** a master polling its slaves never answers on RS485-1/2 (`topic.buses`, the catalog's „reliable only without a
+   *  polling master“): parameter requests to it there go unanswered */
+  pollingMaster(key: string, p: SimPack): boolean {
+    return this.port(key)?.bus === "pack" && p.address === 0 && this.masterPolls(this.packsOn(key)).length > 0;
+  }
+  /** the board's binary service on the CAN socket (`uart1_id`): an image with an identity (EXT, MAINT 1.6, an unlisted
+   *  patch); an original image never answers it */
+  binaryService(p: SimPack): boolean { return p.state === "app" && identity(p.firmware).info !== null; }
   /** a pack that answers only at 9600 on RS485-1/2 */
   only9600(p: SimPack) { return p.firmware === "oem-9600"; }
 
@@ -233,7 +241,8 @@ export class World {
     const amps = currents(models, total);
     const bankAmps = [...amps.values()].reduce((s, x) => s + x, 0);
     const bus = busVoltage(models, bankAmps);
-    if (l.bus === "can" && this.answers(packs.get(0))) send("system", { values: systemOf(models, bankAmps, bus), error: null });
+    const m = packs.get(0);
+    if (l.bus === "can" && this.answers(m)) send("system", { values: this.masterReport(packs, amps, bus), error: null });
     for (const a of this.polled) {
       const p = packs.get(a);
       if (l.bus === "pack" && p && this.only9600(p)) { send("pack", { address: a, telemetry: null, status: null, error: "timeout", read_at: null }); continue; }
@@ -247,6 +256,13 @@ export class World {
         if (!r.saved.includes(a)) r.saved = [...r.saved, a].sort((x, y) => x - y);
       }
     }
+  }
+
+  /** the master's system values: itself and the slaves it polls now (halted or with DIP 5–8 OFF: only itself), with
+   *  their currents and capacities; the bus voltage stays the physical bank's */
+  masterReport(packs: Map<number, SimPack>, amps: Map<number, number>, bus: number) {
+    const members = [0, ...this.masterPolls(packs)].map((a) => packs.get(a)).filter((p): p is SimPack => !!p);
+    return systemOf(members.map((p) => p.model), members.reduce((s, p) => s + (amps.get(p.address) ?? 0), 0), bus);
   }
 
   /** what a meter shows now at the bus or at a pair's switch (V) */

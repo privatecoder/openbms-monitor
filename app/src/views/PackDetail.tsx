@@ -25,6 +25,7 @@ import { useConfirmedIdentity } from "../identity";
 import { DatasheetPanel } from "./DatasheetPanel";
 import { FullDetectLive } from "../components/FullDetectLive";
 import { packFirmware } from "../power";
+import { packNo } from "../format";
 
 export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEntry; bus: Bus | null; multi: boolean; onBack: () => void; scope: string | null; packs: Record<number, PackEntry> }) {
   const { t, i18n } = useTranslation();
@@ -93,7 +94,7 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
           {/* the state sits next to the name, so it does not shift with the width of the live line */}
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
             <h1 className="font-display text-4xl font-semibold tracking-tight">
-              {t("dash.pack")} {String(p.address).padStart(2, "0")}
+              {t("dash.pack")} {packNo(p.address)}
               {multi && p.address === 0 && <span className="ml-3 text-2xl font-medium text-muted">{t("dash.master")}</span>}
             </h1>
             <StateMark state={packState(live?.system_status)} large />

@@ -172,6 +172,17 @@ describe("flash series: the run", () => {
     expect(summarizeSeries([{ end: { kind: "flashed", to: "16.06" } }, { end: { kind: "refused", error: "x" } }, { end: { kind: "notReached" } }, {}]))
       .toEqual({ flashed: 1, failed: 1, notReached: 1 });
   });
+  it("the stop line names the pack and what its flash came to", async () => {
+    const { seriesStopText } = await import("./flashSeries");
+    const { default: i18n } = await import("./i18n");
+    const de = i18n.getFixedT("de");
+    const name = (a: number) => `Pack ${String(a).padStart(2, "0")}`;
+    const rows = (end: PackEnd) => [{ address: 1, end: { kind: "flashed", to: "16.06" } as PackEnd }, { address: 2, end }, { address: 0, end: { kind: "notReached" } as PackEnd }];
+    expect(seriesStopText(rows({ kind: "failed", done: done({ ok: false, written: false }) }), de, name)).toBe(
+      "Serie gestoppt bei Pack 02: Update vor dem Löschen abgebrochen, nichts geschrieben (Einzelheiten in seiner Zeile). Die Packs danach wurden nicht erreicht.");
+    expect(seriesStopText(rows({ kind: "deviates", done: done(), why: "version" }), de, name)).toMatch(/^Serie gestoppt bei Pack 02: übertragen, aber nicht bestätigt/);
+    expect(seriesStopText(rows({ kind: "failed", done: done({ ok: false, written: true }) }), de, name)).toMatch(/nach dem Löschen abgebrochen/);
+  });
 });
 
 describe("flash series: a pack without its own serial", () => {

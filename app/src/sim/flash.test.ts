@@ -40,7 +40,7 @@ describe("firmware_start (firmware.rs) in the backend's order", () => {
   });
   it("confirmation_ok: refuses a wrong phrase before anything happens", async () => {
     const { w, call } = boot("one-light154");
-    await expect(start(call, 0, "EMU1101-EXT Light 1.5.7", { phrase: "FLASH 1" })).rejects.toBe("cancelled");
+    await expect(start(call, 0, "EMU1101-EXT Light 1.5.7", { phrase: "FLASH 1" })).rejects.toMatch(/"code":"cancelled"/);
     expect(w.store.pending).toEqual([]);
   });
   it("pending_refusal: another pack's record refuses, nothing written", async () => {
@@ -50,7 +50,7 @@ describe("firmware_start (firmware.rs) in the backend's order", () => {
   });
   it("quiet_first: a polling master refuses", async () => {
     const { call } = boot("bank4-oem");
-    await expect(start(call, 1, "EMU1101-EXT Full 1.6.8", { installation: "sim-b" })).rejects.toMatch(/not quiet/);
+    await expect(start(call, 1, "EMU1101-EXT Full 1.6.8", { installation: "sim-b" })).rejects.toMatch(/"code":"bus-busy"/);
   });
   it("check_bank: another master's String 2 refuses with other-bank", async () => {
     const { call } = boot("bank3-foreign");
@@ -95,6 +95,47 @@ describe("firmware_start (firmware.rs) in the backend's order", () => {
     expect(d.identity).toBe("mismatch");
     expect(d.mismatch).toMatch(/Light 1\.5\.7 \(00000000deadbeef\)/);
     expect(d.comparison?.verdict).toBe("differs");
+    // one observation: the after side carries the build that answered, not the one flashed
+    expect(d.comparison?.after.build?.build_id).toBe("00000000deadbeef");
+    expect(d.evidence?.proof).toBe("absent");
+  });
+  it("no identity after the flash: the after side has no build, verdict incomplete, no proof", async () => {
+    const { w, call } = boot("one-light154", "flash:noidentity:00");
+    await start(call, 0, "EMU1101-EXT Light 1.5.7");
+    const d = await done(w);
+    expect(d.identity).toBe("unchecked");
+    expect(d.comparison?.after.build).toBeNull();
+    expect(d.comparison?.verdict).toBe("incomplete");
+    expect(d.evidence?.proof).toBe("absent");
+    expect(w.store.get("sim-a").proofs).toEqual({});
+  });
+  it("another String 2 after the flash: identity changed, no proof for the other board (proof_serial)", async () => {
+    const { w, call } = boot("one-oem", "flash:serialchange:00");
+    await start(call, 0, "EMU1101-EXT Full 1.6.8");
+    const d = await done(w);
+    expect(d.comparison).toMatchObject({ identity: "changed", verdict: "differs" });
+    expect(d.evidence?.proof).toBe("absent");
+    expect(w.store.get("sim-a").proofs).toEqual({});
+    expect(w.store.pending).toEqual([]);
+  });
+  it("a clean patched flash stores the proof for the board read back; the next flash start ends it", async () => {
+    const { w, call } = boot("one-oem");
+    await start(call, 0, "EMU1101-EXT Full 1.6.8");
+    expect((await done(w)).evidence?.proof).toBe("stored");
+    expect(w.store.get("sim-a").proofs[0]).toMatchObject({ release: "EMU1101-EXT Full 1.6.8", serial: "SIM-BMS-0001" });
+    await start(call, 0, "16.06.13");
+    expect(w.store.get("sim-a").proofs).toEqual({});
+    expect((await done(w)).evidence?.proof).toBe("none");
+  });
+  it("a parameter difference names the decoded values and the unit", async () => {
+    const { w, call } = boot("one-light154", "flash:paramdiff:00");
+    const before = w.bank.get(0)!.parameters().parameters[60];
+    await start(call, 0, "EMU1101-EXT Light 1.5.7");
+    const d = await done(w);
+    const after = w.bank.get(0)!.parameters().parameters[60];
+    expect(d.comparison?.params).toEqual([{ index: 60, key: before.key, unit: before.unit, before: before.value, after: after.value }]);
+    expect(before.unit).not.toBe("");
+    expect(before.value).not.toBe(before.raw);
   });
 });
 

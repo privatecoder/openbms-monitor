@@ -11,9 +11,9 @@ import {
   BALANCER_DEFAULTS, WHENS, addBalancer, assignPacks, assignedNow, editBalancer, fromForm, liveDefs, packsOf, parseDevices, removeBalancer, summary, toForm,
   valuesOf, type BalancerForm, type Devices,
 } from "../devices";
+import { packNo } from "../format";
 
 const input = "h-8 rounded-md border border-line bg-surface px-2 text-sm text-ink outline-none focus:border-charge disabled:opacity-50";
-const packNo = (a: number) => String(a).padStart(2, "0");
 
 /** „Geräte“ on the installation card: external active balancers with their manual settings and which pack has one.
  *  Every change is stored with its time (`devices.ts`), so the recording before keeps the settings of its time. */
