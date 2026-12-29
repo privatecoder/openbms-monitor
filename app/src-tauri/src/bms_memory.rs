@@ -67,6 +67,9 @@ pub(crate) fn flows(action: Action) -> &'static [Channel] {
         // the master's CCL decrease step (`ccl.rs`): RS485-1/2 with the right-bank check, the CAN socket with the strict
         // identity and Group0 bit 0
         A::ReadCclStep | A::WriteCclStep => BOTH,
+        // the live SOC snapshot and the per-pack full detection (`full_detect.rs`): every pack at its own address, the
+        // same identity, bank and Group0 checks as the CCL step
+        A::ReadSocSnapshot | A::ReadFullDetect | A::WriteFullDetect => BOTH,
         A::MaintStart | A::ReadSystem => &[Channel::Uart1],
         A::DisplayTunnel => &[],
     }

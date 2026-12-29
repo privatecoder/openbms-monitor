@@ -1602,6 +1602,13 @@ mod tests {
         assert!(image_answered("original", None, None, false));
         assert!(!image_answered("original", None, Some(&reported(full)), false), "an original answers no EXT identity");
         assert!(image_answered("custom", None, Some(&reported(light)), false));
+        // the new pair: Light 1.5.7 is not Full 1.6.8, and neither is taken for its predecessor
+        let full8 = known::PATCH_BUILDS.iter().find(|b| b.name == "EMU1101-EXT Full 1.6.8").unwrap();
+        let light7 = known::PATCH_BUILDS.iter().find(|b| b.name == "EMU1101-EXT Light 1.5.7").unwrap();
+        assert!(image_answered("maintenance", id(full8), Some(&reported(full8)), false));
+        assert!(!image_answered("maintenance", id(full8), Some(&reported(light7)), false));
+        assert!(!image_answered("maintenance", id(full8), Some(&reported(full)), false));
+        assert!(!image_answered("maintenance", id(light7), Some(&reported(light)), false));
         let silent = crate::marker::of_master(&Master::Unknown);
         let found = crate::marker::Found { info: Some(full.info()), ..silent };
         assert_eq!(image_result(&orig, "16.06", &found), ImageResult::Mismatch(format!("{} ({})", full.name, full.build_id)));
@@ -1697,6 +1704,10 @@ mod tests {
         // a listed EMU1101-EXT build needs no custom consent, an unlisted image does
         let full = known::PATCH_BUILDS.iter().find(|b| b.name == "EMU1101-EXT Full 1.6.7").unwrap();
         assert_eq!(listed_name(full.code_sha256), Some("EMU1101-EXT Full 1.6.7"));
+        for name in ["EMU1101-EXT Light 1.5.7", "EMU1101-EXT Full 1.6.8"] {
+            let b = known::PATCH_BUILDS.iter().find(|b| b.name == name).unwrap();
+            assert_eq!(listed_name(b.code_sha256), Some(name));
+        }
         assert_eq!(listed_name(known::RELEASES[0].code_sha256), Some(known::RELEASES[0].name));
         assert_eq!(listed_name(&"0".repeat(64)), None);
         // with custom firmware allowed, the same image passes the format checks and is marked

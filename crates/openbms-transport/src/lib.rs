@@ -178,6 +178,15 @@ pub struct Connection {
     listened: bool,
 }
 
+/// VER and CID1 of an ASCII request (`~VVAACC…`); None when it is not one.
+fn header_of(request: &[u8]) -> Option<(u8, u8)> {
+    let hex = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|t| u8::from_str_radix(t, 16).ok());
+    if request.first() != Some(&b'~') || request.len() < 7 {
+        return None;
+    }
+    Some((hex(&request[1..3])?, hex(&request[5..7])?))
+}
+
 /// A failed write sent at most once (ein/aus `Connection::on_off_phased`, the CCL step `set_ccl_step`): `sent` whether
 /// the request had left completely before `error`.
 #[derive(Debug)]
@@ -477,6 +486,9 @@ impl Connection {
         // an answer of ours whose layout did not fit: returned only if no fitting one comes
         let mut misfit: Option<Frame> = None;
         let mut fitted = false;
+        // the protocol header our answer carries: the request's VER and CID1 (a frame of another protocol or device
+        // class with our address is neither our success nor our refusal)
+        let header = header_of(request);
         let result = loop {
             if Instant::now() > deadline {
                 break misfit.take().ok_or(Error::Timeout(limit));
@@ -496,7 +508,7 @@ impl Connection {
                     }
                 }
                 match parsed {
-                    Ok(f) if f.address == address && !(f.rtn == 0x5A && f.info.is_empty()) => {
+                    Ok(f) if f.address == address && header.is_none_or(|h| h == (f.version, f.cid1)) && !(f.rtn == 0x5A && f.info.is_empty()) => {
                         if f.rtn == 0x5A && request.get(7..9) != Some(b"5A") {
                             continue; // intra-pack answer of a slave to the master, not ours
                         }
@@ -735,6 +747,43 @@ impl Connection {
             (rtn, true) if ccl::Refusal::of_rtn(rtn).is_some() => Err(sent(openbms_proto::Error::Rtn(rtn).into())),
             // a refusal code with INFO, or another code: not the command's refusal, so not proof that nothing changed
             _ => Err(sent(openbms_proto::Error::Layout("0x64/08 answer is neither the value nor a refusal without INFO").into())),
+        }
+    }
+
+    /// The live SOC snapshot of the pack at `address` (0x64/09, capability bit 5; changes nothing): only format 1 with 32
+    /// bytes counts. `policy`: the pack's capability bit 6 (only then are offsets 24–31 its own state).
+    pub fn soc_snapshot(&mut self, address: u8, policy: bool) -> Result<openbms_proto::SocSnapshot> {
+        use openbms_proto::soc_snapshot;
+        let f = self.ascii_as(&soc_snapshot::request(address)?, address, |i| soc_snapshot::parse(i, policy).is_ok())?;
+        Ok(soc_snapshot::parse(&f.info, policy)?)
+    }
+
+    /// The full detection setting of the pack at `address` (0x64/0A, capability bit 6; changes nothing): only the exact
+    /// five-byte policy answer counts (a late CCL step answer has the same length and is refused by its fields).
+    pub fn full_detect(&mut self, address: u8) -> Result<openbms_proto::full_detect::Policy> {
+        use openbms_proto::full_detect;
+        let f = self.ascii_as(&full_detect::read_request(address)?, address, |i| full_detect::parse(i).is_ok())?;
+        Ok(full_detect::parse(&f.info)?)
+    }
+
+    /// Set and persist the full detection (0x64/0B), sent once and never repeated here, like `set_ccl_step`: success is
+    /// RTN 00 echoing the setting; a refusal counts only as RTN 04/05/08 without INFO; anything else after sending leaves
+    /// the outcome open (`SwitchFailure::unclear`). An invalid setting or address sends nothing.
+    pub fn set_full_detect(&mut self, address: u8, s: &openbms_proto::full_detect::Setting) -> std::result::Result<openbms_proto::full_detect::Policy, SwitchFailure> {
+        use openbms_proto::full_detect;
+        let request = full_detect::set_request(address, s).map_err(|e| SwitchFailure { sent: false, error: e.into() })?;
+        let before = self.drop_input().map_err(Error::from).and_then(|_| self.send(&request));
+        self.note_failure(&before, address);
+        before.map_err(|error| SwitchFailure { sent: false, error })?;
+        let limit = self.reply_budget(Class::Ascii, self.timeout);
+        let r = self.ascii_answer_frame(&request, address, &|i| full_detect::parse_set(i, s).is_ok(), limit);
+        self.note_failure(&r, address);
+        let sent = |error: Error| SwitchFailure { sent: true, error };
+        let f = r.map_err(sent)?;
+        match (f.rtn, f.info.is_empty()) {
+            (0x00, _) => full_detect::parse_set(&f.info, s).map_err(|e| sent(e.into())),
+            (rtn, true) if full_detect::Refusal::of_rtn(rtn).is_some() => Err(sent(openbms_proto::Error::Rtn(rtn).into())),
+            _ => Err(sent(openbms_proto::Error::Layout("0x64/0B answer is neither the setting nor a refusal without INFO").into())),
         }
     }
 
@@ -1962,5 +2011,114 @@ mod tests {
         assert_eq!(scripted(vec![(read.clone(), master_answer(0x00, &[1, 7, 1, 1, 20]))]).ccl_step(0).unwrap().down, 7);
         assert!(scripted(vec![(read.clone(), master_answer(0x00, &[1, 0, 1, 1, 20]))]).ccl_step(0).is_err());
         assert!(matches!(scripted(vec![(read.clone(), vec![])]).ccl_step(0), Err(Error::Timeout(_))));
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+    }
+
+    /// The firmware project's reference snapshot (Light shape).
+    const SNAPSHOT: &str = "01100000000003DDFF9C16300DDE0DDE15E0631F001E07080000000000000000";
+
+    #[test]
+    fn the_full_detection_counts_only_its_exact_answer_and_a_refusal_without_info() {
+        use openbms_proto::full_detect::{self, Effective, Mode, Setting};
+        let s = Setting::new(Mode::Active, 3550, 30).unwrap();
+        let set = full_detect::set_request(3, &s).unwrap();
+        let ok = answer(3, 0x00, &hex("0102371E02"));
+        assert_eq!(scripted(vec![(set.clone(), ok)]).set_full_detect(3, &s).unwrap().effective, Effective::Active);
+        // suspended: still the firmware's acknowledgement of the setting sent
+        let susp = answer(3, 0x00, &hex("0102371E03"));
+        assert_eq!(scripted(vec![(set.clone(), susp)]).set_full_detect(3, &s).unwrap().effective, Effective::Suspended);
+        // RTN 04/05/08 without INFO: definite refusals
+        for rtn in [0x04, 0x05, 0x08] {
+            let f = scripted(vec![(set.clone(), answer(3, rtn, &[]))]).set_full_detect(3, &s).unwrap_err();
+            assert!(f.sent && matches!(f.error, Error::Proto(openbms_proto::Error::Rtn(r)) if r == rtn) && !f.unclear(), "{rtn:02X}");
+        }
+        // a refusal with INFO, another setting echoed, a CCL step shape, an empty RTN 00, silence: open, never success
+        for reply in [answer(3, 0x05, &[0]), answer(3, 0x00, &hex("0101371E01")), answer(3, 0x00, &[1, 1, 1, 1, 20]), answer(3, 0x00, &[]), vec![]] {
+            let f = scripted(vec![(set.clone(), reply.clone())]).set_full_detect(3, &s).unwrap_err();
+            assert!(f.sent && f.unclear(), "{:?}", String::from_utf8_lossy(&reply));
+        }
+        // a broken checksum, a truncated frame, another address: not ours
+        let mut bad = answer(3, 0x00, &hex("0102371E02"));
+        let n = bad.len();
+        bad[n - 2] = if bad[n - 2] == b'0' { b'1' } else { b'0' };
+        assert!(scripted(vec![(set.clone(), bad)]).set_full_detect(3, &s).unwrap_err().unclear());
+        let full = answer(3, 0x00, &hex("0102371E02"));
+        assert!(scripted(vec![(set.clone(), full[..full.len() - 6].to_vec())]).set_full_detect(3, &s).unwrap_err().unclear());
+        assert!(scripted(vec![(set.clone(), answer(2, 0x00, &hex("0102371E02")))]).set_full_detect(3, &s).unwrap_err().unclear());
+        // an invalid setting builds no frame: nothing sent
+        let f = scripted(vec![]).set_full_detect(3, &Setting { mode: Mode::Monitor, threshold_mv: 3600, spread_mv: 0 }).unwrap_err();
+        assert!(!f.sent && !f.unclear());
+        assert!(!scripted(vec![]).set_full_detect(22, &s).unwrap_err().sent);
+        // the read: the exact policy; a late CCL step answer of the same length is not taken for it
+        let read = full_detect::read_request(3).unwrap();
+        assert_eq!(scripted(vec![(read.clone(), answer(3, 0x00, &hex("0101371E00")))]).full_detect(3).unwrap().effective, Effective::Oem);
+        let late = [answer(3, 0x00, &[1, 7, 1, 1, 20]), answer(3, 0x00, &hex("0100000000"))].concat();
+        assert_eq!(scripted(vec![(read.clone(), late)]).full_detect(3).unwrap().setting, Setting::OEM);
+        assert!(scripted(vec![(read.clone(), answer(3, 0x00, &[1, 7, 1, 1, 20]))]).full_detect(3).is_err());
+        assert!(matches!(scripted(vec![(read.clone(), vec![])]).full_detect(3), Err(Error::Timeout(_))));
+        assert!(scripted(vec![(read.clone(), answer(3, 0x04, &[]))]).full_detect(3).is_err());
+    }
+
+    /// A frame with another VER or CID1 (checksum recomputed) for `address`.
+    fn header_frame(ver: u8, address: u8, cid1: u8, rtn: u8, info: &[u8]) -> Vec<u8> {
+        let hex: String = info.iter().map(|b| format!("{b:02X}")).collect();
+        let n = hex.len() as u16;
+        let check = (!(((n >> 8) & 15) + ((n >> 4) & 15) + (n & 15))).wrapping_add(1) & 15;
+        let body = format!("{ver:02X}{address:02X}{cid1:02X}{rtn:02X}{check:X}{n:03X}{hex}");
+        let sum = (!body.bytes().map(u16::from).fold(0u16, u16::wrapping_add)).wrapping_add(1);
+        format!("~{body}{sum:04X}\r").into_bytes()
+    }
+
+    #[test]
+    fn only_the_requests_ver_and_cid1_count_as_its_answer() {
+        use openbms_proto::full_detect::{self, Effective, Mode, Setting};
+        let s = Setting::new(Mode::Active, 3550, 30).unwrap();
+        let set = full_detect::set_request(3, &s).unwrap();
+        let good = answer(3, 0x00, &hex("0102371E02"));
+        // the helper builds a frame the parser takes, and the same header gives the real answer
+        assert_eq!(header_frame(0x20, 3, 0x46, 0x00, &hex("0102371E02")), good);
+        for (ver, cid1) in [(0x21, 0x46), (0x20, 0x47), (0x10, 0x4A)] {
+            for (rtn, info) in [(0x00, hex("0102371E02")), (0x04, vec![]), (0x05, vec![]), (0x08, vec![])] {
+                let wrong = header_frame(ver, 3, cid1, rtn, &info);
+                assert!(frame::parse(&wrong).is_ok(), "{ver:02X} {cid1:02X}");
+                // alone: no answer at all, the outcome stays open and nothing is sent again
+                let f = scripted(vec![(set.clone(), wrong.clone())]).set_full_detect(3, &s).unwrap_err();
+                assert!(f.sent && f.unclear(), "{ver:02X} {cid1:02X} {rtn:02X}");
+                // followed by the real answer: that one counts
+                let both = [wrong.clone(), good.clone()].concat();
+                assert_eq!(scripted(vec![(set.clone(), both)]).set_full_detect(3, &s).unwrap().effective, Effective::Active);
+                // the separate read-back the same way
+                let read = full_detect::read_request(3).unwrap();
+                let w = header_frame(ver, 3, cid1, rtn, &if rtn == 0 { hex("0101371E01") } else { vec![] });
+                assert!(scripted(vec![(read.clone(), w.clone())]).full_detect(3).is_err());
+                assert_eq!(scripted(vec![(read.clone(), [w, good.clone()].concat())]).full_detect(3).unwrap().effective, Effective::Active);
+            }
+        }
+    }
+
+    #[test]
+    fn the_snapshot_counts_only_format_1_with_32_bytes() {
+        let read = openbms_proto::soc_snapshot::request(2).unwrap();
+        let s = scripted(vec![(read.clone(), answer(2, 0x00, &hex(SNAPSHOT)))]).soc_snapshot(2, false).unwrap();
+        assert_eq!((s.soc_tenths, s.current_ca, s.ext), (989, -100, None));
+        // 31 or 33 bytes, another format: a layout error, never a snapshot
+        let short = hex(SNAPSHOT)[..31].to_vec();
+        assert!(scripted(vec![(read.clone(), answer(2, 0x00, &short))]).soc_snapshot(2, false).is_err());
+        let long = [hex(SNAPSHOT), vec![0]].concat();
+        assert!(scripted(vec![(read.clone(), answer(2, 0x00, &long))]).soc_snapshot(2, false).is_err());
+        let mut f2 = hex(SNAPSHOT);
+        f2[0] = 2;
+        assert!(scripted(vec![(read.clone(), answer(2, 0x00, &f2))]).soc_snapshot(2, true).is_err());
+        // a late 0x51 answer (32 bytes, a name character first) is skipped while waiting for the snapshot
+        let mut name = b"PACK-SYN".to_vec();
+        name.resize(32, b' ');
+        let late = [answer(2, 0x00, &name), answer(2, 0x00, &hex(SNAPSHOT))].concat();
+        assert_eq!(scripted(vec![(read.clone(), late)]).soc_snapshot(2, false).unwrap().soc_rounded, 99);
+        // silence, another address
+        assert!(matches!(scripted(vec![(read.clone(), vec![])]).soc_snapshot(2, false), Err(Error::Timeout(_))));
+        assert!(scripted(vec![(read.clone(), answer(1, 0x00, &hex(SNAPSHOT)))]).soc_snapshot(2, false).is_err());
     }
 }

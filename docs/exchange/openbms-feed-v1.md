@@ -147,4 +147,6 @@ No Modbus header or CRC; the Monitor uses `SystemValues::from_registers`.
 
 ## Left open
 
+- Feed v1 carries neither the live SOC snapshot (64/09) nor the per-pack full detection setting (64/0A). The Monitor shows both as not available over the feed and never reads them over a second connection; a proposed additive extension is in `addon-prompt-soc-diagnostics.md`. An add-on that reports the capability masks 002F/007F in `maint` is decoded with the reference client's consistency rule.
+
 - Add-on set to one pack (`number_of_packs = 1`, RS485-1/2) while that port is part of a chain whose master polls its slaves (0x5A): the add-on today only skips those frames. A truly standalone pack has no such traffic. Reporting "pack bus busy with the master" instead belongs to a separate add-on change, not to the feed.

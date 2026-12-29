@@ -1,10 +1,11 @@
 /** Pack control (0x45, 0x49 index 59): pure helpers for the „Steuern“ block of the Parameters view. */
-import type { Charge, PackPatch, Status } from "./api";
+import type { Charge, FdPolicy, FdViolation, PackPatch, Status } from "./api";
 import { CUTOFF_BIT, LOCK_BIT } from "./profile";
 import { parseNumber } from "./calibration";
 import { refusalOf } from "./wiring";
 import { decode, kindOf } from "./errors";
 import { accessHint } from "./access";
+import i18next from "i18next";
 
 /** System status bit 5: switched off by command (0x45 type 4). */
 export const OFF_BIT = 0x20;
@@ -215,10 +216,14 @@ export type Uart1Error = { error: "no-answer" | "protocol" | "pending" | "other-
   | "board-changed" | "no-board" | "power-unsupported" | "power-locked" | "rtc-failed" | "restart-not-saved" | "power-no-answer" | "power-lost" | "cutoff-off-failed" | "cutoff-on-failed" | "cutoff-changed"
   | "unsupported" | "hard-stop-unsupported" | "bit-blocked" | "not-ready"
   | "ccl-bad-value" | "ccl-no-cap" | "ccl-no-answer" | "ccl-silent" | "ccl-malformed" | "ccl-read-refused" | "ccl-invalid" | "ccl-denied" | "ccl-persist" | "ccl-unknown"
-  | "ccl-readback-differs" | "ccl-readback-failed";
+  | "ccl-readback-differs" | "ccl-readback-failed"
+  | "fd-bad-value" | "fd-no-cap" | "fd-no-answer" | "fd-silent" | "fd-malformed" | "fd-read-refused" | "fd-no-limits" | "fd-invalid" | "fd-invalid-fw"
+  | "fd-denied" | "fd-persist" | "fd-unknown" | "fd-readback-differs" | "fd-readback-failed" | "fd-stale" | "fd-build-changed" | "fd-id-refused" | "fd-id-unknown";
   code?: number; address?: number; board?: number; at?: number | null; gen?: number; group?: number; bit?: number;
-  /** the CCL step's save: what a read after the attempt found (null: that read failed) */
-  now?: number | null };
+  /** the CCL step's save: what a read after the attempt found (null: that read failed); the full detection's: its setting */
+  now?: number | FdPolicy | null;
+  /** the full detection's save: the firmware conditions the fresh parameters fail */
+  violations?: FdViolation[] };
 export function uart1Error(e: unknown): Uart1Error | null {
   const v: unknown = decode(e);
   if (!v || typeof v !== "object") return null;
@@ -254,8 +259,14 @@ export function errorText(e: unknown, t: (k: string, o?: Record<string, unknown>
   // RTN 05 from the pack itself (locked meanwhile, or data it does not take) reads apart from the app's own refusal
   if (u) {
     const text = t(`uart1.${u.error === "power-locked" && u.code !== undefined ? "power-refused" : u.error}`, { code: (u.code ?? 0).toString(16).toUpperCase().padStart(2, "0"), pack: String(u.address ?? 0).padStart(2, "0"), group: u.group, bit: u.bit });
-    // a save of the CCL step names what the master holds after it (read once, never a second save)
-    return u.now === undefined ? text : `${text} ${u.now === null ? t("uart1.ccl-now-unknown") : t("uart1.ccl-now", { now: u.now })}`;
+    // a save of the CCL step or the full detection names what the pack holds after it (read once, never a second save)
+    if (u.now === undefined) return text;
+    if (u.error.startsWith("fd-")) {
+      if (u.now === null || typeof u.now !== "object") return u.error === "fd-invalid" ? text : `${text} ${t("uart1.fd-now-unknown")}`;
+      const s = u.now.setting;
+      return `${text} ${t("uart1.fd-now", { mode: t(`fd.mode.${s.mode}`), eff: t(`fd.mode.${u.now.effective}`), v: s.mode === "oem" ? "" : ` · ${new Intl.NumberFormat(i18next.language || "de", { minimumFractionDigits: 3, maximumFractionDigits: 3 }).format(s.threshold_mv / 1000)} V · ${s.spread_mv ? `${s.spread_mv} mV` : "–"}` })}`;
+    }
+    return `${text} ${u.now === null ? t("uart1.ccl-now-unknown") : t("uart1.ccl-now", { now: u.now })}`;
   }
   // the same texts on both ports
   const sw = switchError(e);

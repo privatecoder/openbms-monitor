@@ -539,3 +539,81 @@ describe("EXT — CCL decrease step (master)", () => {
     expect(state("params.section", { section: "hs", writes: { ccl: true } })).toBe("locked:lock.writeRunning");
   });
 });
+
+describe("EXT — full detection (per pack)", () => {
+  const live: Partial<UiFacts> = { source: "bus", bus: "can", connected: true, offered: true };
+  it("the section: a direct connection (either bus) where this pack reports bit 6; the preview too", () => {
+    expect(state("fd.section", live)).toBe("open");
+    expect(state("fd.section", { ...live, bus: "pack" })).toBe("open");
+    expect(state("fd.section", { ...live, offered: false })).toBe("hidden");
+    expect(state("fd.section", { ...live, source: "mqtt" })).toBe("hidden");
+    expect(state("fd.section", { ...live, connected: false })).toBe("hidden");
+    expect(state("fd.section", { ...live, bus: null })).toBe("hidden");
+    expect(state("fd.section", { source: null, demo: true, offered: true })).toBe("open");
+    expect(state("fd.section", { source: null, demo: true, offered: false })).toBe("hidden");
+  });
+  it("the note: a pack whose capabilities are known without bit 6; nothing while they are not known", () => {
+    const known: Partial<UiFacts> = { ...live, offered: false, available: true };
+    expect(state("fd.note", known)).toBe("open");
+    expect(state("fd.note", { ...known, available: false })).toBe("hidden");
+    expect(state("fd.note", { ...known, offered: true })).toBe("hidden");
+    expect(state("fd.note", { ...known, connected: false })).toBe("hidden");
+    expect(state("fd.note", { source: null, demo: true, available: true, offered: false })).toBe("open");
+  });
+  it("check again: RS485-1/2 while the pack's capabilities are not known", () => {
+    const pack: Partial<UiFacts> = { source: "bus", bus: "pack", connected: true, available: false };
+    expect(state("fd.recheck", pack)).toBe("open");
+    expect(state("fd.recheck", { ...pack, busy: true })).toBe("locked:lock.busy");
+    expect(state("fd.recheck", { ...pack, available: true })).toBe("hidden");
+    expect(state("fd.recheck", { ...pack, bus: "can" })).toBe("hidden");
+    expect(state("fd.recheck", { ...pack, demo: true })).toBe("hidden");
+  });
+  it("read and edit: the read is free (also „Nur ansehen“), the controls need an installation", () => {
+    expect(state("fd.read", { ...live, chosen: null })).toBe("open");
+    expect(state("fd.read", { ...live, busy: true })).toBe("locked:lock.busy");
+    expect(state("fd.read", { ...live, held: true })).toBe("locked:lock.writeRunning");
+    expect(state("fd.edit", { chosen: null })).toBe("hidden");
+    expect(state("fd.edit", { chosen: "A" })).toBe("open");
+    expect(state("fd.edit", { chosen: null, demo: true })).toBe("open");
+    expect(state("fd.edit", { chosen: "A", busy: true })).toBe("locked:lock.busy");
+  });
+  it("the save: release before the OEM exemption, the limits only for Monitor and Active", () => {
+    const ok: Partial<UiFacts> = { ...live, available: true, target: true, ready: true, same: false, writeLocked: false, oem: false, invalid: false, unknownLimits: false };
+    expect(state("fd.save", ok)).toBe("open");
+    expect(state("fd.save", { ...ok, chosen: null })).toBe("locked:lock.fdViewOnly");
+    expect(state("fd.save", { ...ok, busy: true })).toBe("locked:lock.busy");
+    expect(state("fd.save", { ...ok, held: true })).toBe("locked:lock.writeRunning");
+    expect(state("fd.save", { ...ok, available: false })).toBe("locked:lock.fdUnread");
+    expect(state("fd.save", { ...ok, target: false })).toBe("locked:lock.fdNoSerial");
+    expect(state("fd.save", { ...ok, writeLocked: true })).toBe("locked:lock.fdWriteLocked");
+    expect(state("fd.save", { ...ok, ready: false })).toBe("locked:lock.fdBadValue");
+    expect(state("fd.save", { ...ok, invalid: true })).toBe("locked:lock.fdInvalid");
+    expect(state("fd.save", { ...ok, unknownLimits: true })).toBe("locked:lock.fdNoLimits");
+    expect(state("fd.save", { ...ok, same: true })).toBe("locked:lock.fdSame");
+    // OEM: saved also with incompatible or unknown parameters, never past the CAN socket's release
+    const oem = { ...ok, oem: true, invalid: true, unknownLimits: true };
+    expect(state("fd.save", oem)).toBe("open");
+    expect(state("fd.save", { ...oem, writeLocked: true })).toBe("locked:lock.fdWriteLocked");
+    // the release not read yet (or RS485-1/2, where it does not gate): offered, the backend reads it fresh first
+    expect(state("fd.save", { ...ok, writeLocked: undefined })).toBe("open");
+    // the preview simulates the save
+    expect(state("fd.save", { ...ok, chosen: null, demo: true })).toBe("open");
+  });
+  it("over the feed: one line, nothing to read or save; the live panel the same", () => {
+    expect(state("fd.feed", { source: "mqtt", offered: true })).toBe("open");
+    expect(state("fd.feed", { source: "mqtt", offered: false })).toBe("hidden");
+    expect(state("fd.feed", { source: "bus", offered: true })).toBe("hidden");
+    expect(state("fdl.panel", { source: "mqtt", offered: true })).toBe("open");
+    expect(state("fdl.refresh", { source: "mqtt" })).toBe("hidden");
+    expect(state("fdl.panel", { source: "bus", connected: true, offered: true })).toBe("open");
+    expect(state("fdl.panel", { source: "bus", connected: true, offered: false })).toBe("hidden");
+    expect(state("fdl.panel", { source: "bus", connected: false, offered: true })).toBe("hidden");
+    expect(state("fdl.panel", { source: null, demo: true, offered: true })).toBe("open");
+    expect(state("fdl.refresh", { source: "bus", busy: true })).toBe("locked:lock.busy");
+  });
+  it("its write holds the other sections of the Parameters view, and they hold it", () => {
+    expect(state("params.section", { section: "fd", writes: { params: true } })).toBe("locked:lock.writeRunning");
+    expect(state("params.section", { section: "fd", writes: { fd: true } })).toBe("open");
+    expect(state("params.section", { section: "ccl", writes: { fd: true } })).toBe("locked:lock.writeRunning");
+  });
+});

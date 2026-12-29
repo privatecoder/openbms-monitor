@@ -1,7 +1,7 @@
 ---
 title: CCL-Abbaustufe (Master)
 short: Wie schnell der Master die Ladestrom-Grenze (CCL) der Bank absenkt: 1–20 A je Pack online und Aktualisierung (EMU1101-EXT Full ab 1.6.7). Eine eigene EXT-Einstellung, kein Parameter.
-related: topic.firmwareProfile, topic.patchGates, topic.params, topic.mqtt, topic.access
+related: topic.firmwareProfile, topic.patchGates, topic.params, topic.fullDetect, topic.mqtt, topic.access
 ---
 - **Was sie bewirkt:** Senkt der Master die Ladestrom-Grenze, die er für die ganze Bank anfordert (CCL), zieht er je abgeschlossener Aktualisierung „Packs online × Stufe“ Ampere ab, bis das Ziel erreicht ist; den letzten Rest setzt er genau aufs Ziel. Nach oben bleibt es bei 1 A je Pack online und Aktualisierung. Standard ist 1, das gewohnte Verhalten der Originalfirmware.
 - **Die Einheit:** A je Pack online je Aktualisierung, nicht A/s und keine Stromregelung einzelner Packs. Packs online zählt der Master selbst (er und seine erreichbaren Slaves, auch solche mit Warnung). Eine Aktualisierung folgt erst auf eine vollständige Abfragerunde des Masters; wie lange die dauert, hängt von der Zahl der Packs und der Firmware ab, eine feste Rate gibt es nicht. Beispiel: 12 Packs online, Stufe 10: 120 A weniger je Aktualisierung; von 1560 A auf 10 A sind das 13 Aktualisierungen, nicht garantiert 13 Sekunden. Mit Stufe 1 wären es 130.

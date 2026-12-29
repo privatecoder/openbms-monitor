@@ -12,7 +12,7 @@
 //! The catalog follows the firmware analysis (UART write matrix, 16.06.13 and the EMU1101-EXT builds). Its rows are data;
 //! `decide` evaluates one row for one pack's facts. Unknown stays unknown: a stored proof carries no image flags.
 
-use crate::maint::{MarkerWord, CAP_CALIBRATION, CAP_CCL_STEP, CAP_ENERGY, CAP_HISTORY, CAP_SOC_STORE, SUPPORTED_15, SUPPORTED_16};
+use crate::maint::{MarkerWord, CAP_CALIBRATION, CAP_CCL_STEP, CAP_ENERGY, CAP_FULL_DETECT, CAP_HISTORY, CAP_SOC_SNAPSHOT, CAP_SOC_STORE, SUPPORTED_15, SUPPORTED_16};
 use serde::Serialize;
 
 /// The patch line every supported build belongs to or follows (major, minor); which builds of it are supported decides
@@ -81,6 +81,11 @@ pub enum Action {
     /// the master's CCL decrease step (EXT, read-capability bit 4; a numeric setting outside the OEM block)
     ReadCclStep,
     WriteCclStep,
+    /// the live SOC snapshot of one pack (EXT, read-capability bit 5; read only)
+    ReadSocSnapshot,
+    /// the per-pack full detection (EXT, read-capability bit 6; each pack at its own address, never replicated)
+    ReadFullDetect,
+    WriteFullDetect,
     MaintStatus,
     MaintStart,
     MaintStop,
@@ -91,12 +96,13 @@ pub enum Action {
 
 impl Action {
     /// In the order the UI lists them.
-    pub const ALL: [Action; 34] = [
+    pub const ALL: [Action; 37] = [
         Action::ReadTelemetry, Action::ReadStatus, Action::ReadInfo, Action::ReadParameters, Action::WriteParameters, Action::WriteName,
         Action::ReadSerials, Action::WriteSerials, Action::ReadClock, Action::SetClock, Action::PowerOnOff, Action::PackLockSet,
         Action::PackLockRelease, Action::Restart,
         Action::ForceHeater, Action::ClearHistory, Action::SetRemaining, Action::SetLearnedFull, Action::Calibrate, Action::SetCanProtocol,
-        Action::HardStop, Action::ReadHistory, Action::ReadIdentity, Action::ReadDiagnosis, Action::ReadCalibration, Action::ReadSocStore, Action::ReadCclStep, Action::WriteCclStep, Action::MaintStatus, Action::MaintStart, Action::MaintStop, Action::ReadSystem,
+        Action::HardStop, Action::ReadHistory, Action::ReadIdentity, Action::ReadDiagnosis, Action::ReadCalibration, Action::ReadSocStore, Action::ReadCclStep, Action::WriteCclStep,
+        Action::ReadSocSnapshot, Action::ReadFullDetect, Action::WriteFullDetect, Action::MaintStatus, Action::MaintStart, Action::MaintStop, Action::ReadSystem,
         Action::DisplayTunnel, Action::Flash,
     ];
 
@@ -106,7 +112,7 @@ impl Action {
             self,
             Action::ReadTelemetry | Action::ReadStatus | Action::ReadInfo | Action::ReadParameters | Action::ReadSerials | Action::ReadClock
                 | Action::ReadHistory | Action::ReadIdentity | Action::ReadDiagnosis | Action::ReadCalibration | Action::ReadSocStore
-                | Action::ReadCclStep | Action::MaintStatus | Action::ReadSystem
+                | Action::ReadCclStep | Action::ReadSocSnapshot | Action::ReadFullDetect | Action::MaintStatus | Action::ReadSystem
         )
     }
 
@@ -152,14 +158,23 @@ pub const FLAG_CHECKPOINT: u8 = 6;
 /// The hard stop at a recharge pause chosen by Group0 bits 6/7 (Full)
 pub const FLAG_HARD_STOP: u8 = 7;
 
-/// The first supported build that carries each image flag, for the matrix's „ab EMU1101-EXT …“.
-pub const FLAG_SINCE: [(u8, [u8; 3]); 7] = [
-    (FLAG_POWER, SUPPORTED_15), (FLAG_UART0, SUPPORTED_15), (FLAG_DIAGNOSIS, SUPPORTED_15), (FLAG_POSITIVE, SUPPORTED_15),
-    (FLAG_CUTOFF, SUPPORTED_16), (FLAG_CHECKPOINT, SUPPORTED_16), (FLAG_HARD_STOP, SUPPORTED_16),
+/// Every supported line from its first build, and the Full line only.
+const BOTH_LINES: &[[u8; 3]] = &[SUPPORTED_15, SUPPORTED_16];
+const FULL_LINE: &[[u8; 3]] = &[SUPPORTED_16];
+
+/// The first build of each line (Light 1.5, Full 1.6) that carries each image flag, for the matrix's „ab EMU1101-EXT
+/// …“; a line without an entry never has the flag.
+pub const FLAG_SINCE: [(u8, &[[u8; 3]]); 7] = [
+    (FLAG_POWER, BOTH_LINES), (FLAG_UART0, BOTH_LINES), (FLAG_DIAGNOSIS, BOTH_LINES), (FLAG_POSITIVE, BOTH_LINES),
+    (FLAG_CUTOFF, FULL_LINE), (FLAG_CHECKPOINT, FULL_LINE), (FLAG_HARD_STOP, FULL_LINE),
 ];
 
-/// The first supported build that carries each read-capability bit (format 5), for the matrix's „ab EMU1101-EXT …“.
-pub const CAP_SINCE: [(u8, [u8; 3]); 5] = [(CAP_HISTORY, [1, 5, 4]), (CAP_CALIBRATION, [1, 5, 4]), (CAP_SOC_STORE, [1, 5, 4]), (CAP_ENERGY, [1, 5, 4]), (CAP_CCL_STEP, [1, 6, 7])];
+/// The first build of each line that carries each read-capability bit (format 5), per line: the snapshot (bit 5)
+/// starts at Light 1.5.7 and Full 1.6.8, so Full 1.6.4–1.6.7 lack it although they follow Light 1.5.4.
+pub const CAP_SINCE: [(u8, &[[u8; 3]]); 7] = [
+    (CAP_HISTORY, BOTH_LINES), (CAP_CALIBRATION, BOTH_LINES), (CAP_SOC_STORE, BOTH_LINES), (CAP_ENERGY, BOTH_LINES),
+    (CAP_CCL_STEP, &[[1, 6, 7]]), (CAP_SOC_SNAPSHOT, &[[1, 5, 7], [1, 6, 8]]), (CAP_FULL_DETECT, &[[1, 6, 8]]),
+];
 
 /// Whether an image flag byte announces the positive Group0 bits 3/4 (None: not known, read as not).
 pub fn positive_of(flags: Option<u8>) -> bool {
@@ -264,6 +279,10 @@ const CAP_CALIBRATION_FW: &[Firmware] = &[Firmware::ReadCap { mask: 1 << CAP_CAL
 const CAP_SOC_FW: &[Firmware] = &[Firmware::ReadCap { mask: (1 << CAP_SOC_STORE) | (1 << CAP_ENERGY) }];
 /// capability bit 4 (Full 1.6.7): the CCL decrease step 64/07–08
 const CAP_CCL_FW: &[Firmware] = &[Firmware::ReadCap { mask: 1 << CAP_CCL_STEP }];
+/// capability bit 5 (Light 1.5.7, Full 1.6.8): the live SOC snapshot 64/09
+const CAP_SNAPSHOT_FW: &[Firmware] = &[Firmware::ReadCap { mask: 1 << CAP_SOC_SNAPSHOT }];
+/// capability bit 6 (Full 1.6.8): the per-pack full detection 64/0A–0B
+const CAP_FULL_DETECT_FW: &[Firmware] = &[Firmware::ReadCap { mask: 1 << CAP_FULL_DETECT }];
 const CUTOFF_POWER: &[Firmware] = &[Firmware::PatchFrom { version: CUTOFF_MIN }, Firmware::ImageFlag { bit: FLAG_CUTOFF }, Firmware::ImageFlag { bit: FLAG_POWER }];
 
 const QUIET: &[Need] = &[Need::QuietBus];
@@ -343,6 +362,14 @@ pub const ROUTES: &[Route] = &[
     r(A::ReadCclStep, U1, "ASCII 64/07", CAP_CCL_FW, &[], true),
     r(A::WriteCclStep, U0, "ASCII 64/08", CAP_CCL_FW, QUIET, true),
     r(A::WriteCclStep, U1, "ASCII 64/08", CAP_CCL_FW, WRITE_RELEASE, true),
+    // each pack at its own address and for itself (no master rule, the master does not forward): the snapshot and the
+    // full detection; reads need no Group0 bit, the CAN socket's write Group0 bit 0 (checked before the setting)
+    r(A::ReadSocSnapshot, U0, "ASCII 64/09", CAP_SNAPSHOT_FW, QUIET, true),
+    r(A::ReadSocSnapshot, U1, "ASCII 64/09", CAP_SNAPSHOT_FW, &[], true),
+    r(A::ReadFullDetect, U0, "ASCII 64/0A", CAP_FULL_DETECT_FW, QUIET, true),
+    r(A::ReadFullDetect, U1, "ASCII 64/0A", CAP_FULL_DETECT_FW, &[], true),
+    r(A::WriteFullDetect, U0, "ASCII 64/0B", CAP_FULL_DETECT_FW, QUIET, true),
+    r(A::WriteFullDetect, U1, "ASCII 64/0B", CAP_FULL_DETECT_FW, WRITE_RELEASE, true),
     r(A::MaintStatus, U0, "ASCII 64/02", UART0_EXT, QUIET, true),
     r(A::MaintStatus, U1, "ASCII 64/02", EXT, MASTER, true),
     r(A::MaintStart, U1, "ASCII 64/01", EXT, START, true),
@@ -692,7 +719,7 @@ mod tests {
                 patch: [Patch::Unknown, Patch::None, Patch::Version([1, 4]), Patch::Version([1, 5]), Patch::Version([1, 6]), Patch::Version([1, 7])][i % 6],
                 flags: [None, Some(0x00), Some(0x02), Some(0x06), Some(0x0E), Some(0x3A), Some(0xFE)][(i / 6) % 7],
                 // flags 3A with caps 000F, FE with 001F, and the reverse pairings (caps without flags, flags without caps)
-                caps: [None, Some(0x0000), Some(0x000F), Some(0x0001), Some(0x0008), Some(0x001F)][(i / 3) % 6],
+                caps: [None, Some(0x0000), Some(0x000F), Some(0x0001), Some(0x0008), Some(0x001F), Some(0x002F), Some(0x007F)][(i / 3) % 8],
                 group0: [None, Some(0x00), Some(0xFF), Some(0xF7), Some(0xEF), Some(0xDA)][(i * 7) % 6],
                 group7: [None, Some(0x00), Some(0x08), Some(0x18), Some(0x38)][(i * 5) % 5],
                 address: [0, 3][(i / 2) % 2],
@@ -732,9 +759,9 @@ mod tests {
                 serde_json::json!({ "key": key, "unit": unit, "scale": scale, "offset": offset, "signed": raw.signed(), "bytes": if i < crate::params::FIRST_U8 { 2 } else { 1 } })
             }).collect::<Vec<_>>(),
             "lines": { "1.5": SUPPORTED_15, "1.6": SUPPORTED_16 },
-            "flag_since": FLAG_SINCE.iter().map(|(bit, v)| (bit.to_string(), *v)).collect::<std::collections::BTreeMap<_, _>>(),
-            "cap_since": CAP_SINCE.iter().map(|(bit, v)| (bit.to_string(), *v)).collect::<std::collections::BTreeMap<_, _>>(),
-            "caps": { "history": CAP_HISTORY, "calibration": CAP_CALIBRATION, "soc_store": CAP_SOC_STORE, "energy": CAP_ENERGY, "ccl_step": CAP_CCL_STEP },
+            "flag_since": FLAG_SINCE.iter().map(|(bit, v)| (bit.to_string(), v.to_vec())).collect::<std::collections::BTreeMap<_, _>>(),
+            "cap_since": CAP_SINCE.iter().map(|(bit, v)| (bit.to_string(), v.to_vec())).collect::<std::collections::BTreeMap<_, _>>(),
+            "caps": { "history": CAP_HISTORY, "calibration": CAP_CALIBRATION, "soc_store": CAP_SOC_STORE, "energy": CAP_ENERGY, "ccl_step": CAP_CCL_STEP, "soc_snapshot": CAP_SOC_SNAPSHOT, "full_detect": CAP_FULL_DETECT },
             "ext_min": EXT_MIN,
             "cutoff_min": CUTOFF_MIN,
             "bits": {
@@ -813,6 +840,59 @@ mod tests {
         assert!(!ready(A::WriteCclStep, U0, &view));
         // every pack answers at its own address: no master-only condition in the firmware's way
         assert!(routes(A::WriteCclStep).chain(routes(A::ReadCclStep)).all(|r| !r.needs.contains(&Need::MasterOnly)));
+    }
+
+    #[test]
+    fn the_full_detection_follows_bits_5_and_6_and_its_write_bit_0() {
+        let f = |caps: Option<u16>, group0: Option<u8>| Facts {
+            patch: Patch::Version([1, 6]), flags: Some(0xFE), caps, group0, group7: None, address: 3, installation: true, marker: None, base: None, slaves: None,
+        };
+        // the snapshot with bit 5 (Light 1.5.7 002F, Full 1.6.8 007F), not with Full 1.6.7 (001F); unknown without the mask
+        assert!(ready(A::ReadSocSnapshot, U1, &f(Some(0x002F), None)) && ready(A::ReadSocSnapshot, U1, &f(Some(0x007F), None)));
+        assert_eq!(decide(route(A::ReadSocSnapshot, U1).unwrap(), &f(Some(0x001F), None)).state, State::Blocked);
+        assert_eq!(decide(route(A::ReadSocSnapshot, U1).unwrap(), &f(None, None)).state, State::Unknown);
+        // the setting with bit 6 only
+        assert_eq!(decide(route(A::ReadFullDetect, U1).unwrap(), &f(Some(0x002F), None)).state, State::Blocked);
+        assert!(ready(A::ReadFullDetect, U1, &f(Some(0x007F), None)));
+        // the CAN socket's write needs Group0 bit 0; RS485-1/2 only the quiet bus (a note)
+        assert!(ready(A::WriteFullDetect, U1, &f(Some(0x007F), Some(0x01))));
+        let locked = decide(route(A::WriteFullDetect, U1).unwrap(), &f(Some(0x007F), Some(0xFE)));
+        assert_eq!((locked.state, locked.reasons), (State::Blocked, vec![Reason::Bit { group: 0, bit: G0_WRITE, want: true, known: Some(false) }]));
+        assert_eq!(decide(route(A::WriteFullDetect, U1).unwrap(), &f(Some(0x007F), None)).state, State::Unknown);
+        let u0 = decide(route(A::WriteFullDetect, U0).unwrap(), &f(Some(0x007F), Some(0xFE)));
+        assert_eq!((u0.state, u0.reasons), (State::Ready, vec![Reason::QuietBus]));
+        assert_eq!(decide(route(A::WriteFullDetect, U0).unwrap(), &f(Some(0x002F), Some(0xFF))).state, State::Blocked);
+        // „Nur ansehen“ reads, never writes
+        let view = Facts { installation: false, ..f(Some(0x007F), Some(0xFF)) };
+        assert!(ready(A::ReadSocSnapshot, U1, &view) && ready(A::ReadFullDetect, U0, &view));
+        assert!(!ready(A::WriteFullDetect, U1, &view) && !ready(A::WriteFullDetect, U0, &view));
+        assert!(!A::ReadSocSnapshot.writes() && !A::ReadFullDetect.writes() && A::WriteFullDetect.writes() && A::WriteFullDetect.needs_installation());
+        // both ports, every pack at its own address, the RS485-1/2 ways with the quiet bus
+        for a in [A::ReadSocSnapshot, A::ReadFullDetect, A::WriteFullDetect] {
+            let ways: Vec<_> = routes(a).map(|r| (r.channel, r.implemented)).collect();
+            assert_eq!(ways, vec![(U0, true), (U1, true)], "{a:?}");
+            assert!(routes(a).all(|r| !r.needs.contains(&Need::MasterOnly)), "{a:?}");
+            assert_eq!(route(a, U0).unwrap().needs, QUIET, "{a:?}");
+        }
+        assert!(ready(A::ReadFullDetect, U1, &Facts { address: 0, ..f(Some(0x007F), None) }));
+        // the CCL step keeps its own bit: a 1.6.8 mask has both, a Light 1.5.7 neither the CCL step nor the setting
+        assert!(ready(A::ReadCclStep, U1, &f(Some(0x007F), None)));
+        assert_eq!(decide(route(A::ReadCclStep, U1).unwrap(), &f(Some(0x002F), None)).state, State::Blocked);
+    }
+
+    #[test]
+    fn the_first_builds_are_named_per_line() {
+        let since = |bit: u8| CAP_SINCE.iter().find(|(b, _)| *b == bit).unwrap().1;
+        assert_eq!(since(CAP_HISTORY), &[[1, 5, 4], [1, 6, 4]]);
+        assert_eq!(since(CAP_CCL_STEP), &[[1, 6, 7]]);
+        assert_eq!(since(CAP_SOC_SNAPSHOT), &[[1, 5, 7], [1, 6, 8]]);
+        assert_eq!(since(CAP_FULL_DETECT), &[[1, 6, 8]]);
+        // every bit of a mask the app decodes has an entry
+        for bit in 0..7 {
+            assert!(CAP_SINCE.iter().any(|(b, _)| *b == bit), "{bit}");
+        }
+        let flag = |bit: u8| FLAG_SINCE.iter().find(|(b, _)| *b == bit).unwrap().1;
+        assert_eq!((flag(FLAG_POWER), flag(FLAG_HARD_STOP)), (BOTH_LINES, FULL_LINE));
     }
 
     #[test]

@@ -226,28 +226,43 @@ pub struct ExtInfo {
     /// the Group0 bits 3/4 enable at 1; format 5: bit 5 the 64/04 diagnosis, bit 6 the SOC checkpoint before a planned
     /// restart, bit 7 the configurable hard stop; read through the methods below)
     pub reserved_flags: u8,
-    /// format 5: the read-capability mask (bit n = `CAP_*`), only known bits (`CAPS_KNOWN`); 0 with format 3
+    /// format 5: the read-capability mask (bit n = `CAP_*`), only known bits in a consistent combination
+    /// (`caps_consistent`); 0 with format 3
     pub read_caps: u16,
 }
 
 /// Capability bits of the format-5 mask: the history 0x4B over the CAN socket, the calibration pages 64/05, the
-/// stored SOC records in 64/06, the full-width live energy counters in 64/06, and (Full 1.6.7) the configurable CCL
-/// decrease step 64/07–08 (`ccl`).
+/// stored SOC records in 64/06, the full-width live energy counters in 64/06, (Full 1.6.7) the configurable CCL
+/// decrease step 64/07–08 (`ccl`), (Light 1.5.7, Full 1.6.8) the live SOC snapshot 64/09 (`soc_snapshot`) and (Full
+/// 1.6.8) the per-pack full detection 64/0A–0B (`full_detect`).
 pub const CAP_HISTORY: u8 = 0;
 pub const CAP_CALIBRATION: u8 = 1;
 pub const CAP_SOC_STORE: u8 = 2;
 pub const CAP_ENERGY: u8 = 3;
 pub const CAP_CCL_STEP: u8 = 4;
+pub const CAP_SOC_SNAPSHOT: u8 = 5;
+pub const CAP_FULL_DETECT: u8 = 6;
 /// The bits this app knows; a mask with any other bit is a format it does not know (never guessed).
-pub const CAPS_KNOWN: u16 = 0x001F;
+pub const CAPS_KNOWN: u16 = 0x007F;
+/// The four reads (bits 0–3) every build with the snapshot carries.
+const CAPS_READS: u16 = 0x000F;
+
+/// A mask the app decodes (the rule of the firmware project's reference client): only known bits, the snapshot (bit 5)
+/// only with the four reads, the full detection (bit 6) only with every known bit. Anything else is an identity it
+/// does not know.
+pub fn caps_consistent(caps: u16) -> bool {
+    caps & !CAPS_KNOWN == 0
+        && (caps & (1 << CAP_SOC_SNAPSHOT) == 0 || caps & CAPS_READS == CAPS_READS)
+        && (caps & (1 << CAP_FULL_DETECT) == 0 || caps == CAPS_KNOWN)
+}
 
 /// What an RTN 00 answer to `0x64 INFO=03` is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InfoAnswer {
     /// the 21-byte `EXT05` identity (TEMP(maint-1.6): or the 18-byte `MNT` format 3)
     Known(ExtInfo),
-    /// `EXT` (or `MNT`) with another format or length, or a mask with unknown bits: a patch the app does not know, never
-    /// decoded
+    /// `EXT` (or `MNT`) with another format or length, or a mask with unknown bits or an inconsistent combination: a
+    /// patch the app does not know, never decoded
     OtherFormat,
     /// no `EXT` or `MNT` signature: not an identity
     Broken,
@@ -312,7 +327,7 @@ impl ExtInfo {
         };
         let (rev, id) = if ext { (info[9], 10) } else { (0, 9) };
         let read_caps = if ext { u16::from_be_bytes([info[19], info[20]]) } else { 0 };
-        if read_caps & !CAPS_KNOWN != 0 {
+        if !caps_consistent(read_caps) {
             return InfoAnswer::OtherFormat;
         }
         let flags = info[id + 8];
@@ -435,6 +450,9 @@ mod tests {
     const LIGHT_156: &str = "4558540510060D010506FE7CBA82F861F3373A000F";
     const FULL_166: &str = "4558540510060D0106062508B93F45C29F31FE000F";
     const FULL_167: &str = "4558540510060D010607F445666C205184A8FE001F";
+    /// Light 1.5.7 (the live SOC snapshot, mask 002F) and Full 1.6.8 (snapshot and full detection, mask 007F)
+    const LIGHT_157: &str = "4558540510060D010507B0B2891622F8DB393A002F";
+    const FULL_168: &str = "4558540510060D010608DFEC541BB319D039FE007F";
     /// TEMP(maint-1.6): the first MAINT 1.6, MNT format 3
     const TEMP_16: &str = "4D4E540310060D010618DAF61D8A93671D06";
 
@@ -492,8 +510,8 @@ mod tests {
         c[20] = 0x1F;
         let ccl = ExtInfo::parse(&c).unwrap();
         assert!(ccl.cap(CAP_CCL_STEP) && !b_ccl(&hex(FULL_165)));
-        // an unknown bit: a format the app does not know, never partly read
-        for (at, v) in [(20, 0x3F), (20, 0x2F), (19, 0x80), (19, 0x01)] {
+        // an unknown bit or an inconsistent combination: a format the app does not know, never partly read
+        for (at, v) in [(20, 0x80), (20, 0xFF), (19, 0x80), (19, 0x01), (20, 0x20), (20, 0x21), (20, 0x5F), (20, 0x6F)] {
             let mut u = hex(FULL_165);
             u[at] = v;
             assert_eq!(ExtInfo::classify(&u), InfoAnswer::OtherFormat);
@@ -523,6 +541,49 @@ mod tests {
         let mut v = hex(FULL_167);
         v[20] = 0x0F;
         assert!(!b_ccl(&v));
+        for info in [LIGHT_156, FULL_166, FULL_167] {
+            let i = ExtInfo::parse(&hex(info)).unwrap();
+            assert!(!i.cap(CAP_SOC_SNAPSHOT) && !i.cap(CAP_FULL_DETECT));
+        }
+    }
+
+    #[test]
+    fn light_1_5_7_and_full_1_6_8_report_the_snapshot_and_the_full_detection() {
+        for (info, name, build, caps, flags, snapshot, policy, ccl) in [
+            (LIGHT_157, "EMU1101-EXT Light 1.5.7", "b0b2891622f8db39", 0x002F, 0x3A, true, false, false),
+            (FULL_168, "EMU1101-EXT Full 1.6.8", "dfec541bb319d039", 0x007F, 0xFE, true, true, true),
+        ] {
+            let i = ExtInfo::parse(&hex(info)).unwrap();
+            assert_eq!((i.version(), i.build_id_hex(), i.read_caps, i.image_flags(), i.supported()), (name.to_string(), build.to_string(), caps, flags, true));
+            assert_eq!((i.cap(CAP_SOC_SNAPSHOT), i.cap(CAP_FULL_DETECT), i.cap(CAP_CCL_STEP)), (snapshot, policy, ccl), "{name}");
+            assert!([CAP_HISTORY, CAP_CALIBRATION, CAP_SOC_STORE, CAP_ENERGY].iter().all(|&c| i.cap(c)), "{name}");
+        }
+        // the version alone gives nothing: a 1.6.8 identity with mask 003F has the snapshot only, with 001F neither
+        let mut v = hex(FULL_168);
+        v[20] = 0x3F;
+        let i = ExtInfo::parse(&v).unwrap();
+        assert!(i.cap(CAP_SOC_SNAPSHOT) && !i.cap(CAP_FULL_DETECT));
+        v[20] = 0x1F;
+        let i = ExtInfo::parse(&v).unwrap();
+        assert!(!i.cap(CAP_SOC_SNAPSHOT) && !i.cap(CAP_FULL_DETECT));
+        // an unknown later version with the full mask is decoded and supported (the support boundary is unchanged)
+        let mut later = hex(FULL_168);
+        later[9] = 9;
+        let i = ExtInfo::parse(&later).unwrap();
+        assert_eq!((i.version(), i.supported(), i.cap(CAP_FULL_DETECT)), ("EMU1101-EXT Full 1.6.9".to_string(), true, true));
+    }
+
+    #[test]
+    fn the_capability_combinations_follow_the_reference_client() {
+        for ok in [0x0000, 0x000F, 0x0010, 0x001F, 0x002F, 0x003F, 0x007F, 0x0005] {
+            assert!(caps_consistent(ok), "{ok:04X}");
+        }
+        for bad in [0x0020, 0x0030, 0x002E, 0x005F, 0x006F, 0x0040, 0x0080, 0x00FF, 0x017F, 0x8000] {
+            assert!(!caps_consistent(bad), "{bad:04X}");
+            let mut u = hex(FULL_168);
+            u[19..21].copy_from_slice(&u16::to_be_bytes(bad));
+            assert_eq!(ExtInfo::classify(&u), InfoAnswer::OtherFormat, "{bad:04X}");
+        }
     }
 
     #[test]

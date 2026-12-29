@@ -18,5 +18,5 @@ related: topic.params, topic.remoteDiagnosis, topic.access, alarm.ev8.b2, alarm.
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
   - UART2 · display/Bluetooth: the original firmware is enough; Group7.bit3 (display port on) = 1; only the board at the display port; the app does not use this way.
 - **Read calibration**
-  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 with read capability calibration pages (bit 1 of the firmware identity); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with read capability calibration pages (bit 1 of the firmware identity).
+  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability calibration pages (bit 1 of the firmware identity); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability calibration pages (bit 1 of the firmware identity).

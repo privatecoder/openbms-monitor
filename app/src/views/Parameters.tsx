@@ -37,6 +37,8 @@ import { usePackProbes } from "../packProbes";
 import { channelOf, controlHint, controlMode, controlOffers, packCutoff, packFirmware, powerLocked } from "../power";
 import { accessHint, factsOf, EXT_MIN, offerable, positiveBuild } from "../access";
 import { MasterHead, PackPicker, PackScope, StatusLine } from "../components/Section";
+import { FullDetectFeedLine, FullDetectSection } from "../components/FullDetectSection";
+import { fdRevision } from "../fullDetect";
 import { cellName, config } from "./CellAssign";
 import { confirmIdentity } from "../identity";
 
@@ -132,8 +134,17 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   const [gone, setGone] = useState<{ address: number; board: number; at: number | null; gen: number; armed: boolean } | null>(null);
   // one write at a time; the pack picker stays put while one runs, so no answer lands on another pack
   // `multi`: a parameter write to several packs, from its confirmation to its last pack (also while it waits)
-  const [writing, setWriting] = useState({ clock: false, can: false, cal: false, params: false, serial: false, name: false, ctl: false, marker: false, multi: false, hs: false, ccl: false });
+  const [writing, setWriting] = useState({ clock: false, can: false, cal: false, params: false, serial: false, name: false, ctl: false, marker: false, multi: false, hs: false, ccl: false, fd: false });
   const busyFor = (k: keyof typeof writing) => (b: boolean) => setWriting((w) => (w[k] === b ? w : { ...w, [k]: b }));
+  // every end of another write (confirmed or not): the full detection's limits, release and effective state may have
+  // changed with it, so its section reads again (its own save reads back by itself)
+  const [writeEnds, setWriteEnds] = useState(0);
+  const running = useRef(0);
+  useEffect(() => {
+    const n = Object.entries(writing).filter(([k, v]) => v && k !== "fd").length;
+    if (n < running.current) setWriteEnds((x) => x + 1);
+    running.current = n;
+  }, [writing]);
 
   // one pack column is edited at a time; its write runs under the same lock as the other writes
   const [edit, setEdit] = useState<Edit | null>(null);
@@ -766,6 +777,11 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         <CanProtocolLine address={chosen} usable={offers("set-can-protocol")} locked={section("can")} onBusy={busyFor("can")} linkKey={link} />
         {!negative && <HardStopLine address={chosen} read={chosen !== null ? targetRead(chosen) : undefined} known={chosen !== null ? flagsOf(chosen) : undefined}
           connected={connected && !isDemo} installation={installation?.id ?? null} linkKey={link} locked={section("hs")} onBusy={busyFor("hs")} write={writeHardStop} />}
+        {/* this pack's own full detection (each pack for itself, never the master's for all) */}
+        {(!negative || isDemo) && <FullDetectSection address={chosen} known={chosen !== null ? capsOf(chosen) : undefined} connected={connected && !isDemo} bus={bus}
+          installation={installation?.id ?? null} linkKey={link} revision={fdRevision(chosen !== null ? targetRead(chosen) : undefined, writeEnds)}
+          locked={section("fd")} onBusy={busyFor("fd")} />}
+        <FullDetectFeedLine address={chosen} />
         {!negative && <DiagnosisLine address={chosen} known={chosen !== null ? flagsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
         {!negative && <RemoteDiagnosis address={chosen} known={chosen !== null ? capsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
         <SerialLine address={chosen} usable={offers("write-serials")} locked={section("serial")} onBusy={busyFor("serial")} linkKey={link} />

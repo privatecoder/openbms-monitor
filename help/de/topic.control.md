@@ -8,10 +8,10 @@ related: topic.params, topic.bmsHistory, topic.access, alarm.ev6.b3, status.mosf
 - **Master:** Ein Master mit eingestellten Slaves (DIP 5–8 nicht 0) fragt seine Slaves ab und nimmt über den RS485-1/2-Bus keine Befehle an. Er muss erst angehalten werden (Wartungsstopp) oder DIP 5–8 auf OFF stehen, wie beim Schreiben der Parameter.
 - **Neustart**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
 - **Ein/Aus**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
 - **Packsperre setzen (gezieltes Aus)**
   - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.4 mit Packsperre (Imageflag Bit 2); Freigabe in Group0.Bit4 (erweitertes Aus), Wert je Build (siehe Funktionsschalter 0); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.4 mit Packsperre (Imageflag Bit 2) und Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit4 (erweitertes Aus), Wert je Build (siehe Funktionsschalter 0); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).

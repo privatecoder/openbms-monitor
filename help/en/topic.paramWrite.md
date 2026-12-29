@@ -14,7 +14,7 @@ related: topic.params, topic.paramCheck, topic.switches, topic.firmware, topic.a
 - **Via the CAN socket (patched firmware):** before every write the app reads the target's BMS serial number via the CAN socket and writes only when everything fits: the same board as when the column was read, listed in this installation at exactly this address, unique (not empty, not the placeholder, no unusual characters) and listed at no other address. Otherwise the bar names the reason and nothing is written. A board whose identity was stored before this check is taken over once in the sidebar. If the same board is still listed at an old address, the app sorts it out itself when another board answers there; if no checkable board answers there, mark the old entry as no longer present explicitly. Which write goes over which bus follows right below this point; clock, restart and on/off under Control.
 - **Write parameters and switches**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4; Group0.bit0 (UART1 write release) = 1.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; Group0.bit0 (UART1 write release) = 1.
   - UART2 · display/Bluetooth: the original firmware is enough; Group7.bit3 (display port on) = 1; only the board at the display port; the app does not use this way.
 - **Change device name**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.

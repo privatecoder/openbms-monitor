@@ -23,6 +23,8 @@ import { balancingBlocks, bmsBalancing, bmsWhy, extNow, type BmsBalancing, type 
 import { CellAnalysisPanel } from "./CellAnalysis";
 import { useConfirmedIdentity } from "../identity";
 import { DatasheetPanel } from "./DatasheetPanel";
+import { FullDetectLive } from "../components/FullDetectLive";
+import { packFirmware } from "../power";
 
 export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEntry; bus: Bus | null; multi: boolean; onBack: () => void; scope: string | null; packs: Record<number, PackEntry> }) {
   const { t, i18n } = useTranslation();
@@ -78,6 +80,9 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
   // the full version from 64/03 on this connection: the master's profile, a slave's own proven answer
   const proven = canMaster ? (profile.master.kind === "patched" ? profile.master.listed ?? profile.master.version : null) : own ? own.listed ?? own.version : null;
   const firmware = firmwareText(p.device?.firmware_version, proven);
+  // the live diagnosis by this connection's own proof of this pack (a probe of an earlier link never counts)
+  const fw = packFirmware(p.address, profile, probe);
+  const liveCaps = fw.patch.kind === "none" ? 0 : fw.caps;
   const askBinary = () => api.serialNumbers(p.address, true).then(setAsked, (e) => setAsked({ error: errorText(e, t) }));
 
   return (
@@ -183,6 +188,9 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
               </div>
             </Panel>
           </div>
+
+          {/* the full detection's live values of this pack (its own 64/03 capability bit 5) */}
+          <FullDetectLive address={p.address} known={liveCaps} />
 
           <CellAnalysisPanel pack={p.address} scope={scope} />
 

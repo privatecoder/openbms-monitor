@@ -18,5 +18,5 @@ related: topic.params, topic.remoteDiagnosis, topic.access, alarm.ev8.b2, alarm.
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
   - UART2 · Display/Bluetooth: Originalfirmware genügt; Group7.Bit3 (Displayport aktiv) = 1; nur die Platine am Displayport; die App nutzt diesen Weg nicht.
 - **Kalibrierung lesen**
-  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung).
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung).

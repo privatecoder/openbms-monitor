@@ -26,29 +26,29 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART1 · CAN-Buchse: Originalfirmware genügt.
 - **Parameter lesen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4.
   - UART2 · Display/Bluetooth: Originalfirmware genügt; Group7.Bit3 (Displayport aktiv) = 1; nur die Platine am Displayport; die App nutzt diesen Weg nicht.
 - **Parameter und Schalter schreiben**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4; Group0.Bit0 (UART1-Schreibfreigabe) = 1.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; Group0.Bit0 (UART1-Schreibfreigabe) = 1.
   - UART2 · Display/Bluetooth: Originalfirmware genügt; Group7.Bit3 (Displayport aktiv) = 1; nur die Platine am Displayport; die App nutzt diesen Weg nicht.
 - **Gerätename ändern**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
 - **Seriennummern lesen**
   - UART0 · RS485-1/2: Originalfirmware genügt; liefert Batterie- und BMS-Seriennummer, je bis 30 Zeichen; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4; liefert Batterie- und BMS-Seriennummer, je bis 30 Zeichen.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; liefert Batterie- und BMS-Seriennummer, je bis 30 Zeichen.
   - UART1 · CAN-Buchse: Originalfirmware ab 16.06.11; nur am Master, Adresse 0; liefert nur die Batterie-Seriennummer (String 1), die ersten 22 Zeichen.
 - **Seriennummern schreiben**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
 - **Uhr lesen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1).
 - **Uhr stellen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
 - **Ein/Aus**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
 - **Packsperre setzen (gezieltes Aus)**
   - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.4 mit Packsperre (Imageflag Bit 2); Freigabe in Group0.Bit4 (erweitertes Aus), Wert je Build (siehe Funktionsschalter 0); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.4 mit Packsperre (Imageflag Bit 2) und Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit4 (erweitertes Aus), Wert je Build (siehe Funktionsschalter 0); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
@@ -57,7 +57,7 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.4 mit Packsperre (Imageflag Bit 2) und Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
 - **Neustart**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
 - **Heizung erzwingen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
 - **Historie und Zähler löschen**
@@ -77,33 +77,42 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART2 · Display/Bluetooth: EMU1101-EXT ab Full 1.6.4 mit Hard-Stop-Auswahl (Imageflag Bit 7); Group7.Bit3 (Displayport aktiv) = 1; nur die Platine am Displayport; die App nutzt diesen Weg nicht.
 - **Interne Historie lesen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit Historie (Bit 0 der Firmwarekennung).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit Historie (Bit 0 der Firmwarekennung).
 - **Firmwarekennung abfragen**
-  - UART0 · RS485-1/2: Erkennungsabfrage; eine Kennung meldet nur Patch-Firmware; EMU1101-EXT ab Light 1.5.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART0 · RS485-1/2: Erkennungsabfrage; eine Kennung meldet nur Patch-Firmware; EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: Erkennungsabfrage; eine Kennung meldet nur Patch-Firmware.
 - **Speicherdiagnose lesen**
-  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 mit Speicherdiagnose (Imageflag Bit 5); Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Speicherdiagnose (Imageflag Bit 5).
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Speicherdiagnose (Imageflag Bit 5); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Speicherdiagnose (Imageflag Bit 5).
 - **Kalibrierung lesen**
-  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung).
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit Kalibrierseiten (Bit 1 der Firmwarekennung).
 - **Gespeicherten Stand und Energiezähler lesen**
-  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit gespeicherter Stand oder Energiezähler (Bit 2 oder 3 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit gespeicherter Stand oder Energiezähler (Bit 2 oder 3 der Firmwarekennung).
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit gespeicherter Stand oder Energiezähler (Bit 2 oder 3 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit gespeicherter Stand oder Energiezähler (Bit 2 oder 3 der Firmwarekennung).
 - **CCL-Abbaustufe des Masters lesen**
   - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.7 mit Fähigkeit CCL-Abbaustufe (Bit 4 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.7 mit Fähigkeit CCL-Abbaustufe (Bit 4 der Firmwarekennung).
 - **CCL-Abbaustufe des Masters speichern**
   - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.7 mit Fähigkeit CCL-Abbaustufe (Bit 4 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.7 mit Fähigkeit CCL-Abbaustufe (Bit 4 der Firmwarekennung); Group0.Bit0 (UART1-Schreibfreigabe) = 1.
+- **Live-SOC-Diagnose eines Packs lesen**
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.7 / Full 1.6.8 mit Lesefähigkeit Live-SOC-Snapshot (Bit 5 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.7 / Full 1.6.8 mit Lesefähigkeit Live-SOC-Snapshot (Bit 5 der Firmwarekennung).
+- **Vollerkennung eines Packs lesen**
+  - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung).
+- **Vollerkennung eines Packs speichern**
+  - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung); Group0.Bit0 (UART1-Schreibfreigabe) = 1.
 - **Wartungsstatus lesen**
-  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4; nur am Master, Adresse 0.
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0.
 - **Wartung starten**
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4; nur am Master, Adresse 0; Wartungsmarker gelöscht; Group0.Bit2 (Wartungsstart-Freigabe) = 1; Group7.Bit5 (automatische Adressierung) = 0.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0; Wartungsmarker gelöscht; Group0.Bit2 (Wartungsstart-Freigabe) = 1; Group7.Bit5 (automatische Adressierung) = 0.
 - **Wartung beenden**
-  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Wartungsmarker gesetzt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4; nur am Master, Adresse 0; Wartungsmarker gesetzt.
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Wartungsmarker gesetzt; Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0; Wartungsmarker gesetzt.
 - **Systemwerte lesen**
   - UART1 · CAN-Buchse: Originalfirmware ab 16.06.04; nur am Master, Adresse 0.
   - UART2 · Display/Bluetooth: Originalfirmware genügt; Group7.Bit3 (Displayport aktiv) = 1; Group7.Bit4 (erweitertes Display-Format) = 1; nur am Master, Adresse 0; nur am Master mit Slaves; nur die Platine am Displayport; die App nutzt diesen Weg nicht.
