@@ -14,7 +14,7 @@ test("D1 zero at rest, D2 measure under charge (pair bank: no outlier)", async (
   await shot("zeroed");
   await sim.call("load", "charge", 60);
   await page.waitForTimeout(4500);
-  await page.locator("input[inputmode=decimal]").first().fill(fmt(await sim.call<number>("meter", "bus")));
+  await page.locator("input[inputmode=decimal]").nth(1).fill(fmt(await sim.call<number>("meter", "bus")));
   await shot("charging");
   const m = await button(page, sim, "diag.measure");
   if (await m.isEnabled()) await m.click();
@@ -34,7 +34,7 @@ test("D2 outlier: pack 02 with 5 mΩ stands out at 90 A", async ({ page, sim, sh
   await (await button(page, sim, "diag.zero")).click();
   await sim.call("load", "charge", 90);
   await page.waitForTimeout(4500);
-  await page.locator("input[inputmode=decimal]").first().fill(fmt(await sim.call<number>("meter", "bus")));
+  await page.locator("input[inputmode=decimal]").nth(1).fill(fmt(await sim.call<number>("meter", "bus")));
   const m = await button(page, sim, "diag.measure");
   if (await m.isEnabled()) await m.click();
   await page.waitForTimeout(500);
@@ -66,12 +66,18 @@ test("M3 release asks for the DIP slave count", async ({ page, sim, shot }) => {
   await go(page, sim, "firmware");
   await panelReady(page, sim);
   await shot("marker-on");
-  const rel = await button(page, sim, "maint.release");
+  // the panel's release (the banner above has one of its own, which asks nothing: see the findings)
+  const r = await sim.key("maint.release");
+  const rel = page.getByRole("button", { name: new RegExp(`^\\s*${r.source}\\s*$`) }).last();
   if (await rel.isVisible()) {
     await rel.click();
     await page.waitForTimeout(500);
     await shot("ask-slaves");
   }
+  const calls = (await sim.state()).calls;
+  expect(calls).toContain("maint_expected_slaves");
+  // the panel asks first: no release is sent without a confirmed count
+  expect(calls).not.toContain("maint_release");
 });
 
 test("M4 latent marker: banner, discard", async ({ page, sim, shot }) => {

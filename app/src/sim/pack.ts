@@ -9,8 +9,9 @@ import { buildOf, version51 } from "./fixtures";
 import type { PackModel } from "./telemetry";
 import type { FirmwareId, ParamPreset, SimPackSpec } from "./types";
 
-/** Group0 of the default block: write and start gate, power lock, extended off set; lock state clear; hard stop inherited */
-export const G0_DEFAULT = 0x9f;
+/** Group0 of the default block: write and start gate, power lock, extended off set; bit 5 set (no pack lock: the
+ *  image reads bit 5 at 0 as a stored lock); hard stop inherited */
+export const G0_DEFAULT = 0xbf;
 const SWITCHES = [G0_DEFAULT, 0xdf, 0xff, 0x3f, 0xbf, 0x9f, 0xbf, 0x1f];
 /** P4 (index 4) below P3 (index 3) breaks the firmware's order rule */
 const PRESET_RAWS: Partial<Record<ParamPreset, Record<number, number>>> = {
@@ -18,7 +19,7 @@ const PRESET_RAWS: Partial<Record<ParamPreset, Record<number, number>>> = {
   "invalid-p4-below-p3": { 4: 3.05 },
 };
 const PRESET_G0: Partial<Record<ParamPreset, number>> = {
-  locked: G0_DEFAULT | 0x20, "cutoff-off": G0_DEFAULT & ~0x10, "can-locked": G0_DEFAULT & ~0x01, "gates-open": G0_DEFAULT | 0x05,
+  locked: G0_DEFAULT & ~0x20, "cutoff-off": G0_DEFAULT & ~0x10, "can-locked": G0_DEFAULT & ~0x01, "gates-open": G0_DEFAULT | 0x05,
 };
 
 export type PackState = "app" | "bootloader" | "restarting" | "off";

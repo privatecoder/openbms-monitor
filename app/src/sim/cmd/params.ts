@@ -116,7 +116,8 @@ export const params: Handlers = {
   pack_diagnosis: async (w, a): Promise<MemoryDiagnosis> => {
     const p = await packAt(w, a.address, 150);
     if (!p.build || !(p.build.flags & (1 << 5))) throw uart1("no-cap");
-    const lock = (p.group0 & 0x20) !== 0;
+    // bit 5 at 0: the image reads a stored pack lock
+    const lock = (p.group0 & 0x20) === 0;
     return { params: ["valid", "valid"], params_compare: "same", soc: ["valid", "valid"], soc_compare: "same", lock: [lock, lock], cache: 6 };
   },
   pack_calibration: async (w, a) => {

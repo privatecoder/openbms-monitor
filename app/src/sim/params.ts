@@ -64,7 +64,7 @@ export async function writeParameters(w: World, a: { address: number; installati
   if (uart1) switches[0] = (switches[0] & ~(G0.write | G0.start | G0.lockState | G0.powerLock)) | (fresh.function_switches[0] & (G0.write | G0.start | G0.lockState | G0.powerLock));
   const raws = signed(values.raws);
   const forced = (k: "refused" | "locked" | "unanswered" | "unclear") => w.faults.has(`write:${k}`, a.address);
-  if (forced("locked") || (!uart1 && (fresh.function_switches[0] & G0.lockState) !== 0 && raws[65] !== pack.raws[65])) {
+  if (forced("locked") || (!uart1 && (fresh.function_switches[0] & G0.lockState) === 0 && raws[65] !== pack.raws[65])) {
     snapshot(w, a.address, "refused", fresh);
     return { value: { kind: "refused", refusal: "locked", stored: fresh, ...(uart1 ? { switches_live: false } : {}) }, unchecked };
   }

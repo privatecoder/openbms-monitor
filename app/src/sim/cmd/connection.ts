@@ -102,7 +102,8 @@ export const connection: Handlers = {
     const p9600 = [...packs.values()].find((p) => w.only9600(p) && w.answers(p));
     const port = w.port(key);
     const other = port && port.bus !== a.bus ? [...packs.keys()].find((x) => w.answers(packs.get(x))) ?? null : null;
-    return { answered: p9600 ? null : other, noise: false, intra: false, busy: false, pack_at_9600: !!p9600 };
+    // a pack of an old firmware answering 0x47 at 9600 on RS485-1/2 names its address too
+    return { answered: p9600 ? p9600.address : other, noise: false, intra: false, busy: false, pack_at_9600: !!p9600 };
   },
 
   scan: async (w, a) => {
