@@ -282,6 +282,8 @@ export interface AiPolicy { version: number; enabled: boolean; scope: "all" | { 
 export interface AiAccessView {
   policy: AiPolicy;
   labels: { label: string; id: string; name: string; archived: boolean }[];
+  /** the installation data could not be read: only switching off can be saved */
+  labels_unavailable: boolean;
   executable: string | null;
   executable_refused: string | null;
 }
@@ -1016,7 +1018,7 @@ function demoApi(): typeof tauriApi {
     revealHistory: async () => {},
     appInfo: async () => ({ version: pkg.version, data_dir: "" }),
     // the preview shares nothing (the section is hidden there)
-    aiAccess: async () => ({ policy: { version: 1, enabled: false, scope: "all", full_serials: false, sql: false }, labels: [], executable: null, executable_refused: null }),
+    aiAccess: async () => ({ policy: { version: 1, enabled: false, scope: "all", full_serials: false, sql: false }, labels: [], labels_unavailable: false, executable: null, executable_refused: null }),
     setAiAccess: async () => { throw new Error("preview"); },
     aiAccessCheck: async () => { throw new Error("preview"); },
     storageOverview: async () => ({

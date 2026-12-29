@@ -111,6 +111,10 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Post-flash checks and the installation log report conflicting firmware or board data even when another check is unavailable.
 - Scans and polling stay on the connection where they started. MQTT reconnects ask for confirmation when the previous route is unknown and show TLS and topic separately.
 - After reconnecting or restarting the MQTT feed, recording indicators wait for the current session.
+- Added a read-only MCP server (`openbms-monitor --mcp`): an AI program such as Claude Code or Claude Desktop can read an installation's stored data (recording, health report, cell analysis, alarms, parameter states, the packs' archive, firmware logs, cell datasheets, help) and the running app's live values, without writing anything or causing a bus request.
+- About → AI access (MCP): switch access on, share all or chosen installations, full serial numbers (otherwise the last 4 characters), an expert switch for numeric read-only SQL on the recording, the neutral labels the AI sees, the client entry with the app's path, and a self-check.
+- The health report, cell analysis and charts are computed by a shared read-only module, the same one the MCP server uses.
+- After a failed update on Windows the app says to close AI programs with MCP access and try again.
 
 ## 0.4.6-beta — 2026-11-28
 

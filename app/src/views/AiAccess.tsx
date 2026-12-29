@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Bot, Check, Copy, Stethoscope } from "lucide-react";
 import { api, isDemo, type AiAccessView, type AiCheck, type AiPolicy } from "../api";
@@ -11,7 +11,8 @@ import { clientSnippet, restricted, shared, toggle, withScope } from "../aiAcces
 const CHECKS = ["data_root", "history", "maintenance", "discover", "guide", "live"] as const;
 
 /** About → AI access (MCP): consent, scope, full serials, the expert SQL switch, the label → name mapping, the client
- *  entry and the self-check (`ai_access.rs`). Hidden in the preview. */
+ *  entry and the self-check (`ai_access.rs`). Hidden in the preview. Reloads when the window gets the focus again (an
+ *  installation deleted or merged elsewhere changes the labels). */
 export function AiAccessPanel() {
   const { t } = useTranslation();
   const [v, setV] = useState<AiAccessView | null>(null);
@@ -20,26 +21,44 @@ export function AiAccessPanel() {
   const [copied, setCopied] = useState(false);
   const [check, setCheck] = useState<AiCheck | null>(null);
   const [checking, setChecking] = useState(false);
-  useEffect(() => { if (!isDemo) api.aiAccess().then(setV, (e) => setError(String(e))); }, []);
+  // a check answer counts only for the settings it was started with
+  const round = useRef(0);
+  const load = useCallback(() => { if (!isDemo) api.aiAccess().then(setV, (e) => setError(String(e))); }, []);
+  useEffect(() => {
+    load();
+    window.addEventListener("focus", load);
+    return () => window.removeEventListener("focus", load);
+  }, [load]);
   if (!decideUi("ai.section", { source: null, chosen: null, demo: isDemo }).visible) return null;
 
   const p = v?.policy;
-  const facts = { source: null, chosen: null, demo: isDemo, loaded: !!v, busy, enabled: !!p?.enabled, restricted: !!p && restricted(p) };
+  const facts = { source: null, chosen: null, demo: isDemo, loaded: !!v, busy, enabled: !!p?.enabled, restricted: !!p && restricted(p), available: !v?.labels_unavailable };
   const sw = lockProps(decideUi("ai.switch", facts), t);
+  const en = lockProps(decideUi("ai.enable", facts), t);
   const sql = lockProps(decideUi("ai.sql", facts), t);
   const chk = lockProps(decideUi("ai.check", { ...facts, busy: checking }), t);
   const save = async (next: AiPolicy) => {
+    // an edit makes an earlier check result stale
+    round.current += 1;
+    setCheck(null);
     setBusy(true);
     setError(null);
     try { setV(await api.setAiAccess(next)); } catch (e) { setError(t("about.ai.saveFailed", { err: String(e) })); } finally { setBusy(false); }
   };
   const runCheck = async () => {
+    const mine = ++round.current;
     setChecking(true);
     setCheck(null);
-    try { setCheck(await api.aiAccessCheck()); } catch { setCheck({ failed: true }); } finally { setChecking(false); }
+    try {
+      const r = await api.aiAccessCheck();
+      if (mine === round.current) setCheck(r);
+    } catch {
+      if (mine === round.current) setCheck({ failed: true });
+    } finally { setChecking(false); }
   };
   const snippet = v?.executable ? clientSnippet(v.executable) : null;
   const codeText = (c: unknown) => (typeof c === "string" ? t(`about.ai.code.${c}`, { defaultValue: c }) : "—");
+  const checked = check?.policy as { enabled?: boolean; restricted?: boolean } | undefined;
 
   return (
     <Panel className="flex flex-col gap-3 p-4">
@@ -50,9 +69,10 @@ export function AiAccessPanel() {
       {error && <p className="text-sm text-alarm">{error}</p>}
       {p && v && (
         <>
+          {v.labels_unavailable && <p className="text-sm text-alarm">{t("lock.aiNoStore")}</p>}
           <div className="flex flex-col gap-1.5 text-sm">
-            <label className="flex items-center gap-2"><input type="checkbox" checked={p.enabled} {...sw} onChange={(e) => void save({ ...p, enabled: e.target.checked })} />{t("about.ai.enabled")}</label>
-            <label className="flex items-center gap-2"><input type="checkbox" checked={p.full_serials} {...sw} onChange={(e) => void save({ ...p, full_serials: e.target.checked })} />{t("about.ai.fullSerials")}</label>
+            <label className="flex items-center gap-2" title={en.title}><input type="checkbox" checked={p.enabled} {...en} onChange={(e) => void save({ ...p, enabled: e.target.checked })} />{t("about.ai.enabled")}</label>
+            <label className="flex items-center gap-2" title={sw.title}><input type="checkbox" checked={p.full_serials} {...sw} onChange={(e) => void save({ ...p, full_serials: e.target.checked })} />{t("about.ai.fullSerials")}</label>
             <label className="flex items-center gap-2" title={sql.title}><input type="checkbox" checked={p.sql && !restricted(p)} {...sql} onChange={(e) => void save({ ...p, sql: e.target.checked })} />{t("about.ai.sql")}</label>
           </div>
           <fieldset className="flex flex-col gap-1.5 text-sm">
@@ -96,9 +116,12 @@ export function AiAccessPanel() {
             <Button size="sm" variant="ghost" {...chk} onClick={() => void runCheck()}><Stethoscope className="h-4 w-4" />{checking ? t("about.ai.checking") : t("about.ai.check")}</Button>
             {check && (check.failed
               ? <span className="text-sm text-alarm">{t("about.ai.checkFailed")}</span>
-              : <dl className="grid grid-cols-[auto_auto] gap-x-4 text-sm">
-                  {CHECKS.map((k) => <div key={k} className="contents"><dt className="text-muted">{t(`about.ai.result.${k}`)}</dt><dd>{codeText(check[k])}</dd></div>)}
-                </dl>)}
+              : <div className="flex flex-col gap-1 text-sm">
+                  <dl className="grid grid-cols-[auto_auto] gap-x-4">
+                    {CHECKS.map((k) => <div key={k} className="contents"><dt className="text-muted">{t(`about.ai.result.${k}`)}</dt><dd>{codeText(check[k])}</dd></div>)}
+                  </dl>
+                  {checked && <span className="text-xs text-muted">{t("about.ai.checkedPolicy", { on: t(checked.enabled ? "about.ai.on" : "about.ai.off"), scope: t(checked.restricted ? "about.ai.scopeSome" : "about.ai.scopeAll") })}</span>}
+                </div>)}
           </div>
         </>
       )}

@@ -464,6 +464,13 @@ describe("the last ones: other bus, stored parameters, files, cells, updates, pa
     expect(s("ai.check", { demo: true })).toBe("hidden");
     expect(s("ai.check", { busy: true })).toBe("locked:lock.busy");
     expect(s("ai.check", {})).toBe("open");
+    // without the installation data: switching off only
+    expect(s("ai.enable", { loaded: true, enabled: true, available: false })).toBe("open");
+    expect(s("ai.enable", { loaded: true, enabled: false, available: false })).toBe("locked:lock.aiNoStore");
+    expect(s("ai.switch", { loaded: true, available: false })).toBe("locked:lock.aiNoStore");
+    expect(s("ai.sql", { loaded: true, enabled: true, available: false })).toBe("locked:lock.aiNoStore");
+    expect(s("update.mcpHint", { windows: true })).toBe("open");
+    expect(s("update.mcpHint", {})).toBe("hidden");
   });
   it("updates: check unless one runs or is found; install once found", () => {
     expect(s("update.check", {})).toBe("open");

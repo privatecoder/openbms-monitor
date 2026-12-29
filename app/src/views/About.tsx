@@ -54,7 +54,7 @@ function UpdatePanel() {
       {u.error && u.failed === "check" && <p className="text-xs text-muted">{u.error}</p>}
       {u.error && u.failed === "install" && <p className="text-sm text-alarm">{t(updateErrorKey(u.error))}{!u.error.startsWith("busy:") && <span className="block text-xs text-muted">{u.error}</span>}</p>}
       {/* a running MCP client holds the executable on Windows: the installer cannot replace it */}
-      {u.error && u.failed === "install" && !u.error.startsWith("busy:") && /Windows/.test(navigator.userAgent) && <p className="text-sm text-muted">{t("about.update.closeMcp")}</p>}
+      {u.error && u.failed === "install" && !u.error.startsWith("busy:") && decideUi("update.mcpHint", { source: null, chosen: null, windows: /Windows/.test(navigator.userAgent) }).visible && <p className="text-sm text-muted">{t("about.update.closeMcp")}</p>}
       {u.phase === "available" && <p className="text-sm text-muted">{t("about.update.installHint")}</p>}
       {u.info?.notes && (u.phase === "available" || u.phase === "installing") && (
         <details className="text-sm">

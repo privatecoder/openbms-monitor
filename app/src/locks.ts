@@ -184,8 +184,11 @@ export type UiAction =
    *  only); the self-check (not while it runs: `busy`) */
   | "ai.section"
   | "ai.switch"
+  | "ai.enable"
   | "ai.sql"
   | "ai.check"
+  /** About: after a failed update on Windows, the hint to close AI programs with MCP access (`windows`) */
+  | "update.mcpHint"
   /** About: look for an update (not while one is looked for or installed: `busy`); install one found (`available`) */
   | "update.check"
   | "update.install"
@@ -350,6 +353,8 @@ export interface UiFacts {
   unknownLimits?: boolean;
   /** AI access: only chosen installations are shared */
   restricted?: boolean;
+  /** the app runs on Windows */
+  windows?: boolean;
 }
 
 export interface UiReason { key: string; params?: Record<string, unknown> }
@@ -672,16 +677,26 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "ai.switch":
       if (f.demo) return hide;
       if (f.loaded === false) return lock("lock.loading");
-      return f.busy ? lock("lock.busy") : show();
+      if (f.busy) return lock("lock.busy");
+      // without the installation data nothing may be widened (switching off stays possible: ai.enable)
+      return f.available === false ? lock("lock.aiNoStore") : show();
+    case "ai.enable":
+      if (f.demo) return hide;
+      if (f.loaded === false) return lock("lock.loading");
+      if (f.busy) return lock("lock.busy");
+      return !f.enabled && f.available === false ? lock("lock.aiNoStore") : show();
     case "ai.sql":
       if (f.demo) return hide;
       if (f.loaded === false) return lock("lock.loading");
       if (f.busy) return lock("lock.busy");
+      if (f.available === false) return lock("lock.aiNoStore");
       if (!f.enabled) return lock("lock.aiOff");
       return f.restricted ? lock("lock.aiSqlRestricted") : show();
     case "ai.check":
       if (f.demo) return hide;
       return f.busy ? lock("lock.busy") : show();
+    case "update.mcpHint":
+      return f.windows ? show() : hide;
     case "update.check":
       return f.available ? hide : f.busy ? lock("lock.busy") : show();
     case "update.install":
