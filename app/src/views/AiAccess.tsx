@@ -6,7 +6,7 @@ import { decideUi, lockProps } from "../locks";
 import { Panel } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { InfoIcon } from "../help";
-import { clientSnippet, restricted, shared, toggle, withScope } from "../aiAccess";
+import { clientSnippet, policyChanged, restricted, shared, toggle, withScope } from "../aiAccess";
 
 const CHECKS = ["data_root", "history", "maintenance", "discover", "guide", "live"] as const;
 
@@ -23,7 +23,14 @@ export function AiAccessPanel() {
   const [checking, setChecking] = useState(false);
   // a check answer counts only for the settings it was started with
   const round = useRef(0);
-  const load = useCallback(() => { if (!isDemo) api.aiAccess().then(setV, (e) => setError(String(e))); }, []);
+  // the policy shown: a reload or save that changes it makes an earlier check result stale
+  const shownPolicy = useRef<AiPolicy | null>(null);
+  const apply = useCallback((next: AiAccessView) => {
+    if (policyChanged(shownPolicy.current, next.policy)) { round.current += 1; setCheck(null); }
+    shownPolicy.current = next.policy;
+    setV(next);
+  }, []);
+  const load = useCallback(() => { if (!isDemo) api.aiAccess().then(apply, (e) => setError(String(e))); }, [apply]);
   useEffect(() => {
     load();
     window.addEventListener("focus", load);
@@ -36,14 +43,15 @@ export function AiAccessPanel() {
   const sw = lockProps(decideUi("ai.switch", facts), t);
   const en = lockProps(decideUi("ai.enable", facts), t);
   const sql = lockProps(decideUi("ai.sql", facts), t);
-  const chk = lockProps(decideUi("ai.check", { ...facts, busy: checking }), t);
+  // no check while a save runs (it would read the policy before or after the save); switching off stays possible
+  const chk = lockProps(decideUi("ai.check", { ...facts, busy: checking || busy }), t);
   const save = async (next: AiPolicy) => {
     // an edit makes an earlier check result stale
     round.current += 1;
     setCheck(null);
     setBusy(true);
     setError(null);
-    try { setV(await api.setAiAccess(next)); } catch (e) { setError(t("about.ai.saveFailed", { err: String(e) })); } finally { setBusy(false); }
+    try { apply(await api.setAiAccess(next)); } catch (e) { setError(t("about.ai.saveFailed", { err: String(e) })); } finally { setBusy(false); }
   };
   const runCheck = async () => {
     const mine = ++round.current;
@@ -58,7 +66,12 @@ export function AiAccessPanel() {
   };
   const snippet = v?.executable ? clientSnippet(v.executable) : null;
   const codeText = (c: unknown) => (typeof c === "string" ? t(`about.ai.code.${c}`, { defaultValue: c }) : "—");
-  const checked = check?.policy as { enabled?: boolean; restricted?: boolean } | undefined;
+  const checked = check?.policy as { enabled?: boolean; restricted?: boolean; full_serials?: boolean; sql?: boolean } | undefined;
+  const checkedText = checked && [
+    t("about.ai.checkedPolicy", { on: t(checked.enabled ? "about.ai.on" : "about.ai.off") }),
+    // scope and switches only when access was on (an off answer has none)
+    ...(checked.enabled ? [t(checked.restricted ? "about.ai.scopeSome" : "about.ai.scopeAll"), `${t("about.ai.fullSerials")}: ${t(checked.full_serials ? "about.ai.on" : "about.ai.off")}`, `${t("about.ai.sql")}: ${t(checked.sql ? "about.ai.on" : "about.ai.off")}`] : []),
+  ].join(" · ");
 
   return (
     <Panel className="flex flex-col gap-3 p-4">
@@ -120,7 +133,7 @@ export function AiAccessPanel() {
                   <dl className="grid grid-cols-[auto_auto] gap-x-4">
                     {CHECKS.map((k) => <div key={k} className="contents"><dt className="text-muted">{t(`about.ai.result.${k}`)}</dt><dd>{codeText(check[k])}</dd></div>)}
                   </dl>
-                  {checked && <span className="text-xs text-muted">{t("about.ai.checkedPolicy", { on: t(checked.enabled ? "about.ai.on" : "about.ai.off"), scope: t(checked.restricted ? "about.ai.scopeSome" : "about.ai.scopeAll") })}</span>}
+                  {checkedText && <span className="text-xs text-muted">{checkedText}</span>}
                 </div>)}
           </div>
         </>

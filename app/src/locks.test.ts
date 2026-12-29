@@ -463,6 +463,8 @@ describe("the last ones: other bus, stored parameters, files, cells, updates, pa
     expect(s("ai.sql", { loaded: true, enabled: true, busy: true })).toBe("locked:lock.busy");
     expect(s("ai.check", { demo: true })).toBe("hidden");
     expect(s("ai.check", { busy: true })).toBe("locked:lock.busy");
+    // switching off stays open while a check runs (the panel passes the check's run as busy for Check only)
+    expect(s("ai.enable", { loaded: true, enabled: true })).toBe("open");
     expect(s("ai.check", {})).toBe("open");
     // without the installation data: switching off only
     expect(s("ai.enable", { loaded: true, enabled: true, available: false })).toBe("open");

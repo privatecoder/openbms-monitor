@@ -13,6 +13,11 @@ export function withScope(p: AiPolicy, all: boolean, chosen: string[]): AiPolicy
   return all ? { ...p, scope: "all" } : { ...p, scope: { installations: chosen }, sql: false };
 }
 
+/** A loaded or saved policy differs from the one shown (an earlier check result is then stale). */
+export function policyChanged(shown: AiPolicy | null, next: AiPolicy): boolean {
+  return shown !== null && JSON.stringify(shown) !== JSON.stringify(next);
+}
+
 /** One installation in or out of the chosen ones. */
 export function toggle(p: AiPolicy, id: string, on: boolean): AiPolicy {
   const now = shared(p).filter((x) => x !== id);
