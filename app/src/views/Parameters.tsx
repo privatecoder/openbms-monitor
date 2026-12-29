@@ -800,7 +800,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
           connected={connected && !isDemo} installation={installation?.id ?? null} linkKey={link} locked={section("hs")} onBusy={busyFor("hs")} write={writeHardStop} />}
         {!negative && <DiagnosisLine address={chosen} known={chosen !== null ? flagsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
         {!negative && <RemoteDiagnosis address={chosen} known={chosen !== null ? capsOf(chosen) : undefined} connected={connected && !isDemo} linkKey={link} locked={section()} />}
-        <SerialLine address={chosen} usable={offers("write-serials")} locked={section("serial")} onBusy={busyFor("serial")} linkKey={link} />
+        <SerialLine address={chosen} usable={offers("write-serials")} locked={section("serial")} onBusy={busyFor("serial")} linkKey={link} installation={installation?.id ?? null} />
         <NameLine address={chosen} usable={offers("write-name")} locked={section("name")} onBusy={busyFor("name")} linkKey={link}
           read={chosen !== null ? targetRead(chosen) : undefined} pending={chosen !== null && !!refusedOf(chosen)} onRead={nameRead}
           onReread={!lockedFor("params.readTarget") ? (a) => void readOne(a) : undefined} />
