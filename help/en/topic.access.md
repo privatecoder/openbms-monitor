@@ -26,29 +26,29 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART1 · CAN socket: the original firmware is enough.
 - **Read parameters**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4.
   - UART2 · display/Bluetooth: the original firmware is enough; Group7.bit3 (display port on) = 1; only the board at the display port; the app does not use this way.
 - **Write parameters and switches**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4; Group0.bit0 (UART1 write release) = 1.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; Group0.bit0 (UART1 write release) = 1.
   - UART2 · display/Bluetooth: the original firmware is enough; Group7.bit3 (display port on) = 1; only the board at the display port; the app does not use this way.
 - **Change device name**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
 - **Read serial numbers**
   - UART0 · RS485-1/2: the original firmware is enough; returns battery and BMS serial number, up to 30 characters each; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4; returns battery and BMS serial number, up to 30 characters each.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; returns battery and BMS serial number, up to 30 characters each.
   - UART1 · CAN socket: original firmware from 16.06.11; only at the master, address 0; returns only the battery serial number (String 1), its first 22 characters.
 - **Write serial numbers**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
 - **Read clock**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1).
 - **Set clock**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
 - **On/off**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
 - **Set pack lock (addressed off)**
   - UART0 · RS485-1/2: EMU1101-EXT from Full 1.6.4 with pack lock (image flag bit 2); release in Group0.bit4 (extended off), value per build (see function switch 0); note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Full 1.6.4 with pack lock (image flag bit 2) and power/RTC (image flag bit 1); release in Group0.bit4 (extended off), value per build (see function switch 0); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
@@ -57,7 +57,7 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART1 · CAN socket: EMU1101-EXT from Full 1.6.4 with pack lock (image flag bit 2) and power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
 - **Restart**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
 - **Force heater**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
 - **Clear history and counters**
@@ -77,19 +77,19 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART2 · display/Bluetooth: EMU1101-EXT from Full 1.6.4 with configurable hard stop (image flag bit 7); Group7.bit3 (display port on) = 1; only the board at the display port; the app does not use this way.
 - **Read internal history**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with read capability history (bit 0 of the firmware identity).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability history (bit 0 of the firmware identity).
 - **Ask the firmware identity**
-  - UART0 · RS485-1/2: detection query; only patched firmware reports an identity; EMU1101-EXT from Light 1.5.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
+  - UART0 · RS485-1/2: detection query; only patched firmware reports an identity; EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
   - UART1 · CAN socket: detection query; only patched firmware reports an identity.
 - **Read the memory diagnosis**
-  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 with memory diagnosis (image flag bit 5); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with memory diagnosis (image flag bit 5).
+  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with memory diagnosis (image flag bit 5); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with memory diagnosis (image flag bit 5).
 - **Read calibration**
-  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 with read capability calibration pages (bit 1 of the firmware identity); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with read capability calibration pages (bit 1 of the firmware identity).
+  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability calibration pages (bit 1 of the firmware identity); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability calibration pages (bit 1 of the firmware identity).
 - **Read stored state and energy counters**
-  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 with read capability stored state or energy counters (bit 2 or 3 of the firmware identity); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with read capability stored state or energy counters (bit 2 or 3 of the firmware identity).
+  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability stored state or energy counters (bit 2 or 3 of the firmware identity); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability stored state or energy counters (bit 2 or 3 of the firmware identity).
 - **Read the master's CCL decrease step**
   - UART0 · RS485-1/2: EMU1101-EXT from Full 1.6.7 with the CCL decrease step capability (bit 4 of the firmware identity); note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Full 1.6.7 with the CCL decrease step capability (bit 4 of the firmware identity).
@@ -97,13 +97,13 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
   - UART0 · RS485-1/2: EMU1101-EXT from Full 1.6.7 with the CCL decrease step capability (bit 4 of the firmware identity); note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Full 1.6.7 with the CCL decrease step capability (bit 4 of the firmware identity); Group0.bit0 (UART1 write release) = 1.
 - **Read maintenance state**
-  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4; only at the master, address 0.
+  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0.
 - **Start maintenance**
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4; only at the master, address 0; maintenance marker cleared; Group0.bit2 (maintenance start release) = 1; Group7.bit5 (automatic addressing) = 0.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0; maintenance marker cleared; Group0.bit2 (maintenance start release) = 1; Group7.bit5 (automatic addressing) = 0.
 - **End maintenance**
-  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); maintenance marker set; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4; only at the master, address 0; maintenance marker set.
+  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); maintenance marker set; note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0; maintenance marker set.
 - **Read system values**
   - UART1 · CAN socket: original firmware from 16.06.04; only at the master, address 0.
   - UART2 · display/Bluetooth: the original firmware is enough; Group7.bit3 (display port on) = 1; Group7.bit4 (extended display format) = 1; only at the master, address 0; only at a master with slaves; only the board at the display port; the app does not use this way.

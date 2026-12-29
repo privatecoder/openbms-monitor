@@ -14,12 +14,12 @@ related: topic.history, topic.params, topic.control, topic.access
 - **Clearing:** under Parameters → Control (“Clear history and counters …”). The command also resets the energy counters and the cycle count to 0, for good.
 - **Read internal history**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with read capability history (bit 0 of the firmware identity).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with read capability history (bit 0 of the firmware identity).
 - **Read clock**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1).
 - **Set clock**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
 - **Clear history and counters**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.

@@ -39,6 +39,9 @@
    "read-soc-store": "Gespeicherten Stand und Energiezähler lesen",
    "read-ccl-step": "CCL-Abbaustufe des Masters lesen",
    "write-ccl-step": "CCL-Abbaustufe des Masters speichern",
+   "read-soc-snapshot": "Live-SOC-Diagnose eines Packs lesen",
+   "read-full-detect": "Vollerkennung eines Packs lesen",
+   "write-full-detect": "Vollerkennung eines Packs speichern",
    "read-history": "Interne Historie lesen",
    "read-identity": "Firmwarekennung abfragen",
    "maint-status": "Wartungsstatus lesen",
@@ -82,7 +85,8 @@
     "unknown": "Fähigkeit {{name}} nicht belegt"
    },
    "capKind": {
-    "c4": "feature"
+    "c4": "feature",
+    "c6": "feature"
    },
    "capName": {
     "c0": "Historie",
@@ -90,6 +94,8 @@
     "c2": "gespeicherter Stand",
     "c3": "Energiezähler",
     "c4": "CCL-Abbaustufe",
+    "c5": "Live-SOC-Snapshot",
+    "c6": "Vollerkennung",
     "other": "unbenannt"
    }
   },
@@ -215,6 +221,9 @@
    "read-soc-store": "Read stored state and energy counters",
    "read-ccl-step": "Read the master's CCL decrease step",
    "write-ccl-step": "Save the master's CCL decrease step",
+   "read-soc-snapshot": "Read a pack's live SOC diagnosis",
+   "read-full-detect": "Read a pack's full detection",
+   "write-full-detect": "Save a pack's full detection",
    "read-history": "Read internal history",
    "read-identity": "Ask the firmware identity",
    "maint-status": "Read maintenance state",
@@ -258,7 +267,8 @@
     "unknown": "capability {{name}} not proven"
    },
    "capKind": {
-    "c4": "feature"
+    "c4": "feature",
+    "c6": "feature"
    },
    "capName": {
     "c0": "history",
@@ -266,6 +276,8 @@
     "c2": "stored state",
     "c3": "energy counters",
     "c4": "CCL decrease step",
+    "c5": "live SOC snapshot",
+    "c6": "full detection",
     "other": "unnamed"
    }
   },

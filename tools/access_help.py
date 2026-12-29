@@ -63,22 +63,43 @@ def _bits(mask):
     return [b for b in range(16) if mask & (1 << b)]
 
 
-def _min_build(firmware):
-    """`routeNeed` of access.ts: the first supported build that has every firmware need of the way."""
+def _since(f):
+    """Per patch line, the first build that meets one firmware need (a capability mask: any of its bits, the earliest)."""
     lines, flags, caps = CATALOG["lines"], CATALOG["flag_since"], CATALOG["cap_since"]
-    best = None
+    every = list(lines.values())
+    if f["kind"] == "patch-from":
+        got = [v for v in every if v[:2] >= f["version"]]
+        return got or [f["version"] + [0]]
+    if f["kind"] == "image-flag":
+        return flags.get(str(f["bit"]), every)
+    if f["kind"] == "read-cap":
+        per = {}
+        for b in _bits(f["mask"]):
+            for v in caps.get(str(b), []):
+                key = tuple(v[:2])
+                if key not in per or v < per[key]:
+                    per[key] = v
+        return list(per.values()) or every
+    raise AccessError(f"unknown firmware need {f}")
+
+
+def _min_build(firmware):
+    """`routeNeed` of access.ts: per patch line the first supported build that has every firmware need of the way; a line
+    some need lacks is left out (a Full-only capability never names a Light build)."""
+    lines = None
     for f in firmware:
-        if f["kind"] == "patch-from":
-            v = lines.get(".".join(map(str, f["version"])), f["version"] + [0])
-        elif f["kind"] == "read-cap":
-            v = next((caps[str(b)] for b in _bits(f["mask"]) if str(b) in caps), lines["1.5"])
-        elif f["kind"] == "image-flag":
-            v = flags.get(str(f["bit"]), lines["1.5"])
-        else:
-            raise AccessError(f"unknown firmware need {f}")
-        if best is None or v > best:
-            best = v
-    return best
+        got = {tuple(v[:2]): v for v in _since(f)}
+        if lines is None:
+            lines = got
+            continue
+        lines = {k: max(v, got[k]) for k, v in lines.items() if k in got}
+    if not lines:
+        raise AccessError(f"no supported build meets {firmware}")
+    return sorted(lines.values())
+
+
+def _builds_name(vs):
+    return " / ".join(_ext_name(v) for v in vs)
 
 
 def cap_kind(lang, mask):
@@ -108,7 +129,7 @@ def _firmware(lang, firmware, detail):
     if not detail:
         # the hint form: no version, no bit numbers (the help and the matrix have them)
         return _t(lang, "doc.short.extWith", features=", ".join(features)) if features else _t(lang, "doc.short.ext")
-    v = _ext_name(_min_build(firmware))
+    v = _builds_name(_min_build(firmware))
     if features:
         return _t(lang, "doc.extWith", v=v, features=_t(lang, "doc.and").join(features))
     return _t(lang, "doc.ext", v=v)

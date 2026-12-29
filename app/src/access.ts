@@ -105,27 +105,48 @@ export const withHardStop = (group0: number, enabled: boolean): number => (group
 const NEEDS_INSTALLATION = new Set(CATALOG.needs_installation);
 
 type V3 = [number, number, number];
-/** The first supported build of a patch line (1.5 → Light 1.5.4, 1.6 → Full 1.6.4) and the first one carrying an image flag, from
- *  the catalog (`maint::SUPPORTED_15/16`, `access::FLAG_SINCE`). */
+/** The first supported build of a patch line (1.5 → Light 1.5.4, 1.6 → Full 1.6.4), and per line the first one carrying an
+ *  image flag or a read-capability bit, from the catalog (`maint::SUPPORTED_15/16`, `access::FLAG_SINCE`, `CAP_SINCE`); a line
+ *  without an entry never has it. */
 const LINE_FROM = CATALOG.lines as unknown as Record<string, V3>;
-const FLAG_FROM = CATALOG.flag_since as unknown as Record<string, V3>;
-const CAP_FROM = CATALOG.cap_since as unknown as Record<string, V3>;
+const FLAG_FROM = CATALOG.flag_since as unknown as Record<string, V3[]>;
+const CAP_FROM = CATALOG.cap_since as unknown as Record<string, V3[]>;
 /** Read-capability bits of the EXT05 identity (`maint::CAP_*`). */
 export const CAP = CATALOG.caps;
-/** The first build carrying any bit of a read-capability mask. */
-const capFrom = (mask: number): V3 | undefined => Object.entries(CAP_FROM).find(([bit]) => (mask & (1 << Number(bit))) !== 0)?.[1];
+const lineOf = (v: readonly number[]) => `${v[0]}.${v[1]}`;
+const ALL_LINES = () => Object.values(LINE_FROM);
 
-/** The firmware a way needs at least, for the matrix: the first supported EMU1101-EXT build (`patch`), the OEM base (`base`).
- *  Null where the original firmware is enough. */
-export interface RouteNeed { patch: V3 | null; base: V3 | null }
-export function routeNeed(r: Pick<Route, "firmware" | "needs">): RouteNeed | null {
-  let patch: V3 | null = null;
-  const at = (v: V3) => { if (!patch || cmp3(v, patch) > 0) patch = v; };
-  for (const f of r.firmware) {
-    at(f.kind === "patch-from" ? LINE_FROM[f.version.join(".")] ?? [f.version[0], f.version[1], 0]
-      : f.kind === "read-cap" ? capFrom(f.mask) ?? LINE_FROM["1.5"]
-      : FLAG_FROM[f.bit] ?? LINE_FROM["1.5"]);
+/** Per line, the first build that meets one firmware need (a capability mask: any of its bits, so the earliest). */
+function sinceOf(f: Firmware): V3[] {
+  if (f.kind === "patch-from") {
+    const lines = ALL_LINES().filter((v) => cmp2(v, f.version) >= 0);
+    return lines.length ? lines : [[f.version[0], f.version[1], 0]];
   }
+  if (f.kind === "image-flag") return FLAG_FROM[f.bit] ?? ALL_LINES();
+  const per = new Map<string, V3>();
+  for (const [bit, vs] of Object.entries(CAP_FROM)) {
+    if ((f.mask & (1 << Number(bit))) === 0) continue;
+    for (const v of vs) { const o = per.get(lineOf(v)); if (!o || cmp3(v, o) < 0) per.set(lineOf(v), v); }
+  }
+  return per.size ? [...per.values()] : ALL_LINES();
+}
+
+/** The firmware a way needs at least, for the matrix: per patch line the first supported EMU1101-EXT build with every firmware
+ *  need of the way (`patch`; a line some need lacks is left out), the OEM base (`base`). Null where the original firmware is
+ *  enough. */
+export interface RouteNeed { patch: V3[] | null; base: V3 | null }
+export function routeNeed(r: Pick<Route, "firmware" | "needs">): RouteNeed | null {
+  let lines: Map<string, V3> | null = null;
+  for (const f of r.firmware) {
+    const got = new Map(sinceOf(f).map((v) => [lineOf(v), v] as const));
+    if (!lines) { lines = got; continue; }
+    for (const [k, v] of [...lines]) {
+      const g = got.get(k);
+      if (!g) lines.delete(k);
+      else if (cmp3(g, v) > 0) lines.set(k, g);
+    }
+  }
+  const patch = lines && lines.size ? [...lines.values()].sort(cmp3) : null;
   const base = r.needs.reduce<V3 | null>((b, n) => (n.kind === "base-from" && (!b || cmp3(n.base, b) > 0) ? n.base : b), null);
   return patch || base ? { patch, base } : null;
 }
@@ -140,7 +161,7 @@ export function extName(v: readonly number[]): string {
 export function needText(t: TFunction, n: RouteNeed | null): string {
   if (!n) return "";
   return [
-    n.patch && t("acc.need.patch", { v: extName(n.patch) }),
+    n.patch && t("acc.need.patch", { v: n.patch.map(extName).join(" / ") }),
     n.base && t("acc.need.base", { v: n.base.map((x) => String(x).padStart(2, "0")).join(".") }),
   ].filter(Boolean).join(" · ");
 }

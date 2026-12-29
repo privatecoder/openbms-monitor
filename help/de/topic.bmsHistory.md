@@ -14,12 +14,12 @@ related: topic.history, topic.params, topic.control, topic.access
 - **Löschen:** unter Parameter → Steuern („Historie und Zähler löschen …“). Der Befehl setzt auch die Energiezähler und den Zyklenzähler auf 0, endgültig.
 - **Interne Historie lesen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Lesefähigkeit Historie (Bit 0 der Firmwarekennung).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Lesefähigkeit Historie (Bit 0 der Firmwarekennung).
 - **Uhr lesen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1).
 - **Uhr stellen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Power/RTC (Imageflag Bit 1); Freigabe in Group0.Bit3 (Power/RTC), Wert je Build (siehe Funktionsschalter 0).
 - **Historie und Zähler löschen**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.

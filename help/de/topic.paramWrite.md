@@ -14,7 +14,7 @@ related: topic.params, topic.paramCheck, topic.switches, topic.firmware, topic.a
 - **Über die CAN-Buchse (Patch-Firmware):** Vor jedem Schreiben liest die App die BMS-Seriennummer des Ziels über die CAN-Buchse und schreibt nur, wenn alles passt: dieselbe Platine wie beim Lesen der Spalte, in dieser Anlage an genau dieser Adresse eingetragen, eindeutig (nicht leer, kein Platzhalter, keine ungewöhnlichen Zeichen) und an keiner anderen Adresse eingetragen. Sonst nennt die Leiste den Grund und schreibt nichts. Eine Platine, deren Kennung vor dieser Prüfung gespeichert wurde, wird einmal in der Seitenleiste übernommen. Ist dieselbe Platine noch an einer alten Adresse eingetragen, klärt die App das selbst, wenn dort eine andere Platine antwortet; antwortet dort keine prüfbare, markiert man den alten Eintrag ausdrücklich als nicht mehr vorhanden. Welche Schreibaktion über welchen Bus geht, steht direkt unter diesem Punkt; Uhr, Neustart und Ein/Aus unter Steuern.
 - **Parameter und Schalter schreiben**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.
-  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4; Group0.Bit0 (UART1-Schreibfreigabe) = 1.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; Group0.Bit0 (UART1-Schreibfreigabe) = 1.
   - UART2 · Display/Bluetooth: Originalfirmware genügt; Group7.Bit3 (Displayport aktiv) = 1; nur die Platine am Displayport; die App nutzt diesen Weg nicht.
 - **Gerätename ändern**
   - UART0 · RS485-1/2: Originalfirmware genügt; Hinweis: zuverlässig nur ohne pollenden Master.

@@ -70,6 +70,21 @@ class Placeholders(unittest.TestCase):
         # both languages word the same bits the same way
         self.assertEqual(access_help.TEXT["de"]["fw"]["capKind"], access_help.TEXT["en"]["fw"]["capKind"])
 
+    def test_the_first_builds_are_named_per_line(self):
+        # like `routeNeed` in access.ts: per line the latest of the needs, a line one need lacks is left out
+        mb = access_help._min_build
+        self.assertEqual(mb([{"kind": "read-cap", "mask": 1}]), [[1, 5, 4], [1, 6, 4]])
+        self.assertEqual(mb([{"kind": "read-cap", "mask": 1 << 5}]), [[1, 5, 7], [1, 6, 8]])
+        self.assertEqual(mb([{"kind": "read-cap", "mask": 1 << 6}]), [[1, 6, 8]])
+        self.assertEqual(mb([{"kind": "image-flag", "bit": 7}, {"kind": "read-cap", "mask": 1 << 5}]), [[1, 6, 8]])
+        self.assertEqual(mb([{"kind": "read-cap", "mask": (1 << 4) | (1 << 5)}]), [[1, 5, 7], [1, 6, 7]])
+        self.assertEqual(mb([{"kind": "patch-from", "version": [1, 6]}]), [[1, 6, 4]])
+        for lang, light in (("de", "ab Light 1.5.7 / Full 1.6.8"), ("en", "from Light 1.5.7 / Full 1.6.8")):
+            self.assertIn(light, access_help.block(lang, ["read-soc-snapshot"]))
+            fd = access_help.block(lang, ["read-full-detect", "write-full-detect"])
+            self.assertIn("Full 1.6.8", fd)
+            self.assertNotIn("Light", fd)
+
     def test_the_probe_names_patched_firmware_not_ext_alone(self):
         # the supported first MAINT 1.6 (MNT format 3) answers the detection query too
         for lang in ("de", "en"):

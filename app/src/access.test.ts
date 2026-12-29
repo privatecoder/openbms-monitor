@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import i18n from "./i18n";
-import { accessRows, bestDecision, bestState, cellTitle, decide, group0Plan, reasonText, ROUTES, type Facts, type Group0Plan, type Proof } from "./access";
+import { accessRows, bestDecision, bestState, cellTitle, decide, group0Plan, reasonText, ROUTES, type Facts, type Group0Plan, type Proof, type Route } from "./access";
 import VECTORS from "./generated/access.vectors.json";
 import PARAM_FILE from "./generated/param_file.json";
 import type { AccessDecision } from "./api";
@@ -24,7 +24,7 @@ describe("access matrix texts", () => {
     const ways: AccessDecision[] = [{ route: ext, state: "blocked", reasons: [] }, { route: oem, state: "ready", reasons: [] }];
     expect(bestDecision(ways).route).toBe(oem);
     expect(needText(de, routeNeed(routeOf(bestDecision(ways).route)!))).toBe("ab OEM 16.06.11");
-    expect(needText(de, routeNeed(routeOf(ways[0].route)!))).toBe("ab EMU1101-EXT Light 1.5.4");
+    expect(needText(de, routeNeed(routeOf(ways[0].route)!))).toBe("ab EMU1101-EXT Light 1.5.4 / Full 1.6.4");
   });
   it("names every reason in both languages", async () => {
     for (const lng of ["de", "en"]) {
@@ -71,25 +71,38 @@ describe("the firmware a way needs", () => {
     const { needText, routeNeed } = await import("./access");
     const de = i18n.getFixedT("de");
     const need = (action: string, channel: string) => needText(de, routeNeed(ROUTES.find((r) => r.action === action && r.channel === channel)!));
-    expect(need("read-parameters", "uart1")).toBe("ab EMU1101-EXT Light 1.5.4");
-    expect(need("power-on-off", "uart1")).toBe("ab EMU1101-EXT Light 1.5.4");
-    expect(need("read-identity", "uart0")).toBe("ab EMU1101-EXT Light 1.5.4");
-    expect(need("read-diagnosis", "uart1")).toBe("ab EMU1101-EXT Light 1.5.4");
+    const both = "ab EMU1101-EXT Light 1.5.4 / Full 1.6.4";
+    expect(need("read-parameters", "uart1")).toBe(both);
+    expect(need("power-on-off", "uart1")).toBe(both);
+    expect(need("read-identity", "uart0")).toBe(both);
+    expect(need("read-diagnosis", "uart1")).toBe(both);
     expect(need("pack-lock-set", "uart1")).toBe("ab EMU1101-EXT Full 1.6.4");
     expect(need("hard-stop", "uart1")).toBe("ab EMU1101-EXT Full 1.6.4");
     expect(need("read-system", "uart1")).toBe("ab OEM 16.06.04");
-    // the reads by their read-capability bits
-    expect(need("read-history", "uart1")).toBe("ab EMU1101-EXT Light 1.5.4");
-    expect(need("read-calibration", "uart0")).toBe("ab EMU1101-EXT Light 1.5.4");
-    expect(need("read-soc-store", "uart1")).toBe("ab EMU1101-EXT Light 1.5.4");
+    // the reads by their read-capability bits, per line
+    expect(need("read-history", "uart1")).toBe(both);
+    expect(need("read-calibration", "uart0")).toBe(both);
+    expect(need("read-soc-store", "uart1")).toBe(both);
     expect(need("read-history", "uart0")).toBe("");
     // the original firmware is enough
     expect(need("read-telemetry", "uart0")).toBe("");
     // the CCL decrease step by its capability bit 4: from Full 1.6.7
     expect(need("read-ccl-step", "uart1")).toBe("ab EMU1101-EXT Full 1.6.7");
     expect(need("write-ccl-step", "uart1")).toBe("ab EMU1101-EXT Full 1.6.7");
+    // the snapshot (bit 5) from Light 1.5.7 and Full 1.6.8, the full detection (bit 6) from Full 1.6.8 only
+    expect(need("read-soc-snapshot", "uart1")).toBe("ab EMU1101-EXT Light 1.5.7 / Full 1.6.8");
+    expect(need("read-soc-snapshot", "uart0")).toBe("ab EMU1101-EXT Light 1.5.7 / Full 1.6.8");
+    expect(need("read-full-detect", "uart1")).toBe("ab EMU1101-EXT Full 1.6.8");
+    expect(need("write-full-detect", "uart1")).toBe("ab EMU1101-EXT Full 1.6.8");
+    // several needs: per line the latest, and a line one need lacks is left out
+    const syn = (firmware: Route["firmware"]) => needText(de, routeNeed({ firmware, needs: [] }));
+    expect(syn([{ kind: "image-flag", bit: 7 }, { kind: "read-cap", mask: 1 << 5 }])).toBe("ab EMU1101-EXT Full 1.6.8");
+    expect(syn([{ kind: "image-flag", bit: 5 }, { kind: "read-cap", mask: 1 << 5 }])).toBe("ab EMU1101-EXT Light 1.5.7 / Full 1.6.8");
+    expect(syn([{ kind: "patch-from", version: [1, 6] }, { kind: "image-flag", bit: 1 }])).toBe("ab EMU1101-EXT Full 1.6.4");
+    // a mask of several bits: any one, so the earliest per line
+    expect(syn([{ kind: "read-cap", mask: (1 << 4) | (1 << 5) }])).toBe("ab EMU1101-EXT Light 1.5.7 / Full 1.6.7");
     // every way with a firmware condition gets a text
-    for (const r of ROUTES) if (r.firmware.length) expect(needText(de, routeNeed(r))).toMatch(/^ab EMU1101-EXT (Light 1\.5|Full 1\.6)\.[47]/);
+    for (const r of ROUTES) if (r.firmware.length) expect(needText(de, routeNeed(r))).toMatch(/^ab EMU1101-EXT (Light 1\.5|Full 1\.6)\.[478]/);
   });
 });
 

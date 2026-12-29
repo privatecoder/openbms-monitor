@@ -8,10 +8,10 @@ related: topic.params, topic.bmsHistory, topic.access, alarm.ev6.b3, status.mosf
 - **Master:** a master with slaves set (DIP 5–8 not 0) polls its slaves and takes no commands via the RS485-1/2 bus. Halt it first (maintenance halt) or set DIP 5–8 to OFF, as for writing parameters.
 - **Restart**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
 - **On/off**
   - UART0 · RS485-1/2: the original firmware is enough; note: reliable only without a polling master.
-  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with power/RTC (image flag bit 1); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
 - **Set pack lock (addressed off)**
   - UART0 · RS485-1/2: EMU1101-EXT from Full 1.6.4 with pack lock (image flag bit 2); release in Group0.bit4 (extended off), value per build (see function switch 0); note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Full 1.6.4 with pack lock (image flag bit 2) and power/RTC (image flag bit 1); release in Group0.bit4 (extended off), value per build (see function switch 0); release in Group0.bit3 (power/RTC), value per build (see function switch 0).
