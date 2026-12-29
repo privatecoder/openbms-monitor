@@ -10,7 +10,7 @@ import { SevIcon } from "../components/widgets";
 import { InfoIcon, helpTitle } from "../help";
 import { cn, fmt } from "../lib/utils";
 import { Chart, useDark, type Line } from "../history/Chart";
-import { exportName, packColor, shares } from "../history/data";
+import { exportName, exportScope, packColor, shares, wantsSeries } from "../history/data";
 import { forKey, type Keyed } from "../keyed";
 import { BmsHistory } from "./BmsHistory";
 import { HealthReport } from "./HealthReport";
@@ -71,13 +71,18 @@ export function History({ installation, connected, bus, packs: livePacks }: { in
   useEffect(() => { loadSites(); setHidden(new Set()); }, [site]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const info = sites?.find((s) => s.site === site);
-  // no data for this installation yet: look again every few seconds, so the first recorded rows show up
+  // no data for this installation yet: look again every few seconds, so the first recorded rows show up; while
+  // connected also later, so packs answering after the master and the end of „Alles“ follow the recording
   useEffect(() => {
-    if (!site || info || isDemo) return;
-    const id = window.setInterval(loadSites, 5000);
+    if (!site || isDemo || (info && !connected)) return;
+    const id = window.setInterval(loadSites, info ? 30_000 : 5000);
     return () => window.clearInterval(id);
-  }, [site, !!info]); // eslint-disable-line react-hooks/exhaustive-deps
-  const packs = useMemo(() => info?.packs ?? [], [info]);
+  }, [site, !!info, connected]); // eslint-disable-line react-hooks/exhaustive-deps
+  const packKey = info?.packs.join(",") ?? "";
+  const packs = useMemo(() => info?.packs ?? [], [packKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const hasSystem = !!info?.has_system;
+  // the master's rows in an export (a separate choice beside the packs)
+  const [withMaster, setWithMaster] = useState(true);
   // the installation's pairs for the report; the preview pairs neighbours
   const { pairs: storedPairs } = usePairs(installation?.id ?? null);
   const reportPairs = useMemo(() => {
@@ -106,7 +111,7 @@ export function History({ installation, connected, bus, packs: livePacks }: { in
   const dataKey = `${site}|${JSON.stringify(span)}|${packs.join(",")}|${wantCells ? cellPack : ""}`;
   const data = forKey(dataState, dataKey);
   useEffect(() => {
-    if (!site || !packs.length) { setData(null); return; }
+    if (!site || !wantsSeries(packs, hasSystem)) { setData(null); return; }
     let alive = true;
     setBusy(true);
     api.historySeries(site, from, to, packs, wantCells ? cellPack : null, MAX_POINTS)
@@ -115,22 +120,25 @@ export function History({ installation, connected, bus, packs: livePacks }: { in
       .catch((e) => { if (alive) { setData(null); setErr(String(e)); } })
       .finally(() => alive && setBusy(false));
     return () => { alive = false; };
-  }, [site, from, to, packs, wantCells, cellPack]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [site, from, to, packs, hasSystem, wantCells, cellPack]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const zoom = (a: number, b: number) => { if (data && b - a >= data.step * 4) setSpan({ from: a, to: b }); };
   const reset = () => setSpan({ preset: 24 });
   const toggleMetric = (m: Metric) => setMetrics((ms) => (ms.includes(m) ? ms.filter((x) => x !== m) : [...ms, m]));
   const shown = packs.filter((a) => !hidden.has(a));
+  const scope = exportScope(shown, hasSystem, withMaster);
+  const scopeText = [scope.packs.length ? t("hist.scopePacks", { list: scope.packs.map(no).join(", ") }) : null, scope.system ? t("hist.scopeMaster") : null]
+    .filter(Boolean).join(" + ") || t("hist.scopeNone");
 
   const doExport = async () => {
-    if (!site) return;
+    if (!site || scope.empty) return;
     setNote(null); setErr(null);
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
       const [, exports] = await api.historyDirs();
       const path = await save({ defaultPath: `${exports}/${exportName(installation?.name ?? site, format)}`, filters: [{ name: format === "csv" ? "CSV" : "JSON Lines", extensions: [format] }] });
       if (!path) return;
-      const r = await api.historyExport(site, from, to, shown, format, path);
+      const r = await api.historyExport(site, from, to, scope.packs, scope.system, format, path);
       setNote(t("hist.exported", { count: r.rows, files: r.files.map((f) => f.split(/[\\/]/).pop()).join(", ") }));
     } catch (e) { setErr(String(e)); }
   };
@@ -157,6 +165,7 @@ export function History({ installation, connected, bus, packs: livePacks }: { in
     const shareCols = shares(new Map(packs.filter((a) => data.packs[a]).map((a) => [a, data.packs[a].current])));
     for (const m of metrics) {
       if (m in PACK) {
+        if (!packs.length) continue;
         const pm = m as PackMetric;
         charts.push({ id: m, title: t(`hist.m.${m}`), unit: PACK[pm].unit, dec: PACK[pm].dec,
           lines: shown.filter((a) => data.packs[a]).map((a) => ({ label: no(a), color: packColor(a, dark), values: pm === "share" ? shareCols.get(a)! : data.packs[a][pm] })) });
@@ -215,13 +224,13 @@ export function History({ installation, connected, bus, packs: livePacks }: { in
             {hasData && (
               <>
                 <Segmented value={format} onChange={(v) => setFormat(v as "jsonl" | "csv")} items={[["csv", "CSV"], ["jsonl", "JSON Lines"]]} />
-                <Button variant="secondary" {...lockProps(decideUi("history.export", { source: null, chosen: site, demo: isDemo, entries: !!data }), t)} onClick={doExport}><Download className="h-4 w-4" />{t("hist.export")}</Button>
+                <Button variant="secondary" {...lockProps(decideUi("history.export", { source: null, chosen: site, demo: isDemo, entries: !!data && !scope.empty }), t)} onClick={doExport}><Download className="h-4 w-4" />{t("hist.export")}</Button>
               </>
             )}
             <Button variant="ghost" {...lockProps(decideUi("history.import", { source: null, chosen: site, demo: isDemo }), t)} onClick={doImport}><FileUp className="h-4 w-4" />{t("hist.import")}</Button>
           </div>
         </div>
-        {hasData && <p className="text-sm text-muted">{t("hist.exportHint")}</p>}
+        {hasData && <p className="text-sm text-muted">{t("hist.exportHint")} <span className="text-ink">{t("hist.scope", { what: scopeText })}</span></p>}
         {note && <p className="text-sm text-ok">{note}</p>}
         {err && <p className="text-sm text-alarm">{err}</p>}
       </Panel>
@@ -233,11 +242,14 @@ export function History({ installation, connected, bus, packs: livePacks }: { in
           <Panel className="space-y-4 p-5">
             <div className="space-y-2">
               <h3 className="text-sm font-medium">{t("hist.show")}</h3>
-              <div className="flex flex-wrap gap-1.5">
-                {PACK_METRICS.map((m) => <Chip key={m} on={metrics.includes(m)} onClick={() => toggleMetric(m)}>{t(`hist.m.${m}`)}</Chip>)}
-                <Chip on={metrics.includes("cells")} onClick={() => toggleMetric("cells")}>{t("hist.m.cellsChip")}</Chip>
-              </div>
-              {info?.has_system && (
+              {/* pack charts only once a pack has rows; the master's stand alone */}
+              {packs.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {PACK_METRICS.map((m) => <Chip key={m} on={metrics.includes(m)} onClick={() => toggleMetric(m)}>{t(`hist.m.${m}`)}</Chip>)}
+                  <Chip on={metrics.includes("cells")} onClick={() => toggleMetric("cells")}>{t("hist.m.cellsChip")}</Chip>
+                </div>
+              )}
+              {hasSystem && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="mr-1 text-sm text-muted">{t("hist.master")}</span>
                   {SYSTEM_METRICS.map((m) => <Chip key={m} on={metrics.includes(m)} onClick={() => toggleMetric(m)}>{t(`hist.m.${m}`)}</Chip>)}
@@ -259,7 +271,9 @@ export function History({ installation, connected, bus, packs: livePacks }: { in
                     {no(a)}
                   </button>
                 ))}
+                {hasSystem && <Chip on={withMaster} onClick={() => setWithMaster((v) => !v)}>{t("hist.scopeMaster")}</Chip>}
               </div>
+              {!packs.length && <p className="text-sm text-muted">{t("hist.systemOnly")}</p>}
               {wantCells && (
                 <label className="flex items-center gap-2 text-sm">
                   <span className="text-muted">{t("hist.cellPack")}</span>

@@ -621,8 +621,10 @@ const tauriApi = {
   /** the cell analysis of a pack from its raw rows; `slices` heatmap columns (0 = none) */
   cellAnalysis: (site: string, pack: number, from: number, to: number, devices: unknown, slices: number) =>
     invoke<CellAnalysis>("cell_analysis", { site, pack, from, to, devices, slices }),
-  historyExport: (site: string, from: number, to: number, packs: number[], format: "jsonl" | "csv", path: string) =>
-    invoke<ExportStats>("history_export", { site, from, to, packs, format, path }),
+  /** `packs` empty: no pack rows; `system`: the master's rows too. CSV with both: `<name>_master.csv` beside it, or a
+   *  fresh pair of names when that exists (the result names the files written) */
+  historyExport: (site: string, from: number, to: number, packs: number[], system: boolean, format: "jsonl" | "csv", path: string) =>
+    invoke<ExportStats>("history_export", { site, from, to, packs, system, format, path }),
   historyImport: (path: string, site: string) => invoke<ImportStats>("history_import", { path, site }),
   /** Folders the file dialogs start in: [old recordings, exports]. */
   historyDirs: () => invoke<[string, string]>("history_dirs"),

@@ -31,3 +31,14 @@ export function exportName(site: string, ext: string, now = new Date()) {
   const s = site.replace(/^.*[\\/]/, "").replace(/[^A-Za-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "") || "history";
   return `openbms_${s}_${now.getFullYear()}-${z(now.getMonth() + 1)}-${z(now.getDate())}_${z(now.getHours())}-${z(now.getMinutes())}.${ext}`;
 }
+
+/** What an export of the recording covers: the packs shown (none: no pack rows, never pack 00) and the master's rows
+ *  when the installation has them and they are chosen. `empty`: nothing to export. */
+export function exportScope(shown: number[], hasSystem: boolean, master: boolean) {
+  const system = hasSystem && master;
+  return { packs: shown, system, empty: !shown.length && !system };
+}
+
+/** The charts query the database once there is anything to show: a pack or only the master (a CAN-socket master
+ *  can answer before any pack). */
+export const wantsSeries = (packs: number[], hasSystem: boolean) => packs.length > 0 || hasSystem;

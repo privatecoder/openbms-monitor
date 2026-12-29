@@ -1098,7 +1098,8 @@ async fn cell_analysis(state: State<'_, AppState>, site: String, pack: u8, from:
         .map_err(|e| e.to_string())?
 }
 
-/// Export a span to a file the user picked (JSON Lines or CSV).
+/// Export a span to a file the user picked (JSON Lines or CSV): the chosen packs (none: no pack rows) and, with
+/// `system`, the master.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn history_export(
@@ -1107,11 +1108,12 @@ async fn history_export(
     from: i64,
     to: i64,
     packs: Vec<u8>,
+    system: bool,
     format: Format,
     path: String,
 ) -> Result<history::ExportStats, String> {
     let db = history_path(&state)?;
-    tauri::async_runtime::spawn_blocking(move || history::export(&history::reader(&db)?, &site, from, to, &packs, format, std::path::Path::new(&path)))
+    tauri::async_runtime::spawn_blocking(move || history::export(&history::reader(&db)?, &site, from, to, &packs, system, format, std::path::Path::new(&path)))
         .await
         .map_err(|e| e.to_string())?
 }

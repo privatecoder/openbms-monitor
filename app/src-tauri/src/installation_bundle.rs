@@ -84,7 +84,7 @@ pub fn export(store: &Shared<Option<Store>>, history_db: Option<&Path>, logs_dir
         if let (true, Some(db)) = (with_recording, history_db) {
             let reader = history::reader(db)?;
             let packs = history::site_packs(&reader, inst)?;
-            history::export(&reader, inst, i64::MIN, i64::MAX, &packs, history::Format::Jsonl, &rec)?;
+            history::export(&reader, inst, i64::MIN, i64::MAX, &packs, true, history::Format::Jsonl, &rec)?;
             history::export_events(&reader, inst, &ev)?;
             w.add(RECORDING, std::fs::File::open(&rec).map_err(|e| e.to_string())?)?;
             w.add(EVENTS, std::fs::File::open(&ev).map_err(|e| e.to_string())?)?;
