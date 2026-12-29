@@ -342,7 +342,7 @@ fn rules(infos: &[(String, Option<firmware::ImageInfo>)]) -> Value {
     r.insert("version_fits".into(), rule(&["reported", "image"], cases));
 
     let found_of = |id: Option<&str>, kind: &'static str| {
-        let info = id.and_then(&info_of);
+        let info = id.and_then(info_of);
         Found { kind, info, state: None, trusted: false, master: Master::No0x64 }
     };
     let mut cases = vec![];
