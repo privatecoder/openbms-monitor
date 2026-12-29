@@ -78,6 +78,14 @@ describe("the simulator's mirrors of the backend's rules (sim.vectors.json)", ()
     }
   });
   it("u0_marker", () => { for (const c of table("u0_marker")) expect(R.u0Marker(...(c.in as [string, boolean, R.ImageKind])), JSON.stringify(c.in)).toEqual(c.out); });
+  it("release_target, polling_after_release", () => {
+    for (const c of table("release_target")) expect(R.releaseTarget(...(c.in as [number | null, number | null, boolean])), JSON.stringify(c.in)).toBe(c.out);
+    for (const c of table("polling_after_release")) expect(R.pollingAfterRelease(c.in[0] as number), JSON.stringify(c.in)).toBe(c.out);
+  });
+  it("proof_state, proof_serial", () => {
+    for (const c of table("proof_state")) expect(R.proofState(...(c.in as [boolean, boolean, boolean])), JSON.stringify(c.in)).toBe(c.out);
+    for (const c of table("proof_serial")) expect(R.proofSerial(...(c.in as [string | null, string | null])), JSON.stringify(c.in)).toBe(c.out);
+  });
   it("serial_states", () => {
     for (const c of table("serial_states")) expect(R.serialStates(c.in[0] as number[], c.in[1] as [number, string | null][], c.in[2] as number[]), JSON.stringify(c.in)).toEqual(c.out);
   });

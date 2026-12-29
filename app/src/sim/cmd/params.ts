@@ -212,7 +212,7 @@ export const params: Handlers = {
     await w.clock.sleep(400);
     const inst = w.store.get(l.installation!);
     if (a.on) { if (p.marker === "off") inst.expected_slaves = p.slaves; p.marker = "on"; p.slaves = 0; }
-    else { p.marker = "off"; p.slaves = inst.expected_slaves ?? p.dip_slaves; inst.expected_slaves = null; }
+    else { p.marker = "off"; p.slaves = p.dip_slaves; inst.expected_slaves = null; }
     inst.marker_last_on = a.on; w.store.writes += 1;
     return w.markerView(p, l.bus, l.gen);
   },

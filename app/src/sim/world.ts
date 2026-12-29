@@ -241,7 +241,8 @@ export class World {
     const amps = currents(models, total);
     const bankAmps = [...amps.values()].reduce((s, x) => s + x, 0);
     const bus = busVoltage(models, bankAmps);
-    if (l.bus === "can" && this.answers(packs.get(0))) send("system", { values: systemOf(models, bankAmps, bus), error: null });
+    const m = packs.get(0);
+    if (l.bus === "can" && this.answers(m)) send("system", { values: this.masterReport(packs, amps, bus), error: null });
     for (const a of this.polled) {
       const p = packs.get(a);
       if (l.bus === "pack" && p && this.only9600(p)) { send("pack", { address: a, telemetry: null, status: null, error: "timeout", read_at: null }); continue; }
@@ -255,6 +256,13 @@ export class World {
         if (!r.saved.includes(a)) r.saved = [...r.saved, a].sort((x, y) => x - y);
       }
     }
+  }
+
+  /** the master's system values: itself and the slaves it polls now (halted or with DIP 5–8 OFF: only itself), with
+   *  their currents and capacities; the bus voltage stays the physical bank's */
+  masterReport(packs: Map<number, SimPack>, amps: Map<number, number>, bus: number) {
+    const members = [0, ...this.masterPolls(packs)].map((a) => packs.get(a)).filter((p): p is SimPack => !!p);
+    return systemOf(members.map((p) => p.model), members.reduce((s, p) => s + (amps.get(p.address) ?? 0), 0), bus);
   }
 
   /** what a meter shows now at the bus or at a pair's switch (V) */

@@ -647,6 +647,13 @@ fn rules(infos: &[(String, Option<firmware::ImageInfo>)]) -> Value {
         }
     }
     r.insert("proof_state".into(), rule(&["required", "stored", "failed"], cases));
+    let mut cases = vec![];
+    for before in [None, Some("SIM-BMS-0001")] {
+        for after in [None, Some("SIM-BMS-0001"), Some("SIM-BMS-0002")] {
+            cases.push((json!([before, after]), json!(firmware::proof_serial(before, after.map(String::from)))));
+        }
+    }
+    r.insert("proof_serial".into(), rule(&["before", "after"], cases));
     Value::Object(r)
 }
 

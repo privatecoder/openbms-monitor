@@ -24,6 +24,8 @@ export interface SimControl {
   meter(point: "bus" | "switch", plus?: number): number;
   silent(address: number, on: boolean): void; swapBoard(address: number, bms: string): void;
   changeBehind(address: number, index: number, raw: number): void;
+  /** set DIP 5–8 of the master (the slaves it polls once its marker is off), e.g. C′: all OFF */
+  dip(slaves: number): void;
   fault(spec: string): void; clearFaults(): void;
   linkLost(): void; tryClose(): void;
   restartApp(): void; reset(): void;
@@ -60,6 +62,7 @@ function control(w: World, s: Scenario): SimControl {
     silent: (address, on) => { const p = w.bank.get(address) ?? w.bench.get(address); if (p) p.answers = on ? "silent" : "ok"; },
     swapBoard: (address, bms) => { const p = w.bank.get(address) ?? w.bench.get(address); if (p) p.bms = bms; },
     changeBehind: (address, index, raw) => { const p = w.bank.get(address); if (p) { if (index < 0) p.switches[-index - 1] = raw; else p.raws[index] = raw; } },
+    dip: (slaves) => { const m = w.bank.get(0); if (m) { m.dip_slaves = slaves; if (m.marker !== "on") m.slaves = slaves; } },
     fault: (spec) => w.faults.add(parseFaults(spec)),
     clearFaults: () => w.faults.clear(),
     linkLost: () => { if (w.link) { w.close(); send("link-lost", w.pick("Verbindung vom Gateway geschlossen (simuliert)", "connection closed by the gateway (simulated)")); } },
