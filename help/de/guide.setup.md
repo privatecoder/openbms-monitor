@@ -12,7 +12,7 @@ Alles, was die App über eine Bank speichert, gehört zu einer Anlage. Die Schri
 5. Verbinden: In der Seitenleiste unter „Verbindung“ ist die Anlage gewählt; Bus wählen (die App füllt den gespeicherten Anschluss ein), dann „Verbinden“. Erwartet: „Verbunden“ und die gefundenen Packs. Antwortet nichts, sagt die App, was sie gehört hat. → [Verbindung](#topic.connection)
 6. Die Bank bestätigen, je nach Zeile in der Seitenleiste: → [Anlagen](#topic.installations)
    - **„Diese Anlage kennt die Platinen … noch nicht“**
-     1. Sind es die Packs dieser Bank, „Ja, übernehmen“. Erwartet: Die Aufzeichnung beginnt, in Anlagen stehen die Platinen je Adresse.
+     1. Sind es die Packs dieser Bank, „Ja, übernehmen“. Erwartet: In Anlagen stehen die Platinen je Adresse. Die Aufzeichnung ist standardmäßig aus; eingeschaltet zeichnet sie die gewählten Daten auf.
    - **Rote Zeile: „… gehört zur Anlage „B““**
      1. Hängt hier eine andere Bank, „Trennen“ oder „Mit „B“ verbinden“; nur für eine wirklich umgezogene Platine „Trotzdem … übernehmen“.
    - **„Pack(s) ohne Seriennummer“**
