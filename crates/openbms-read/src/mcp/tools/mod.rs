@@ -131,3 +131,6 @@ pub fn error_value(f: &Fail) -> Value {
     }
     v
 }
+
+#[cfg(test)]
+mod tests;
