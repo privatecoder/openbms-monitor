@@ -117,20 +117,43 @@ impl DayPage {
         k
     }
 
-    /// The pinned page of a cursor; any value out of shape or bounds is a field error.
-    pub fn of(c: &Cursor, days: impl Fn(i64, i64) -> Vec<i64>, max_span: i64) -> Res<DayPage> {
+    /// The pinned page of a cursor; any value out of shape or bounds, or not matching the explicit arguments of the
+    /// call (`explicit`), is a field error. `clamped`: the pinned period may lie inside the asked one (the health report
+    /// clamps it to the recording).
+    pub fn of(c: &Cursor, days: impl Fn(i64, i64) -> Vec<i64>, max_span: i64, explicit: &Explicit, clamped: bool) -> Res<DayPage> {
         let bad = || Fail::arg("cursor");
         let (from, to, day, off) = (c.key[0], c.key[1], c.key[2], c.key[3]);
-        if to <= from || to - from > max_span {
+        // plausible times only (1970 … 2200), then a span that cannot overflow
+        let t_ok = |t: i64| (0..=7_258_118_400_000).contains(&t);
+        if !t_ok(from) || !t_ok(to) || to <= from || to.checked_sub(from).is_none_or(|s| s > max_span) {
             return Err(bad());
         }
         let packs: Vec<u8> = c.key[4..].iter().map(|p| u8::try_from(*p).ok().filter(|p| *p <= openbms_proto::address::DIP_MAX)).collect::<Option<_>>().ok_or_else(bad)?;
+        // as resolved on page one: ascending, each once
+        if packs.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(bad());
+        }
         let off = usize::try_from(off).ok().filter(|o| *o < packs.len().max(1)).ok_or_else(bad)?;
+        let fits = |pinned: i64, asked: Option<i64>, inside: bool| asked.is_none_or(|a| if clamped { inside } else { pinned == a });
+        if !fits(from, explicit.from, explicit.from.is_some_and(|a| from >= a)) || !fits(to, explicit.to, explicit.to.is_some_and(|a| to <= a)) {
+            return Err(bad());
+        }
+        if explicit.packs.as_ref().is_some_and(|p| *p != packs) {
+            return Err(bad());
+        }
         if !days(from, to).contains(&day) {
             return Err(bad());
         }
         Ok(DayPage { from, to, day, pack_off: off, packs })
     }
+}
+
+/// The arguments a continuation must agree with (omitted ones were resolved on page one and are pinned).
+#[derive(Debug, Default)]
+pub struct Explicit {
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+    pub packs: Option<Vec<u8>>,
 }
 
 /// A stable hash of a tool's filter arguments (cursor and limit excluded).

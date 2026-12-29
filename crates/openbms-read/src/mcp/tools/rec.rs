@@ -454,11 +454,12 @@ pub fn daily_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
         return Err(Fail::arg("to"));
     }
     let asked = packs_arg(args, "packs")?;
+    let explicit = crate::mcp::ctx::explicit(args)?;
     let filter = filter_hash(args, &["from", "to", "packs"]);
     let resume = Cursor::resume(super::cursor_arg(args)?, "daily_summary", &inst.id, ctx.policy.scope_tag(), filter, 4..=20)?;
     let h = ctx.history()?;
     let page = match &resume {
-        Some(c) => DayPage::of(c, crate::query::health::local_days, MAX_DAILY_SPAN)?,
+        Some(c) => DayPage::of(c, crate::query::health::local_days, MAX_DAILY_SPAN, &explicit, false)?,
         None => {
             let days = crate::query::health::local_days(from, to);
             DayPage { from, to, day: days.first().copied().unwrap_or(from), pack_off: 0, packs: packs_of(&h, &inst.id, asked)? }

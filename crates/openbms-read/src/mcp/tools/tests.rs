@@ -255,6 +255,40 @@ fn forged_cursors_are_field_errors_never_panics() {
     assert_eq!(rec::history_rows(&c, &a).err().unwrap().field, Some("cursor"));
 }
 
+/// Day continuations: the moving default end is resolved on page one only, and pinned fields must agree with the
+/// explicit arguments and lie in bounds.
+#[test]
+fn day_cursors_keep_the_request_and_refuse_other_pins() {
+    let _heap = shared();
+    use crate::mcp::cursor::{filter_hash, Cursor};
+    let dir = crate::fixture::temp_dir("tools-daypins");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 30);
+    let scope = c.policy.scope_tag();
+    let seal = |tool: &str, args: &Value, keys: &[&str], key: Vec<i64>| Cursor { tool: tool.into(), inst: "inst-a".into(), scope, filter: filter_hash(args, keys), key, hwm: 0 }.encode();
+    // health: an explicit start that has meanwhile moved beyond 366 days before now; its continuation still works
+    let from = base - 367 * 86_400_000;
+    let args = json!({ "installation": "inst-a", "from": t(from), "packs": [0] });
+    let pinned_to = from + 300 * 86_400_000;
+    let day = crate::query::health::local_days(from, pinned_to)[1];
+    let mut a = args.clone();
+    a["cursor"] = json!(seal("health_report", &args, &["from", "to", "packs", "pairs"], vec![from, pinned_to, day, 0, 0]));
+    assert!(analysis::health_report(&c, &a).is_ok());
+    // daily: pins that disagree with the explicit arguments, are out of order or overflow
+    let args = json!({ "installation": "inst-a", "from": t(base - 86_400_000), "to": t(base), "packs": [0, 1] });
+    let d0 = crate::query::health::local_days(base - 86_400_000, base)[0];
+    for key in [
+        vec![base - 86_400_000 + 1, base, d0, 0, 0, 1],
+        vec![base - 86_400_000, base, d0, 0, 1, 0],
+        vec![base - 86_400_000, base, d0, 0, 0],
+        vec![i64::MIN, i64::MAX, d0, 0, 0, 1],
+    ] {
+        let mut a = args.clone();
+        a["cursor"] = json!(seal("daily_summary", &args, &["from", "to", "packs"], key.clone()));
+        assert_eq!(rec::daily_summary(&c, &a).err().map(|e| e.field), Some(Some("cursor")), "{key:?}");
+    }
+}
+
 #[test]
 fn a_chart_of_sixteen_packs_and_every_metric_fits_on_a_coarser_grid() {
     let _heap = shared();

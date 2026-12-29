@@ -121,6 +121,17 @@ pub fn packs_arg(args: &Value, key: &'static str) -> Res<Option<Vec<u8>>> {
     }
 }
 
+/// `from` / `to` as given (None when omitted), for a continuation: the moving defaults are resolved on page one only.
+pub fn explicit(args: &Value) -> Res<crate::mcp::cursor::Explicit> {
+    let t = |key: &'static str| -> Res<Option<i64>> {
+        match opt_str(args, key)? {
+            None => Ok(None),
+            Some(s) => crate::mcp::out::parse_t(s).map(Some).ok_or(Fail::arg(key)),
+        }
+    };
+    Ok(crate::mcp::cursor::Explicit { from: t("from")?, to: t("to")?, packs: packs_arg(args, "packs")? })
+}
+
 /// `from` / `to` as RFC 3339; `to` after `from`.
 pub fn range(args: &Value, default_days: Option<i64>) -> Res<(i64, i64)> {
     let now = chrono::Utc::now().timestamp_millis();

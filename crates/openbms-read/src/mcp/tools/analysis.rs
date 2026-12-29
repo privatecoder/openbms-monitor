@@ -28,10 +28,13 @@ fn rounded(v: Value, digits: i32) -> Value {
 
 pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = str_arg(args, "installation")?;
-    let (from, to) = range(args, Some(30))?;
+    // page one resolves the period (moving defaults: the last 30 days up to now); a continuation uses its pinned one
+    let continued = super::cursor_arg(args)?.is_some();
+    let (from, to) = if continued { (0, 1) } else { range(args, Some(30))? };
     if to - from > MAX_SPAN {
         return Err(Fail::arg("from"));
     }
+    let explicit = crate::mcp::ctx::explicit(args)?;
     let asked = packs_arg(args, "packs")?;
     let asked_pairs: Option<Vec<Pair>> = match args.get("pairs") {
         None | Some(Value::Null) => None,
@@ -65,7 +68,7 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
     let h = ctx.history()?;
     // the period (clamped to the recording) and the packs are resolved once and pinned in the cursor
     let pinned = match &resume {
-        Some(c) => DayPage::of(c, health::local_days, MAX_SPAN)?,
+        Some(c) => DayPage::of(c, health::local_days, MAX_SPAN, &explicit, true)?,
         None => {
             let Some((from, to)) = health::site_span(&h.conn, &inst.id, from, to).map_err(|e| h.fail_of(&e))? else {
                 return Ok(Out {
