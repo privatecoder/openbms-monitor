@@ -204,7 +204,8 @@ function NotifySection({ scope }: { scope: string | null }) {
   const usable = !decideUi("notifications.toggle", nf).locked;
   const set = (next: Partial<NotifySettings>) => {
     void save("notifications", { ...n, ...next }).then((e) => {
-      if (e === null) return;
+      // thresholds prepared while off: say they are kept, but nothing is sent yet
+      if (e === null) { setNote(!(next.enabled ?? n.enabled) ? { text: t("notify.savedOff"), failed: false } : null); return; }
       const k = errorKey(e);
       setNote({ text: t("notify.saveFailed", { err: t(k.key, k.params) }), failed: true });
     });

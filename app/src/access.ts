@@ -256,6 +256,7 @@ export const ACCESS_HINTS = {
   "clock.canBus": ["set-clock"],
   "bmsh.needConnection": ["read-history"],
   "bmsh.canBus": ["read-history"],
+  "bmsh.canBusNoReply": ["read-history"],
   "par.needConnection": ["read-parameters"],
   "par.canBus": ["read-parameters", "write-parameters"],
   "ctl.canUnsupported": ["restart", "power-on-off"],

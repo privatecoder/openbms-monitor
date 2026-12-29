@@ -20,13 +20,18 @@ pub struct ImageBits {
 }
 
 /// The image flags and read capabilities of the pack at `address` from its own 0x64/03 on the current link, for the
-/// functions that depend on them (hard stop choice, diagnosis, the reads of the read-capability bits) on either bus. None: no answer,
-/// or a build the app does not support.
+/// functions that depend on them (hard stop choice, diagnosis, the reads of the read-capability bits) on either bus.
+/// None: a build the app does not support; an error: no (valid) answer, so the caller can tell „not offered“ from
+/// „worth asking again“.
 #[tauri::command]
 pub async fn pack_image_flags(state: State<'_, AppState>, address: u8) -> Result<Option<ImageBits>, String> {
     let PackAction { guard: _guard, link, .. } = PackAction::read(&state, address, "identity")?;
-    let info = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(c.maint_info(address).ok()))?;
-    Ok(info.filter(|i| i.supported()).map(|i| ImageBits { flags: i.image_flags(), read_caps: i.read_caps }))
+    let info = with_link(&state.conn, &state.flashing, &state.link, &link, |c| c.maint_info(address))?;
+    Ok(supported_bits(&info))
+}
+
+fn supported_bits(info: &openbms_proto::ExtInfo) -> Option<ImageBits> {
+    info.supported().then(|| ImageBits { flags: info.image_flags(), read_caps: info.read_caps })
 }
 
 #[tauri::command]

@@ -90,9 +90,12 @@ export type UiAction =
   | "bmsHistory.cancel"
   /** BMS history: save what was read (`entries`) */
   | "bmsHistory.save"
+  /** BMS history over the CAN socket: the pack's 64/03 got no answer on this link (`available: false`): ask it again
+   *  on a click, nothing written */
+  | "bmsHistory.recheck"
   /** notifications on or off (of the chosen installation) */
   | "notifications.toggle"
-  /** a notification threshold (only while they are on) */
+  /** a notification threshold (also while they are off, to prepare them) */
   | "notifications.field"
   /** record the master's system values (`available`: the CAN socket has them) */
   | "recording.system"
@@ -425,11 +428,13 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       return f.reading ? show() : hide;
     case "bmsHistory.save":
       return f.entries && !f.reading ? show() : hide;
+    case "bmsHistory.recheck":
+      if (!f.connected || f.bus !== "can" || f.demo || f.available !== false) return hide;
+      return f.busy || f.reading ? lock("lock.busy") : show();
     case "notifications.toggle":
     case "notifications.field":
       if (!f.chosen) return lock("lock.noInstallation");
-      if (f.loaded === false) return lock("lock.loading");
-      return action === "notifications.field" && !f.enabled ? lock("lock.notifyOff") : show();
+      return f.loaded === false ? lock("lock.loading") : show();
     case "recording.system":
       return f.available ? show() : lock("rec.systemUnavailable");
     case "capture.toggle":

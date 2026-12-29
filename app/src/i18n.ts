@@ -712,6 +712,8 @@ const resources = {
         needConnection: "Zum Lesen verbinden. {{access}}",
         canBus: "Dieses Pack bietet die Historie über die CAN-Buchse nicht an. {{access}}",
         canBusAsking: "Frage das Pack, ob es die Historie über die CAN-Buchse anbietet …",
+        canBusNoReply: "Keine Antwort auf die Frage, ob dieses Pack die Historie über diesen Anschluss anbietet (z. B. Original-Firmware). {{access}}",
+        askAgain: "Erneut fragen",
         arch: {
           saved_one: "Archiviert: 1 neuer Datensatz.", saved_other: "Archiviert: {{count}} neue Datensätze.",
           "view-only": "Nicht archiviert: Nur ansehen speichert nichts. Die Tabelle zeigt diese Lesung; als CSV speichern, solange sie da ist.",
@@ -806,7 +808,7 @@ const resources = {
         needInstallation: "Nur mit einer gewählten Anlage („Nur ansehen“ meldet nichts).",
         canNoSerial: "Für diese Anlage ist keine Batterie-Seriennummer des Masters gespeichert. Einmal über den RS485-1/2-Bus mit dieser Anlage verbinden: Die App liest die Seriennummern und speichert sie mit der Platine des Masters (Adresse 0), ein neuer Master wird dabei übernommen.",
         packsWaiting: "Noch kein Pack dieser Anlage bestätigt: Mitteilungen beginnen, sobald die Packs übernommen sind (Packs ohne Seriennummer melden nichts).",
-        saveFailed: "Nicht gespeichert: {{err}}",
+        saveFailed: "Nicht gespeichert: {{err}}", savedOff: "Gespeichert · Meldungen aus",
         test: "Test-Mitteilung senden", testSent: "Gesendet. Erscheint nichts, die Mitteilungen der App in den Systemeinstellungen erlauben.", testFailed: "Nicht gesendet: {{err}}",
         msg: {
           title: "OpenBMS Monitor: {{name}}",
@@ -857,7 +859,6 @@ const resources = {
         notWritable: "Für diese Spalte bietet die Verbindung kein Schreiben an.",
         notOffered: "Über diese Verbindung und für dieses Pack nicht verfügbar.",
         noInstallation: "Erst in der Seitenleiste eine Anlage wählen.",
-        notifyOff: "Erst die Benachrichtigungen einschalten.",
         demo: "In der Vorschau nicht verfügbar.",
         captureFull: "Der Mitschnitt ist voll: erst exportieren oder leeren.",
         nothing: "Noch nichts vorhanden.",
@@ -2074,6 +2075,8 @@ const resources = {
         needConnection: "Connect to read. {{access}}",
         canBus: "This pack does not offer the history via the CAN socket. {{access}}",
         canBusAsking: "Asking the pack whether it offers the history via the CAN socket …",
+        canBusNoReply: "No answer to whether this pack offers the history on this port (e.g. original firmware). {{access}}",
+        askAgain: "Ask again",
         arch: {
           saved_one: "Archived: 1 new record.", saved_other: "Archived: {{count}} new records.",
           "view-only": "Not archived: View only stores nothing. The table shows this read; save it as CSV while it is there.",
@@ -2168,7 +2171,7 @@ const resources = {
         needInstallation: "Only with an installation chosen (“View only” reports nothing).",
         canNoSerial: "No master battery serial is stored for this installation. Connect once over the RS485-1/2 bus with this installation: the app reads the serial numbers and stores them with the master's board (address 0); a new master is adopted on the way.",
         packsWaiting: "No pack of this installation confirmed yet: notifications start once the packs are adopted (packs without a serial number report nothing).",
-        saveFailed: "Not saved: {{err}}",
+        saveFailed: "Not saved: {{err}}", savedOff: "Saved · notifications off",
         test: "Send test notification", testSent: "Sent. If nothing appears, allow the app's notifications in the system settings.", testFailed: "Not sent: {{err}}",
         msg: {
           title: "OpenBMS Monitor: {{name}}",
@@ -2219,7 +2222,6 @@ const resources = {
         notWritable: "The connection offers no write for this column.",
         notOffered: "Not available over this connection and for this pack.",
         noInstallation: "Choose an installation in the sidebar first.",
-        notifyOff: "Switch the notifications on first.",
         demo: "Not available in the preview.",
         captureFull: "The capture is full: export or clear it first.",
         nothing: "Nothing there yet.",
