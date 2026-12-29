@@ -65,7 +65,16 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
         return Err(Fail::new(if cancel.is_cancelled() { Code::Cancelled } else { Code::Busy }, 132));
     };
     let interrupts: crate::mcp::ctx::Interrupts = Default::default();
-    let ctx = Ctx { root: env.root.clone(), policy: policy.clone(), deadline: deadline.clone(), shown: Default::default(), live: env.live.clone(), interrupts: interrupts.clone() };
+    let overran: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+    let ctx = Ctx {
+        root: env.root.clone(),
+        policy: policy.clone(),
+        deadline: deadline.clone(),
+        shown: Default::default(),
+        live: env.live.clone(),
+        interrupts: interrupts.clone(),
+        overran: overran.clone(),
+    };
     let flag = deadline.cancelled.clone();
     let run = tool.run;
     let worker = tokio::task::spawn_blocking(move || {
@@ -80,10 +89,12 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
         let (flag, cancel, interrupts, at) = (flag.clone(), cancel.clone(), interrupts.clone(), deadline.at);
         tokio::spawn(async move {
             loop {
-                let stop = cancel.is_cancelled() || std::time::Instant::now() >= at;
-                if stop {
+                // the flag stands for a cancellation only; expiry is told by the clock (the stop reasons stay apart)
+                let cancelled = cancel.is_cancelled();
+                if cancelled {
                     flag.store(true, Ordering::Relaxed);
                 }
+                let stop = cancelled || std::time::Instant::now() >= at;
                 if let Ok(v) = interrupts.lock() {
                     for (h, own) in v.iter() {
                         if stop || std::time::Instant::now() >= *own {
@@ -99,12 +110,15 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
     watcher.abort();
     gate.queued.fetch_sub(1, Ordering::SeqCst);
     let (result, shown) = joined.map_err(|_| Fail::new(Code::Internal, 133))?;
-    let out: Out = result?;
-    // finished after the deadline or a cancellation: no result, whatever the tool computed
+    // the stop reason first, whatever the tool reported: a cancellation, then an expired call or an overrun
+    // maintenance budget; only then the tool's own result
     if cancel.is_cancelled() {
         return Err(Fail::new(Code::Cancelled, 135));
     }
-    deadline.check()?;
+    if std::time::Instant::now() >= deadline.at || overran.load(Ordering::SeqCst) {
+        return Err(Fail::new(Code::Deadline, 137));
+    }
+    let out: Out = result?;
     publish(env, &policy, out, &shown, tool.expert)
 }
 
@@ -295,6 +309,45 @@ mod tests {
             assert_eq!(v["live"], "out_of_scope");
             assert!(v.get("packs").is_none());
         }
+    }
+
+    /// A maintenance read held past its 2 s budget (outside any statement) discards the result inside a longer call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_maintenance_read_past_its_budget_fails_the_call() {
+        fn slow_store(ctx: &Ctx, _: &Value) -> Res<Out> {
+            let m = ctx.maint()?;
+            std::thread::sleep(crate::db::MAINT_BUDGET + Duration::from_millis(200));
+            drop(m);
+            Ok(Out::new(Value::Bool(true)))
+        }
+        let e = env("run-maint", &on());
+        drop(crate::fixture::maintenance(&e.root.as_ref().unwrap().path().join("maintenance.sqlite")));
+        let mut t = tool(slow_store);
+        t.class = Class::Heavy;
+        assert_eq!(call(&Gate::default(), &e, t, Value::Null, CancelFlag::default()).await.unwrap_err().code, Code::Deadline);
+    }
+
+    /// Cancellation during SQL answers `cancelled`, an expired call `deadline`, whatever the tool's own error says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_stop_reason_decides_the_answer() {
+        fn sql_loop(ctx: &Ctx, _: &Value) -> Res<Out> {
+            let h = ctx.history()?;
+            h.conn.query_row("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n", [], |r| r.get::<_, i64>(0)).map_err(|e| crate::error::sqlite(&e))?;
+            Ok(Out::new(Value::Null))
+        }
+        let e = env("run-reason", &on());
+        drop(crate::fixture::history(&e.root.as_ref().unwrap().path().join("history.sqlite")));
+        let f = CancelFlag::default();
+        let gate = Gate::default();
+        let mut t = tool(sql_loop);
+        t.class = Class::Heavy;
+        let (r, _) = tokio::join!(call(&gate, &e, t, Value::Null, f.clone()), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            f.cancel();
+        });
+        assert_eq!(r.unwrap_err().code, Code::Cancelled, "not deadline");
+        let t = tool(sql_loop);
+        assert_eq!(call(&gate, &e, t, Value::Null, CancelFlag::default()).await.unwrap_err().code, Code::Deadline, "the 3 s class expired");
     }
 
     /// A tool that does its work in Rust and ignores the flag still publishes nothing after a cancellation.

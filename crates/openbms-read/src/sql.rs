@@ -303,7 +303,12 @@ pub fn run(c: &Connection, nonce: &str, sql: &str, site: i64, params: &[f64], ma
         let mut rows = st.raw_query();
         let mut out = vec![];
         let mut truncated = false;
-        while let Some(r) = rows.next().map_err(|e| crate::error::sqlite(&e))? {
+        // a step refused by the authorizer (a pragma table function, …) is a rejected query, not a server error
+        let step = |e: rusqlite::Error| match crate::error::sqlite(&e).code {
+            Code::Deadline | Code::Cancelled | Code::RangeTooLarge | Code::Busy => crate::error::sqlite(&e),
+            _ => rejected(121),
+        };
+        while let Some(r) = rows.next().map_err(step)? {
             if out.len() == max_rows {
                 truncated = true;
                 break;
@@ -440,6 +445,10 @@ mod tests {
             "INSERT INTO meta(key, value) VALUES('a', 'b')",
             "WITH x AS (SELECT site FROM sites) SELECT * FROM x",
             "SELECT * FROM sqlite_master",
+            "SELECT count(*) FROM pragma_table_list",
+            "SELECT name FROM pragma_table_info('pack')",
+            "SELECT count(*) FROM pragma_function_list",
+            "SELECT count(*) FROM pragma_database_list",
             "SELECT * FROM temp.sqlite_master",
             "SELECT value FROM meta",
             "SELECT v_pack.t, sites.site FROM v_pack JOIN sites ON sites.id = v_pack.site",

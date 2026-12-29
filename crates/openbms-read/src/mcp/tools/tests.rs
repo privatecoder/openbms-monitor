@@ -20,7 +20,7 @@ fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
 }
 
 fn ctx(dir: &std::path::Path, secs: u64) -> Ctx {
-    Ctx { root: DataRoot::at(dir), policy: Policy { enabled: true, sql: true, ..Policy::default() }, deadline: Deadline::after(Duration::from_secs(secs)), shown: Default::default(), live: None, interrupts: Default::default() }
+    Ctx { root: DataRoot::at(dir), policy: Policy { enabled: true, sql: true, ..Policy::default() }, deadline: Deadline::after(Duration::from_secs(secs)), shown: Default::default(), live: None, interrupts: Default::default(), overran: Default::default() }
 }
 
 fn t(ms: i64) -> String {

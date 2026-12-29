@@ -20,6 +20,8 @@ pub struct Ctx {
     pub live: Option<PathBuf>,
     /// every connection this call opened, with its own deadline: the watchdog interrupts it on cancellation or expiry
     pub interrupts: Interrupts,
+    /// a connection of this call was still open after its own deadline (`ReadTxn::overran`)
+    pub overran: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The interrupt handles of a call's open connections and their deadlines.
@@ -44,10 +46,11 @@ impl Ctx {
     }
 
     /// A connection opened elsewhere (the SQL tool's), watched like the others.
-    pub fn watched(&self, t: ReadTxn) -> Res<ReadTxn> {
+    pub fn watched(&self, mut t: ReadTxn) -> Res<ReadTxn> {
         if let Ok(mut v) = self.interrupts.lock() {
             v.push((t.interrupt_handle(), t.deadline.at));
         }
+        t.overran = Some(self.overran.clone());
         Ok(t)
     }
 

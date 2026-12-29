@@ -136,6 +136,19 @@ pub enum DbFile {
 pub struct ReadTxn {
     pub conn: Connection,
     pub deadline: Deadline,
+    /// set when the transaction is closed after its deadline (a maintenance read held its lock too long, even if no
+    /// statement ran at that moment): the call's result is then discarded
+    pub overran: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for ReadTxn {
+    fn drop(&mut self) {
+        if let Some(f) = &self.overran {
+            if Instant::now() > self.deadline.at {
+                f.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 impl ReadTxn {
@@ -185,7 +198,7 @@ pub fn open(root: Option<&DataRoot>, file: DbFile, deadline: &Deadline, setup: i
     }
     setup(&conn).or_fail()?;
     conn.execute_batch("PRAGMA query_only = ON").or_fail()?;
-    Ok(ReadTxn { conn, deadline: deadline.clone() })
+    Ok(ReadTxn { conn, deadline: deadline.clone(), overran: None })
 }
 
 /// `user_version` 1 and `meta.migration` equal to the reader's count.
