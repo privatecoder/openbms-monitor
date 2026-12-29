@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RULES, afterUart1Write, keepProof, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, violations, fullRequests } from "./paramWrite";
+import { RULES, afterUart1Write, keepProof, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, verified, violations, fullRequests } from "./paramWrite";
 import { KEYS, UNITS, type Parameters, type Source } from "./params";
 
 /** A synthetic, plausible configuration (display values, P0..P86). */
@@ -330,5 +330,22 @@ describe("pack column re-read after a write", () => {
   it("a read with its own proof (also none) wins, another link keeps nothing", () => {
     expect(keepProof(col(p({ patch })), col(p({ patch: null }))).read?.patch).toBeNull();
     expect(keepProof(col(p({ patch })), col(p(), "L2")).read?.patch).toBeUndefined();
+  });
+});
+
+describe("a write whose read-back failed", () => {
+  const read = (raws: number[], switches: number[]): Parameters => ({ address: 1, device_name: "SYN", function_switches: switches,
+    parameters: raws.map((raw, index) => ({ index, key: KEYS[index], raw: raw < 0 ? raw + 0x10000 : raw, value: 0, unit: UNITS[index] })) });
+  const SW = [2, 0, 0, 0, 0, 0, 0, 0];
+  it("the next read compares with what was sent and the mark goes", () => {
+    const sent = set({ 0: 3500 });
+    const was: Source = { id: "pack-1", kind: "pack", address: 1, label: "01", requested: { raws: sent, switches: SW } };
+    const landed = verified(was, { id: "pack-1", kind: "pack", address: 1, label: "01", read: read(sent, SW) });
+    expect(landed.requested).toBeUndefined();
+    expect([...landed.notTaken!.params, ...landed.notTaken!.switches]).toEqual([]);
+    const missed = verified(was, { id: "pack-1", kind: "pack", address: 1, label: "01", read: read(good(), [0, 0, 0, 0, 0, 0, 0, 0]) });
+    expect([[...missed.notTaken!.params], [...missed.notTaken!.switches]]).toEqual([[0], [0]]);
+    // a column without an open write is left as read
+    expect(verified({ id: "pack-1", kind: "pack", label: "01" }, { id: "pack-1", kind: "pack", label: "01", read: read(good(), SW) }).notTaken).toBeUndefined();
   });
 });

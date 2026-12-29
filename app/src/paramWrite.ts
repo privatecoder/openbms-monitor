@@ -165,6 +165,24 @@ export function applyChange(c: ParamChange, raws: Raws, switches: number[]): { r
   };
 }
 
+/** The run's change as one target takes it: the Group0 bits it keeps by its own proof (`keep`, e.g. bit 4 of a Light
+ *  pack, the hard stop) taken out, so neither the plan nor a retry sends them. */
+export function changeFor(c: ParamChange, keep: number): ParamChange {
+  return { params: c.params, mask: c.mask.map((m, g) => (g === 0 ? m & ~keep & 0xff : m)), bits: c.bits.map((b, g) => (g === 0 ? b & ~keep & 0xff : b)) };
+}
+
+/** The source's switch changes a target keeps as it has them (`keep`): shown per target in the confirmation. */
+export const retained = (source: Change[], keep: number): Change[] =>
+  source.filter((c) => c.kind === "switch" && c.group === 0 && ((keep >> c.bit) & 1) === 1);
+
+/** A retry's plan goes beyond what was confirmed for the pack: a value or bit it would change that the confirmation
+ *  did not list (the pack changed meanwhile). The run stops there for review. */
+export const scopeGrew = (confirmed: Change[], now: Change[]): boolean => {
+  const key = (c: Change) => (c.kind === "param" ? `p${c.index}` : `s${c.group}.${c.bit}`);
+  const known = new Set(confirmed.map(key));
+  return now.some((c) => !known.has(key(c)));
+};
+
 /** One further pack of a multi-pack write: its read (`base`), the change applied to it, and what the single write
  *  would say about that (changes left after applying, blockers). No changes left: nothing to write there. */
 export interface TargetPlan { address: number; base: Raws; baseSwitches: number[]; raws: Raws; switches: number[]; changes: Change[]; blockers: Blocker[] }
@@ -217,3 +235,12 @@ export function afterUart1Write(col: Source, readCol: Source | null, written: bo
   const base = readCol ?? col;
   return written ? { ...base, previous: before, lastWritten: now } : { ...base, previous: col.previous, lastWritten: col.lastWritten };
 }
+
+/** A pack column read again after a write whose read-back failed (`was.requested`): what the read does not show as
+ *  sent is marked not taken; the mark of an unconfirmed write goes. */
+export const verified = (was: Source, next: Source): Source => {
+  const req = was.requested;
+  if (!req || !next.read) return { ...next, requested: undefined };
+  // a write's own read-back already says what it did not take
+  return { ...next, requested: undefined, notTaken: next.notTaken ?? notTaken(req.raws, req.switches, rawsOf(next.read), next.read.function_switches) };
+};

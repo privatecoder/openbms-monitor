@@ -172,6 +172,11 @@ describe("parameters: one write at a time", () => {
     for (const k of ["params", "multi", "ctl"] as const) expect(s("params.read", { writes: { [k]: true } })).toBe("locked:lock.writeRunning");
     // a clock write does not hold the read
     expect(s("params.read", { writes: { clock: true } })).toBe("open");
+    // a target of the multi-write picker is read while the edit of another pack stays open
+    expect(s("params.readTarget", { editing: 0 })).toBe("open");
+    expect(s("params.readTarget", { canReadParams: false })).toBe("locked:lock.notConnected");
+    expect(s("params.readTarget", { reading: true })).toBe("locked:lock.reading");
+    for (const k of ["params", "multi", "ctl"] as const) expect(s("params.readTarget", { editing: 0, writes: { [k]: true } })).toBe("locked:lock.writeRunning");
   });
   it("an editor opens only on a writable column with nothing else running", () => {
     expect(s("params.editStart", { columnWritable: true })).toBe("open");

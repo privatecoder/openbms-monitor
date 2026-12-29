@@ -3,14 +3,14 @@ import { AccessMatrix } from "../components/AccessMatrix";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Archive, Download, FileUp, FolderOpen, History, PenLine, RotateCw, SlidersHorizontal, TriangleAlert, X } from "lucide-react";
-import { api, isDemo, linkNow, type Bus, type Installation, type ParamWrite } from "../api";
+import { api, isDemo, linkNow, type Bus, type Installation, type PackPatch, type ParamWrite } from "../api";
 import { Button } from "../components/ui/button";
 import { Panel } from "../components/ui/card";
 import { InfoIcon, helpTitle, useHelpEntry } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
 import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
-import { afterUart1Write, capacityResets, blockers, keepProof, capacityEffects, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Raws, type TargetPlan, type Wire } from "../paramWrite";
+import { afterUart1Write, verified, capacityResets, blockers, keepProof, capacityEffects, changeFor, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, retained, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Change, type Raws, type TargetPlan, type Wire } from "../paramWrite";
 import { attemptAgain, failure, outcomeOf, runSeries, unclearWrites, RETRY_PAUSE_MS, type Outcome, type PackResult, type SeriesEnd } from "../multiWrite";
 import { EditBar, EditCell, EditSwitch, RefusedPanel, badInput, type Edit, type Full, type Note, type Refused } from "../components/ParamEdit";
 import { MultiConfirm, SeriesPanel, TargetPicker, type Row } from "../components/MultiWrite";
@@ -147,7 +147,9 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   // the edit to further packs: the packs picked, the run's confirmation and its progress and result
   const [picking, setPicking] = useState(false);
   const [targets, setTargets] = useState<number[]>([]);
-  const [confirm, setConfirm] = useState<{ plans: TargetPlan[]; skipped: Row[]; capacity: { resets: number[]; unknown: number[] } | null; reading: number | null } | null>(null);
+  // per plan the patch proof its kept bits came from (a retry masks its fresh read the same way) and the source's
+  // switch changes it keeps
+  const [confirm, setConfirm] = useState<{ plans: (TargetPlan & { patch: PackPatch | null | undefined; kept: Change[] })[]; skipped: Row[]; capacity: { resets: number[]; unknown: number[] } | null; reading: number | null } | null>(null);
   // `attempt`: the current pack's attempt, of `tries` at most
   const [runState, setRunState] = useState<{ rows: Row[]; current: number | null; attempt: number; tries: number; paused: number | null; end: SeriesEnd | null } | null>(null);
   // what may be done now (`locks.ts`): one write at a time, nothing while a read or an edit runs where it would collide
@@ -155,6 +157,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     canReadParams: connected && (bus === "pack" || bus === "can" || isDemo) && packs.length > 0 };
   const lockedFor = (a: UiAction, more: Partial<UiFacts> = {}) => decideUi(a, { ...pf, ...more }).locked;
   const section = (k?: WriteKind) => lockedFor("params.section", { section: k, address: chosen });
+  const readWhy = decideUi("params.read", pf).reason;
   const canRead = !lockedFor("params.read");
   const prepTicket = useRef(0);
   const cancelled = useRef(false);
@@ -212,7 +215,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   /** A read of a pack with a pending refusal: once it shows the stored block again (restart), the pack is free. */
   const seen = (a: number, p: Parameters) => { const r = refusedOf(a); if (r && sameBlock(p, r.stored)) setRefused(a, null); };
 
-  const replace = (next: Source) => setSources((s) => s.map((x) => (x.id === next.id ? { ...keepProof(x, next), lastWritten: x.lastWritten, previous: x.previous } : x)));
+  const replace = (next: Source) => setSources((s) => s.map((x) => (x.id === next.id ? verified(x, { ...keepProof(x, next), lastWritten: x.lastWritten, previous: x.previous }) : x)));
   // last write and the parameters it replaced, kept per installation and pack in the history database
   // the answer belongs to the link it was asked on (`withHistory`): a late one after a change is dropped
   const loadHistory = (address: number) => {
@@ -261,16 +264,29 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     refreshStored();
   };
 
-  /** „Neu lesen“ of one column: that pack alone, its column replaced in place (also one of an earlier read or error). */
+  /** „Neu lesen“ of one column: that pack alone, its column replaced in place (also one of an earlier read or error).
+   *  After a write whose read-back failed it compares the read with what was sent. */
   const readOne = async (address: number) => {
     setSaved(null);
     const id = `pack-${address}`, l = linkNow();
+    const was = sources.find((x) => x.id === id);
     setSources((s) => s.map((x) => (x.id === id ? { id, kind: "pack" as const, address, label: packNo(address) } : x)));
     setReading({ address, n: 1, of: 1 });
-    const next = await readPack(address, l);
+    const read = await readPack(address, l);
+    const next = read && was?.requested ? verified(was, read) : read;
     if (next) setSources((s) => s.map((x) => (x.id === id ? next : x)));
+    if (next?.read && was?.requested) {
+      const n = (next.notTaken?.params.size ?? 0) + (next.notTaken?.switches.size ?? 0);
+      setNote({ address, note: { text: n ? t("pw.verifyMissed", { count: n }) : t("pw.verifyDone"), error: n > 0 } });
+    }
     setReading(null);
     refreshStored();
+    return next;
+  };
+  /** „Ziel jetzt lesen“ in the multi-write picker: that pack alone; once readable it is picked. The edit stays open. */
+  const readTarget = async (address: number) => {
+    const next = await readOne(address);
+    if (next?.read && !next.error) setTargets((ts) => (ts.includes(address) ? ts : [...ts, address].sort((x, y) => x - y)));
   };
 
   /** After a restart (a refused write's live switches are gone then) or ein/aus (the lock state, Group0 bit 5): the pack's column, if shown, is read again. */
@@ -393,6 +409,9 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         void loadHistory(a);
         if (r.read_back) replace(col(r.read_back));
       }
+      // sent, not confirmed: the column keeps the state before, marked, and the next read compares with what was sent
+      if ((r.kind === "written" || r.kind === "unclear") && !r.read_back)
+        setSources((s) => s.map((x) => (x.id === `pack-${a}` ? { ...x, requested: { raws: [...raws], switches: [...switches] } } : x)));
     }
     return { r, out: outcomeOf(r, raws, switches) };
   };
@@ -489,7 +508,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   /** Further packs that can take the edit: a read column of this link, not the edited pack. */
   const targetRead = (a: number) => {
     const c = sources.find((x) => x.id === `pack-${a}`);
-    return c?.kind === "pack" && c.read && !c.error && c.link === linkNow() ? c.read : undefined;
+    // a column whose last write is unconfirmed no longer says what the pack holds
+    return c?.kind === "pack" && c.read && !c.error && !c.requested && c.link === linkNow() ? c.read : undefined;
   };
 
   /** Before a run over several packs: the change applied to every picked pack and checked there (skipped with the
@@ -498,14 +518,14 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     if (!edit) return;
     const e = edit, l = linkNow(), ticket = ++prepTicket.current;
     const c = changeOf(e.base, e.raws, e.baseSwitches, e.switches);
-    const plans: TargetPlan[] = [], skipped: Row[] = [];
+    const all = changes(e.base, e.raws, e.baseSwitches, e.switches);
+    const plans: (TargetPlan & { patch: PackPatch | null | undefined; kept: Change[] })[] = [], skipped: Row[] = [];
     for (const a of targets) {
       const read = targetRead(a);
       if (!read) continue;
       // the Group0 bits this target keeps by its own proof (e.g. bit 4 of a Light pack, the hard stop) are not carried over
       const keep = keepMask(read.patch, path === "uart1", read.function_switches[0]);
-      const own = { ...c, mask: c.mask.map((m, g) => (g === 0 ? m & ~keep : m)), bits: c.bits.map((b, g) => (g === 0 ? b & ~keep : b)) };
-      const p = planTarget(own, a, rawsOf(read), read.function_switches, e.seriesUnlocked);
+      const p = { ...planTarget(changeFor(c, keep), a, rawsOf(read), read.function_switches, e.seriesUnlocked), patch: read.patch, kept: retained(all, keep) };
       if (refusedOf(a)) skipped.push({ address: a, out: { kind: "skipped", why: "pending" } });
       else if (p.blockers.length) skipped.push({ address: a, out: { kind: "skipped", why: "blocked", blockers: p.blockers } });
       else if (!p.changes.length) skipped.push({ address: a, out: { kind: "skipped", why: "same" } });
@@ -536,6 +556,11 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     cancelled.current = false;
     const plan = new Map(cf.plans.map((p) => [p.address, p]));
     const change = changeOf(e.base, e.raws, e.baseSwitches, e.switches);
+    // a retry plans on its fresh read as the confirmation did: the pack's kept Group0 bits taken out (its proof from the
+    // confirmation when the fresh read carries none), and it stops when it would change more than confirmed
+    const sourcePatch = targetRead(e.address)?.patch;
+    const changeOn = (a: number) => (p: Parameters) => changeFor(change, keepMask(p.patch ?? (a === e.address ? sourcePatch : plan.get(a)?.patch), path === "uart1", p.function_switches[0]));
+    const scopeOf = (a: number) => (a === e.address ? changes(e.base, e.raws, e.baseSwitches, e.switches) : plan.get(a)!.changes);
     const rows: Row[] = [{ address: e.address }, ...[...cf.plans.map((p) => ({ address: p.address })), ...cf.skipped].sort((x, y) => x.address - y.address)];
     setRunState({ rows, current: null, attempt: 1, tries: retries + 1, paused: null, end: null });
     const report = (a: number, r: PackResult) => setRunState((s) => s && { ...s, rows: s.rows.map((x) => (x.address === a ? { ...x, ...r } : x)) });
@@ -556,7 +581,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
       attempt: (a, n) => setRunState((s) => s && { ...s, current: a, attempt: n }),
       first: (a) => sendPlan(a, a === e.address ? e : plan.get(a)!),
       // the same parameter read the view uses; its column shows the pack now
-      again: (a) => attemptAgain(a, change, e.seriesUnlocked, {
+      again: (a) => attemptAgain(a, changeOn(a), e.seriesUnlocked, {
+        scope: scopeOf(a),
         read: async (x) => { const p = await api.parameters(x); if (linkNow() === l) { replace(packCol(p, x, l, path)); seen(x, p); } return p; },
         stop: stopped, send: (p) => sendPlan(a, p),
         confirmed: (p) => {
@@ -642,7 +668,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     const level = c.kind === "param" ? findings[editCol].get(c.index) : undefined, l = c.kind === "param" ? limits.get(c.index) : undefined;
     return c.kind === "param" && level && l ? [{ index: c.index, level, limit: limitText(t, l, c.index, lang) }] : [];
   }) : [];
-  const takeOverSources = cols.filter((c) => c.id !== editId && c.values && c.switches && !c.error && (c.suspectFrom === undefined || c.suspectFrom === null))
+  const takeOverSources = cols.filter((c) => c.id !== editId && c.values && c.switches && !c.error && !c.requested && (c.suspectFrom === undefined || c.suspectFrom === null))
     .map((c) => ({ id: c.id, label: c.kind === "pack" ? t("par.pack", { n: c.label }) : c.label }));
   // the edited column's patch: switching its CAN socket write release off explains the way back first
   const editSource = cols.find((c) => c.id === editId);
@@ -652,8 +678,9 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     : selfLock(editPatch, edit.baseSwitches[0], edit.switches[0])
       ? `${t("pw.gate.selfLock")}${(edit.address === 0 ? (edit.switches[0] & 4) === 0 : getProfile()?.gates?.start === false) ? ` ${t("pw.gate.selfLockBoth")}` : ""}`
     : null;
-  const editable = (c: Source) => !lockedFor("params.editStart", { columnWritable: paramWritable && c.kind === "pack" && !!c.read });
-  const candidates = edit ? packs.filter((a) => a !== edit.address).map((a) => ({ address: a, readable: !!targetRead(a) })) : [];
+  const editable = (c: Source) => !lockedFor("params.editStart", { columnWritable: paramWritable && c.kind === "pack" && !!c.read && !c.requested });
+  const candidates = edit ? packs.filter((a) => a !== edit.address).map((a) => ({ address: a, readable: !!targetRead(a), failed: !!sources.find((x) => x.id === `pack-${a}`)?.error })) : [];
+  const readTargetLock = lockProps(decideUi("params.readTarget", pf), t);
   const chosenTargets = targets.filter((a) => candidates.some((c) => c.address === a && c.readable));
   // at a pause the paused pack's restore is free; everything else waits for the run
   const restoreLocked = (a: number) => lockedFor("params.restore", { address: a });
@@ -668,11 +695,11 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
 
       <Panel className="space-y-3 p-5">
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="primary" disabled={!canRead} onClick={read}><Download className="h-4 w-4" />{t("par.read")}</Button>
+          <Button variant="primary" {...lockProps(decideUi("params.read", pf), t)} onClick={read}><Download className="h-4 w-4" />{t("par.read")}</Button>
           <Button {...lockProps(decideUi("params.loadStored", { source: null, chosen: installation?.id ?? null, demo: isDemo }), t)} onClick={() => void loadStored()} title={t("par.storedHint")}><Archive className="h-4 w-4" />{t("par.stored")}</Button>
           <Button onClick={() => file.current?.click()}><FileUp className="h-4 w-4" />{t("par.open")}</Button>
           <input ref={file} type="file" accept=".toml,application/toml,text/plain" multiple className="hidden" onChange={(e) => open(e.target.files)} />
-          {cols.some((c) => !c.notRead) && <Button variant="ghost" disabled={lockedFor("params.clear")} onClick={() => { setSources(() => withPlaceholders([], packs, readsBus)); setSaved(null); }} title={t("par.clearHint")}>{t("par.clear")}</Button>}
+          {cols.some((c) => !c.notRead) && <Button variant="ghost" title={t("par.clearHint")} {...lockProps(decideUi("params.clear", pf), t)} onClick={() => { setSources(() => withPlaceholders([], packs, readsBus)); setSaved(null); }}>{t("par.clear")}</Button>}
           <label className="ml-auto flex cursor-pointer items-center gap-2 text-sm" title={diffUsable ? t("par.onlyDiffHint") : t("par.onlyDiffNeeds")}>
             <input type="checkbox" className="h-4 w-4 accent-[var(--charge)]" checked={filtered} onChange={(e) => setOnlyDiff(e.target.checked)} disabled={decideUi("params.onlyDiff", { source: null, chosen: null, available: diffUsable }).locked} />
             <span className={cn(!diffUsable && "text-muted")}>{t("par.onlyDiff")}</span>
@@ -685,6 +712,10 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
             : !installation && !isDemo ? t("par.viewOnly")
             : t("par.packBus")}
         </p>
+        {/* why „Aus den Packs lesen“ waits and what to do (an open edit, a write); not connected says the line above */}
+        {!reading && readWhy && readWhy.key !== "lock.notConnected" && (
+          <p className="text-sm text-discharge">{readWhy.key === "lock.editOpen" ? t("par.readEditOpen") : t(readWhy.key, readWhy.params)}</p>
+        )}
         {storedNote && <p className="text-sm text-muted">{storedNote}</p>}
         {chosen !== null && unchecked.has(chosen) && <p className="flex items-center gap-1.5 text-sm text-discharge">{t("bank.unchecked", { pack: packNo(chosen) })}<InfoIcon id="topic.installations" /></p>}
         <PackPicker packs={packs} address={chosen} setAddress={setChosen} locked={section()} />
@@ -807,8 +838,10 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                 <Button variant="ghost" size="sm" disabled={lockedFor("params.editField")} onClick={() => setPicking((p) => !p)} aria-expanded={picking}>{t("pw.multi.more")}</Button>
               )}
               extra={<>
-                {picking && <TargetPicker candidates={candidates} chosen={chosenTargets} disabled={lockedFor("params.editField")} onChange={setTargets} />}
+                {picking && <TargetPicker candidates={candidates} chosen={chosenTargets} disabled={lockedFor("params.editField")} onChange={setTargets}
+                  onRead={(a) => void readTarget(a)} readLock={readTargetLock} readingAt={reading?.address ?? null} />}
                 {confirm && <MultiConfirm changes={editChanges} packs={[edit.address, ...confirm.plans.map((p) => p.address)]} skipped={confirm.skipped}
+                  targets={confirm.plans.map((p) => ({ address: p.address, changes: p.changes, kept: p.kept }))}
                   capacity={confirm.capacity} reading={confirm.reading} onConfirm={run} onCancel={cancelPrepare} />}
               </>}
               warning={editWarning}
@@ -855,7 +888,8 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                     </th>
                   )}
                   {cols.map((c) => (
-                    <ColumnHead key={c.id} c={c} onRead={c.kind === "pack" && c.address !== undefined && canRead && packs.includes(c.address) ? () => void readOne(c.address!) : undefined} twin={c.kind === "pack" && !!c.read && !c.lockUnclear && c.link === linkNow() && cols.some((x) => x.kind === "stored" && x.address === c.address)} busy={lockedFor("params.reread")} onSave={() => save(c)} onRemove={() => setSources((s) => s.filter((x) => x.id !== c.id))}
+                    <ColumnHead key={c.id} c={c} onRead={c.kind === "pack" && c.address !== undefined && canRead && packs.includes(c.address) ? () => void readOne(c.address!) : undefined}
+                      onVerify={c.requested && c.address !== undefined && c.link === linkNow() && !lockedFor("params.readTarget") ? () => void readOne(c.address!) : undefined} twin={c.kind === "pack" && !!c.read && !c.lockUnclear && c.link === linkNow() && cols.some((x) => x.kind === "stored" && x.address === c.address)} busy={lockedFor("params.reread")} onSave={() => save(c)} onRemove={() => setSources((s) => s.filter((x) => x.id !== c.id))}
                       onTakeNewer={c.newer ? () => { setSources((s) => takeNewer(s, c.id)); setStoredNote(null); } : undefined}
                       onConfirmPatch={c.kind === "pack" && c.path === "uart1" && !c.read?.patch && c.read?.bms_serial && installation && c.link === linkNow() ? () => void confirmPatch(c) : undefined}
                       onRevokePatch={c.kind === "pack" && installation && (c.read?.patch?.source === "flash" || c.read?.patch?.source === "user") ? () => void revokePatch(c) : undefined}
@@ -965,7 +999,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   );
 }
 
-function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPrevious, onConfirmPatch, onRevokePatch, onTakeNewer }: {
+function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPrevious, onConfirmPatch, onRevokePatch, onTakeNewer, onVerify }: {
   c: Source; busy: boolean; onSave: () => void; onRemove: () => void;
   /** set when this pack can be read alone now (connected, on the bus, nothing else running) */
   onRead?: () => void;
@@ -977,6 +1011,8 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
   onConfirmPatch?: () => void; onRevokePatch?: () => void;
   /** a stored column with a newer block noted since it was loaded: „Neuer Stand verfügbar“ takes it */
   onTakeNewer?: () => void;
+  /** a write whose read-back failed: „Erneut lesen und vergleichen“ (nothing is sent again) */
+  onVerify?: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const pending = c.kind === "pack" && !c.values && !c.error && !c.notRead;
@@ -1003,13 +1039,14 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
             <History className="h-3.5 w-3.5" />
           </button>
         )}
+        {/* saving a column's read and removing a file, stored or failed column are local: no bus read holds them */}
         {c.kind !== "file" && c.read && (
-          <button onClick={onSave} disabled={actLocked(busy, false)} className="rounded p-1 text-muted hover:bg-sunken hover:text-ink disabled:opacity-40" title={t("par.save")} aria-label={t("par.save")}>
+          <button onClick={onSave} className="rounded p-1 text-muted hover:bg-sunken hover:text-ink" title={t("par.save")} aria-label={t("par.save")}>
             <Download className="h-3.5 w-3.5" />
           </button>
         )}
         {(c.kind !== "pack" || c.error) && (
-          <button onClick={onRemove} disabled={actLocked(busy, false)} className="rounded p-1 text-muted hover:bg-sunken hover:text-ink disabled:opacity-40" title={t("par.remove")} aria-label={t("par.remove")}>
+          <button onClick={onRemove} className="rounded p-1 text-muted hover:bg-sunken hover:text-ink" title={t("par.remove")} aria-label={t("par.remove")}>
             <X className="h-3.5 w-3.5" />
           </button>
         )}
@@ -1027,6 +1064,12 @@ function ColumnHead({ c, twin, busy, onSave, onRemove, onRead, onEdit, onPreviou
       {onTakeNewer && c.newer && (
         <button className="text-xs whitespace-nowrap text-charge underline" onClick={onTakeNewer}
           title={t("par.newerHint", { at: new Date(c.newer.at).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" }) })}>{t("par.newer")}</button>
+      )}
+      {c.requested && (
+        <div className="flex flex-col items-end text-xs whitespace-nowrap text-discharge" title={t("pw.unverifiedHint")}>
+          {t("pw.unverified")}
+          {onVerify && <button className="underline" onClick={onVerify}>{t("pw.verify")}</button>}
+        </div>
       )}
       {c.stored?.unconfirmed && (
         <div className="text-xs whitespace-nowrap text-discharge" title={t("par.switchesUnconfirmed")}>{t("par.switchesUnconfirmedShort")}</div>

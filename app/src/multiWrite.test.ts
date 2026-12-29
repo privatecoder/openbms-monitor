@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { attemptAgain, failure, needsPause, outcomeOf, retried, runSeries, summarize, unclearWrites, writePack, type Outcome, type PackResult } from "./multiWrite";
 import { KEYS, UNITS, type Parameters, type Source } from "./params";
-import { afterUart1Write, changeOf, rawsOf, toRaw, SERIES_INDEX, type TargetPlan } from "./paramWrite";
+import { afterUart1Write, changeFor, changeOf, changes, planTarget, rawsOf, retained, scopeGrew, toRaw, SERIES_INDEX, type TargetPlan } from "./paramWrite";
 
 /** A synthetic read: every raw 100, P26 as given, switch bytes as given. */
 const block = (p26: number, switches: number[]): Parameters => ({ address: 1, device_name: "SYN", function_switches: switches,
@@ -218,6 +218,25 @@ describe("retries", () => {
       again: () => attemptAgain(1, change, false, { read: async () => pack(2611, SW), stop: () => false, send: async (p) => { sent.push(p); return { kind: "written" }; } }) });
     expect(r).toEqual<PackResult>({ out: { kind: "written", byRead: true }, attempts: 2, gaveUp: false });
     expect([n, sent.length]).toEqual([1, 0]);
+  });
+
+  it("a retry plans the change as the pack takes it and stops when it would change more than confirmed", async () => {
+    // the source change also flips Group0 bit 4; this target keeps bit 4 (its own proof): never sent, also not on a retry
+    const g0 = changeOf(good(2631), good(2631).map((r, i) => (i === 26 ? 2611 : r)), SW, [SW[0] | 0x10, ...SW.slice(1)]);
+    const keep = 0x10;
+    const confirmed = planTarget(changeFor(g0, keep), 1, good(2631), SW, false).changes;
+    expect(confirmed).toHaveLength(1);
+    const sent: TargetPlan[] = [];
+    const out = await attemptAgain(1, () => changeFor(g0, keep), false, { read: async () => pack(2631, SW), stop: () => false, scope: confirmed,
+      send: async (p) => { sent.push(p); return { kind: "written" }; } });
+    expect(out).toEqual({ kind: "written" });
+    expect(sent[0].switches[0]).toBe(SW[0]);
+    // without the mask the retry would change bit 4 too: more than confirmed, so it stops for review
+    const grown = await attemptAgain(1, g0, false, { read: async () => pack(2631, SW), stop: () => false, scope: confirmed, send: async () => ({ kind: "written" }) });
+    expect(grown).toEqual({ kind: "skipped", why: "grown" });
+    expect(retried(grown)).toBe(false);
+    expect(retained(changes(good(2631), good(2631), SW, [SW[0] | 0x10, ...SW.slice(1)]), keep)).toEqual([{ kind: "switch", group: 0, bit: 4, on: true }]);
+    expect(scopeGrew(confirmed, confirmed)).toBe(false);
   });
 
   it("a fresh read with blockers skips the pack", async () => {

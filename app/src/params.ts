@@ -102,6 +102,9 @@ export interface Source {
   previous?: Parameters | null;
   /** after a write: values and switch bytes the read-back does not show as sent */
   notTaken?: { params: Set<number>; switches: Set<number> };
+  /** pack columns: a write went out but its read-back failed; the column still shows the state before it, `requested`
+   *  is what was sent (raws, switch bytes). The next read of the pack compares against it (`notTaken`). */
+  requested?: { raws: number[]; switches: number[] };
   /** pack columns: shown for a pack on the bus before anything was read from it (empty, „nicht gelesen“) */
   notRead?: boolean;
   /** pack columns: an ein/aus changed the pack and its re-read failed; bit 5 (the lock state) is shown unclear until a read */
