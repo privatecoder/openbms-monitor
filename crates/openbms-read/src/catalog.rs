@@ -68,6 +68,28 @@ pub fn known(s: Option<&str>, list: &[&'static str]) -> &'static str {
     s.and_then(|s| list.iter().find(|k| **k == s).copied()).unwrap_or("unknown")
 }
 
+/// The CAN protocols the app offers (`calibration.ts` `CAN_PROTOCOLS`): code, label, wire text of 0x51 bytes 12–31.
+pub const CAN_PROTOCOLS: &[(u8, &str, &str)] = &[
+    (1, "Pylontech/Deye/Luxpower/TBB", "CAN:PNG_DYE_Luxp_TBB"),
+    (2, "Growatt SPF/SPH", "CAN:Growatt_SPF_SPH"),
+    (3, "Victron", "CAN:Victron"),
+    (4, "SMA/Sofar", "CAN:SMA_SOFAR"),
+    (5, "Ginlong", "CAN:GINLONG"),
+    (6, "Studer", "CAN:Studer"),
+];
+
+/// The offered protocol a 0x51 text names (mirror of `calibration.ts` `protocolOf`: trimmed, case-insensitive, exact),
+/// as code and label; None for 7 MUST, 8…20, an unknown or embellished text. The text itself never leaves.
+pub fn can_protocol(text: &str) -> Option<(u8, &'static str)> {
+    let t = text.trim().to_lowercase();
+    CAN_PROTOCOLS.iter().find(|p| p.2.to_lowercase() == t).map(|p| (p.0, p.1))
+}
+
+/// The label of a stored protocol code (1..=6); None for anything else.
+pub fn can_label(code: u8) -> Option<&'static str> {
+    CAN_PROTOCOLS.iter().find(|p| p.0 == code).map(|p| p.1)
+}
+
 pub const SEVERITIES: &[&str] = &["info", "warning", "protection", "fault"];
 pub const LOG_KINDS: &[&str] = &["flash", "recovery"];
 pub const LOG_RESULTS: &[&str] = &["ok", "unverified", "pending", "failed", "differs"];
