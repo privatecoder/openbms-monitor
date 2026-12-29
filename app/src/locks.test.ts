@@ -153,6 +153,11 @@ describe("firmware and maintenance", () => {
     expect(s("maintenance.seriesPick", { available: true, busy: true })).toBe("locked:lock.busy");
     expect(s("maintenance.seriesPick", { available: true, flashRunning: true })).toBe("locked:lock.flashRunning");
   });
+  it("the panel takes a port the monitor holds only on request, never during a flash or another action", () => {
+    expect(state("maintenance.takePort", {})).toBe("open");
+    expect(state("maintenance.takePort", { busy: true })).toBe("locked:lock.busy");
+    expect(state("maintenance.takePort", { flashRunning: true })).toBe("locked:lock.flashRunning");
+  });
   it("the marker section: „Nur ansehen“ reads only, set and clear need an installation", () => {
     const d = decideUi("marker.change", { source: "bus", chosen: null });
     expect(d.visible).toBe(false);

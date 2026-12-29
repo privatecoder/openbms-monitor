@@ -50,6 +50,8 @@ export type UiAction =
   | "maintenance.halt"
   | "maintenance.release"
   | "maintenance.rescan"
+  /** the monitor holds the panel's port: „Monitoring anhalten und Bus prüfen“ (the live loop never takes it alone) */
+  | "maintenance.takePort"
   /** take the master serial / a board over for the installation */
   | "maintenance.adopt"
   | "maintenance.editPorts"
@@ -364,6 +366,9 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     // halt and release are the way out of a maintenance: only another panel action holds them (a set marker never does)
     case "maintenance.halt":
     case "maintenance.release":
+      return f.busy ? lock("lock.busy") : show();
+    case "maintenance.takePort":
+      if (f.flashRunning) return lock("lock.flashRunning");
       return f.busy ? lock("lock.busy") : show();
     case "maintenance.rescan":
       if (f.busy) return lock("lock.busy");

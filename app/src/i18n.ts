@@ -244,7 +244,7 @@ const resources = {
           noPortFor: "Kein Anschluss für den RS485-1/2-Bus von {{name}}:", setUpThere: "unter Anlagen einrichten", can: "CAN-Buchse (RS485): {{port}}", noCan: "nicht eingerichtet",
           notPlugged: "nicht eingesteckt",
           canAdapter: "Für den RS485-1/2-Bus ist derselbe Adapter eingetragen wie für die CAN-Buchse – unter Anlagen den Anschluss für den RS485-1/2-Bus setzen.",
-          monitorStops: "Solange dieses Feld mit einem Anschluss am RS485-1/2-Bus offen ist, trennt die App eine Monitor-Verbindung über den RS485-1/2-Bus oder denselben Adapter.",
+          monitorStops: "Nutzt das Monitoring den RS485-1/2-Bus oder denselben Adapter, fragt das Feld vor dem Prüfen. Flashen und Suchen trennen es.",
         },
         live: {
           running: "Update läuft: am RS485-1/2-Bus sendet nur das Update.", waiting: "Prüfe den RS485-1/2-Bus …",
@@ -257,6 +257,10 @@ const resources = {
           unknownPatch: "Unbekannte Patch-Firmware {{version}}: keine Patch-Funktionen",
           no0x64: "0x64 nicht unterstützt, Firmwarestand nicht belegt", masterUnknown: "keine Antwort über die CAN-Buchse",
           noControl: "Ohne CAN-Buchse: der Master wird nicht gelesen; der Bus wird über DIP 5–8 ruhig.",
+          portError: "Anschluss nicht erreichbar: {{err}}", listenError: "Bus nicht lesbar: {{err}}",
+          retry: "Die App versucht es alle 2 s erneut. Sonst den Anschluss unter Anlagen ändern.",
+          monitor: "Das Monitoring nutzt diesen Anschluss. Die Prüfung wartet, bis du es freigibst.",
+          take: "Monitoring anhalten und Bus prüfen",
         },
         quiet: {
           title: "Bus ruhig machen", dip: "Am Master DIP 5–8 auf OFF stellen (alte Stellung notieren).",
@@ -1614,7 +1618,7 @@ const resources = {
           noPortFor: "No endpoint for the RS485-1/2 bus of {{name}}:", setUpThere: "set it up under Installations", can: "CAN socket (RS485): {{port}}", noCan: "not set up",
           notPlugged: "not plugged in",
           canAdapter: "The RS485-1/2 bus uses the same adapter as the CAN socket – set the endpoint for the RS485-1/2 bus under Installations.",
-          monitorStops: "While this panel is open with an endpoint on the RS485-1/2 bus, the app closes a monitor connection over the RS485-1/2 bus or the same adapter.",
+          monitorStops: "If monitoring uses the RS485-1/2 bus or the same adapter, the panel asks before checking. Flashing and searching close it.",
         },
         live: {
           running: "Update running: only the update sends on the RS485-1/2 bus.", waiting: "Checking the RS485-1/2 bus …",
@@ -1627,6 +1631,10 @@ const resources = {
           unknownPatch: "Unknown patched firmware {{version}}: no patch functions",
           no0x64: "0x64 not supported, firmware not proven", masterUnknown: "no answer over the CAN socket",
           noControl: "Without a CAN socket the master is not read; DIP 5–8 make the bus quiet.",
+          portError: "Port not reachable: {{err}}", listenError: "Bus not readable: {{err}}",
+          retry: "The app tries again every 2 s. Otherwise change the port under Installations.",
+          monitor: "Monitoring uses this port. The check waits until you release it.",
+          take: "Stop monitoring and check the bus",
         },
         quiet: {
           title: "Make the bus quiet", dip: "Set DIP 5–8 of the master OFF (note the old positions).",

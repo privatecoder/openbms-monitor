@@ -6,7 +6,7 @@ import { flashOutcome, imageLabel, seriesPhrase } from "../firmware";
 import { judge, seriesOrder, seriesRowText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
 import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
-import { seriesOpen, busLine, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, storedPort, type Tone } from "../maint";
+import { seriesOpen, busLine, needsQuiet, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, storedPort, type Tone } from "../maint";
 import type { Maint } from "../maintStore";
 import { Button } from "../components/ui/button";
 import { InfoIcon } from "../help";
@@ -87,6 +87,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   args.current = { installation: inst?.id ?? null, port, running, action };
   const liveRef = useRef<LiveStatus | null>(null);
   const wantScan = useRef(true);
+  // „Monitoring anhalten und Bus prüfen“: the next live status may stop a monitor that holds the port, once
+  const take = useRef(false);
 
   const doScan = async (installation: string | null, p: string) => {
     setScanning(true);
@@ -112,7 +114,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       const a = args.current;
       if (alive && a.port && !a.running && !a.action) {
         try {
-          const l = await api.maintLive(a.installation, a.port);
+          const taking = take.current; take.current = false;
+          const l = await api.maintLive(a.installation, a.port, taking);
           if (alive && args.current.port === a.port && args.current.installation === a.installation) {
             if (l.bus === "quiet" && liveRef.current?.bus !== "quiet") wantScan.current = true;
             if (l.master?.marker !== liveRef.current?.master?.marker) void maint.loadLists();
@@ -284,6 +287,11 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       {/* live status */}
       {port && <div role="status" className="space-y-1 rounded-md bg-sunken p-3">
         <p className={cn("font-medium", toneClass[line.tone])}>{line.text}</p>
+        {/* the monitor holds the port: the loop never takes it by itself */}
+        {live?.bus === "monitor" && !running && <Button variant="secondary" size="sm" {...may("maintenance.takePort")} onClick={() => { onUserAction(); take.current = true; }}>{t("maint.live.take")}</Button>}
+        {(live?.bus === "port-error" || live?.bus === "error") && !running && (
+          <p className="text-muted">{t("maint.live.retry")}{" "}<button className="underline hover:text-ink" onClick={onEditPorts}>{t("maint.panel.editPorts")}</button></p>
+        )}
         {mLine && <p className={toneClass[mLine.tone]} title={master?.build_id ? t("maint.live.buildId", { id: master.build_id }) : undefined}>{t("maint.live.master", { text: mLine.text })}</p>}
         {notOnBus(live?.bus, flashMaster) && !running && <p className="text-discharge">{t("maint.live.notOnBus")}</p>}
         {back && <p className="text-ok">{t("maint.done.back")}</p>}
@@ -292,7 +300,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       </div>}
 
       {/* make the bus quiet: only while the master (or anything else) still talks */}
-      {live && !quiet && !running && live.bus !== "no-port" && (
+      {/* only after a listen heard a talker: no DIP advice for a port that failed or a monitor that holds it */}
+      {needsQuiet(live) && !running && (
         <div className="space-y-2">
           <h3 className="font-medium">{t("maint.quiet.title")}</h3>
           {/* a halted master may finish the round it had started: no DIP advice for that */}

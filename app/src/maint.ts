@@ -223,9 +223,16 @@ export function busLine(live: LiveStatus | null, running: boolean, t: T): { tone
     case "quiet": return { tone: "ok", text: t("maint.live.quiet") };
     case "polling": return { tone: "warn", text: t("maint.live.polling", { count: live.polled.filter((a) => a !== 0).length }) };
     case "traffic": return { tone: "warn", text: t("maint.live.traffic") };
+    // a set port that cannot be opened, or opened but not listened to: its error, never „no port“
+    case "port-error": { const k = errorKey(live.bus_error ?? ""); return { tone: "alarm", text: t("maint.live.portError", { err: t(k.key, k.params) }) }; }
+    case "error": return { tone: "alarm", text: t("maint.live.listenError", { err: live.bus_error ?? "?" }) };
+    case "monitor": return { tone: "warn", text: t("maint.live.monitor") };
     default: return { tone: "muted", text: t("maint.live.noPort") };
   }
 }
+
+/** The advice to make the bus quiet (halt the master, DIP 5–8) only after a listen heard a talker. */
+export const needsQuiet = (live: LiveStatus | null): boolean => live?.bus === "polling" || live?.bus === "traffic";
 
 /** The master's part of the status line (with a CAN socket): version, marker and the slaves it polls. */
 /** A quiet port while the master, read over the CAN socket, says it polls its slaves: the port hears nothing, it is not

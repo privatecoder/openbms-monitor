@@ -473,7 +473,7 @@ export type MaintError =
   | { kind: "timeout"; marker: "off" | "on" | "foreign"; slaves: number } | { kind: "refused"; reason: string } | { kind: "busy" }
   | { kind: "store"; message: string } | { kind: "other-bank"; serial: string } | { kind: "bootloader-pending"; pack: number; endpoint: string };
 /** The panel's live status: a short listen on the pack bus, and with a CAN socket the master read. */
-export interface LiveStatus { bus: "quiet" | "polling" | "traffic" | "no-port" | "error"; polled: number[]; bus_error: string | null; master: MasterView | null; master_error: MaintError | null }
+export interface LiveStatus { bus: "quiet" | "polling" | "traffic" | "no-port" | "port-error" | "error" | "monitor"; polled: number[]; bus_error: string | null; master: MasterView | null; master_error: MaintError | null }
 export interface BankView { state: "match" | "stored" | "mismatch" | "unchecked" | "absent" | "none"; serial: string | null }
 /** `cancelled`: stopped by „Abbrechen“, `packs` holds what answered until then */
 /** `identities`: each pack's own 64/03 as far as known (the pack bus cannot give it); missing: not checked */
@@ -766,7 +766,8 @@ const tauriApi = {
   /** „Latenten Marker verwerfen“ (only a marker kept on under an image without 0x64) */
   maintDiscardLatentMarker: (installation: string) => invoke<void>("maint_discard_latent_marker", { installation }),
   /** refused busy while a flash or another operation runs */
-  maintLive: (installation: string | null, port: string) => invoke<LiveStatus>("maint_live", { installation, port }),
+  /** `take`: the user said to stop a monitor that holds the port („Monitoring anhalten und Bus prüfen“) */
+  maintLive: (installation: string | null, port: string, take = false) => invoke<LiveStatus>("maint_live", { installation, port, take }),
   /** `port`: the RS485-1/2 endpoint key (`serial:…` / `tcp:…`), like `maintLive`, `firmwareInspect` and `firmwareStart` */
   maintScanPacks: (installation: string | null, port: string) => invoke<PackScan>("maint_scan_packs", { installation, port }),
   maintScanCancel: () => invoke<void>("maint_scan_cancel"),

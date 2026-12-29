@@ -719,7 +719,9 @@ pub async fn maint_clear_pending(state: State<'_, AppState>, id: i64) -> Result<
 
 #[derive(Serialize)]
 pub struct LiveStatus {
-    /// "quiet" | "polling" | "traffic" | "no-port" (not set or cannot be opened) | "error"
+    /// "quiet" | "polling" | "traffic" | "no-port" (not set) | "port-error" (set, cannot be opened: `bus_error`) |
+    /// "error" (opened, the listen failed) | "monitor" (the monitor holds this adapter or polls the pack bus; nothing
+    /// was opened, the panel asks before it takes the port)
     bus: &'static str,
     polled: Vec<u8>,
     bus_error: Option<String>,
@@ -728,21 +730,34 @@ pub struct LiveStatus {
     master_error: Option<MaintError>,
 }
 
+/// What the live status does with the port: not set, held by the monitor (left alone unless the user said to take
+/// it), or opened for a listen.
+pub fn live_port(port: &str, main: Option<&(String, Bus)>, take: bool) -> Option<&'static str> {
+    if port.trim().is_empty() {
+        return Some("no-port");
+    }
+    let key = pack_key(port).ok()?;
+    (!take && must_stop_monitor(main, &key)).then_some("monitor")
+}
+
 /// The panel's live status (every 2 s while it is open): a short listen on the pack bus (sends nothing) and,
-/// with a CAN socket endpoint, the master read. Refused (busy) while a flash or another operation runs.
+/// with a CAN socket endpoint, the master read. Refused (busy) while a flash or another operation runs. A monitor on
+/// this adapter or on the pack bus is never stopped by the loop: only `take` (the user's „Monitoring anhalten und Bus
+/// prüfen“) stops it.
 #[tauri::command]
-pub async fn maint_live(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, port: String) -> Result<LiveStatus, MaintError> {
+pub async fn maint_live(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, port: String, take: Option<bool>) -> Result<LiveStatus, MaintError> {
     if state.flashing.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(MaintError::Busy);
     }
     let _op = crate::control::reserve_bus(&state).ok_or(MaintError::Busy)?;
     let _a = begin_action(&state, "live");
     let inst = installation.as_deref().map(|id| self::installation(&state, id)).transpose()?;
-    let (bus, polled, bus_error) = if port.trim().is_empty() {
-        ("no-port", vec![], None)
+    let main = state.main.lock().map_err(|e| store_err(e.to_string()))?.clone();
+    let (bus, polled, bus_error) = if let Some(held) = live_port(&port, main.as_ref(), take.unwrap_or(false)) {
+        (held, vec![], None)
     } else {
         match open_pack_for(&state, &app, &port) {
-            Err(e) => ("no-port", vec![], Some(serde_json::to_string(&e).unwrap_or_default())),
+            Err(e) => ("port-error", vec![], Some(serde_json::to_string(&e).unwrap_or_default())),
             Ok(mut link) => match bus::listen(&mut link, &SystemClock::new(), LISTEN) {
                 Ok(t) => (bus_state(&t), t.polled.into_iter().collect(), None),
                 Err(e) => ("error", vec![], Some(e.to_string())),
@@ -1591,6 +1606,19 @@ mod tests {
         // a monitor on the same network gateway is stopped like one on the same USB port
         assert!(must_stop_monitor(Some(&can("tcp:192.0.2.5:4196")), "tcp:192.0.2.5:4196"));
         assert!(!must_stop_monitor(Some(&can("tcp:192.0.2.5:4196")), "tcp:192.0.2.6:4196"));
+    }
+
+    #[test]
+    fn the_live_loop_never_takes_a_port_the_monitor_holds() {
+        let pack = ("serial:/dev/a".to_string(), Bus::PackBus);
+        let can = ("tcp:192.0.2.5:4196".to_string(), Bus::CanSocketBus);
+        assert_eq!(live_port("", None, false), Some("no-port"));
+        assert_eq!(live_port("serial:/dev/a", Some(&pack), false), Some("monitor"));
+        // the user's „Monitoring anhalten und Bus prüfen“
+        assert_eq!(live_port("serial:/dev/a", Some(&pack), true), None);
+        // a monitor on another adapter at the CAN socket stays and the panel listens
+        assert_eq!(live_port("serial:/dev/a", Some(&can), false), None);
+        assert_eq!(live_port("serial:/dev/a", None, false), None);
     }
 
     #[test]
