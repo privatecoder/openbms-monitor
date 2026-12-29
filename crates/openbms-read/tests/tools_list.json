@@ -164,7 +164,11 @@
                 "soc_pct",
                 "voltage_v",
                 "temp_max_c",
-                "temp_min_c"
+                "temp_min_c",
+                "remaining_ah",
+                "ambient_c",
+                "mosfet_c",
+                "cycles"
               ],
               "type": "string"
             },
@@ -182,7 +186,22 @@
           },
           "system": {
             "default": false,
+            "description": "The master's current, SOC, voltage, CCL, DCL and CVL",
             "type": "boolean"
+          },
+          "system_metrics": {
+            "description": "More master series besides the six of system (implies system)",
+            "items": {
+              "enum": [
+                "ccl_a",
+                "dcl_a",
+                "cvl_v",
+                "cell_max_v",
+                "cell_min_v"
+              ],
+              "type": "string"
+            },
+            "type": "array"
           },
           "to": {
             "description": "End, RFC 3339",

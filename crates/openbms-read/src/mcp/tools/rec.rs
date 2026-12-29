@@ -77,11 +77,11 @@ pub fn latest_values(ctx: &Ctx, args: &Value) -> Res<Out> {
     let system = match sid {
         Some(sid) => h
             .conn
-            .query_row("SELECT t, current, soc, voltage, ccl, dcl, cvl FROM system WHERE site = ?1 ORDER BY t DESC LIMIT 1", [sid], |r| {
+            .query_row("SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE site = ?1 ORDER BY t DESC LIMIT 1", [sid], |r| {
                 let g = |i: usize| r.get::<_, Option<i64>>(i);
                 let t: i64 = r.get(0)?;
                 Ok(json!({ "t": out::t(t), "t_ms": t, "age_s": (now - t) / 1000, "current_a": out::a(g(1)?), "soc_pct": out::pct_permille(g(2)?), "voltage_v": out::v_10mv(g(3)?),
-                    "ccl_a": out::a(g(4)?), "dcl_a": out::a(g(5)?), "cvl_v": out::v_10mv(g(6)?) }))
+                    "ccl_a": out::a(g(4)?), "dcl_a": out::a(g(5)?), "cvl_v": out::v_10mv(g(6)?), "cell_max_v": out::v_mv(g(7)?), "cell_min_v": out::v_mv(g(8)?) }))
             })
             .optional()
             .or_fail()?,
@@ -90,7 +90,10 @@ pub fn latest_values(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out { value: json!({ "source": "recording", "packs": out_packs, "system": system, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
-const METRICS: &[&str] = &["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct", "voltage_v", "temp_max_c", "temp_min_c"];
+pub const METRICS: &[&str] = &["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct", "voltage_v", "temp_max_c", "temp_min_c", "remaining_ah", "ambient_c", "mosfet_c", "cycles"];
+/// The master's series beyond the six of `system` (current, SOC, voltage, CCL, DCL, CVL), which always come with it.
+pub const SYSTEM_METRICS: &[&str] = &["ccl_a", "dcl_a", "cvl_v", "cell_max_v", "cell_min_v"];
+const SYSTEM_DEFAULTS: usize = 6;
 const DEFAULT_METRICS: &[&str] = &["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct"];
 
 pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -109,7 +112,19 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
         }
         _ => return Err(Fail::arg("metrics")),
     };
-    let system = opt_bool(args, "system", false)?;
+    let system_extra: Vec<&str> = match args.get("system_metrics") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(a)) if a.len() <= SYSTEM_METRICS.len() => {
+            let m: Vec<&str> = a.iter().map(|m| m.as_str().and_then(|m| SYSTEM_METRICS.iter().find(|x| **x == m).copied()).ok_or(Fail::arg("system_metrics"))).collect::<Res<_>>()?;
+            if (1..m.len()).any(|k| m[..k].contains(&m[k])) {
+                return Err(Fail::arg("system_metrics"));
+            }
+            m
+        }
+        _ => return Err(Fail::arg("system_metrics")),
+    };
+    // asking for master metrics asks for the master; the defaults always come with it
+    let system = opt_bool(args, "system", false)? || !system_extra.is_empty();
     let cells_pack = opt_pack(args, "cells_pack")?;
     let asked_points = opt_u64(args, "max_points", 120, 2000)? as usize;
     let h = ctx.history()?;
@@ -123,7 +138,8 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
         None => 0,
     };
     // the series and the time axis; the grid gets coarser until both caps hold, never the series fewer
-    let n_series = packs.len() * metrics.len() + if system { 6 } else { 0 } + cell_count + 1;
+    let extra = system_extra.iter().filter(|m| m.starts_with("cell_")).count();
+    let n_series = packs.len() * metrics.len() + if system { SYSTEM_DEFAULTS + extra } else { 0 } + cell_count + 1;
     let mut points = asked_points.min((out::MAX_NUMBERS / n_series).saturating_sub(1)).max(1);
     let raw_from: Option<i64> = h
         .conn
@@ -135,7 +151,7 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
         .or_fail()?;
     loop {
         ctx.deadline.check()?;
-        let value = series_value(&h, &inst.id, from, to, &packs, &metrics, system, cells_pack, points, raw_from)?;
+        let value = series_value(&h, &inst.id, from, to, &packs, &metrics, system.then_some(&system_extra[..]), cells_pack, points, raw_from)?;
         let (bytes, numbers) = out::cost(&value);
         if bytes <= out::MAX_BYTES && numbers <= out::MAX_NUMBERS {
             return Ok(Out { value, insts: vec![inst.id], live: false });
@@ -148,8 +164,9 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metrics: &[&str], system: bool, cells_pack: Option<u8>, points: usize, raw_from: Option<i64>) -> Res<Value> {
-    let s = crate::query::series::series(&h.conn, site, from, to, packs, cells_pack, points, false).map_err(|e| h.fail_of(&e))?;
+fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metrics: &[&str], system: Option<&[&str]>, cells_pack: Option<u8>, points: usize, raw_from: Option<i64>) -> Res<Value> {
+    let extra = metrics.iter().any(|m| ["remaining_ah", "ambient_c", "mosfet_c", "cycles"].contains(m));
+    let s = crate::query::series::series_with(&h.conn, site, from, to, packs, cells_pack, points, false, extra).map_err(|e| h.fail_of(&e))?;
     let mut by_pack = Map::new();
     for (p, c) in &s.packs {
         let mut m = Map::new();
@@ -162,26 +179,37 @@ fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metri
                 "soc_pct" => c.soc.iter().map(|v| out::f(*v, 1)).collect(),
                 "voltage_v" => c.voltage.iter().map(|v| out::f(*v, 3)).collect(),
                 "temp_max_c" => c.temp_max.iter().map(|v| out::f(*v, 1)).collect(),
-                _ => c.temp_min.iter().map(|v| out::f(*v, 1)).collect(),
+                "temp_min_c" => c.temp_min.iter().map(|v| out::f(*v, 1)).collect(),
+                "remaining_ah" => c.remaining.iter().map(|v| out::f(*v, 2)).collect(),
+                "ambient_c" => c.ambient.iter().map(|v| out::f(*v, 1)).collect(),
+                "mosfet_c" => c.mosfet.iter().map(|v| out::f(*v, 1)).collect(),
+                _ => c.cycles.iter().map(|v| out::f(*v, 0)).collect(),
             };
             m.insert(metric.to_string(), Value::Array(col));
         }
         by_pack.insert(p.to_string(), Value::Object(m));
     }
-    let sys = if system {
-        s.system.as_ref().map(|c| {
-            json!({ "current_a": c.current.iter().map(|v| out::f(*v, 2)).collect::<Vec<_>>(), "soc_pct": c.soc.iter().map(|v| out::f(*v, 1)).collect::<Vec<_>>(),
+    let sys = match system {
+        Some(extra) => s.system.as_ref().map(|c| {
+            let mut v = json!({ "current_a": c.current.iter().map(|v| out::f(*v, 2)).collect::<Vec<_>>(), "soc_pct": c.soc.iter().map(|v| out::f(*v, 1)).collect::<Vec<_>>(),
                 "voltage_v": c.voltage.iter().map(|v| out::f(*v, 3)).collect::<Vec<_>>(), "ccl_a": c.ccl.iter().map(|v| out::f(*v, 2)).collect::<Vec<_>>(),
-                "dcl_a": c.dcl.iter().map(|v| out::f(*v, 2)).collect::<Vec<_>>(), "cvl_v": c.cvl.iter().map(|v| out::f(*v, 3)).collect::<Vec<_>>() })
-        })
-    } else {
-        None
+                "dcl_a": c.dcl.iter().map(|v| out::f(*v, 2)).collect::<Vec<_>>(), "cvl_v": c.cvl.iter().map(|v| out::f(*v, 3)).collect::<Vec<_>>() });
+            if extra.contains(&"cell_max_v") {
+                v["cell_max_v"] = json!(c.cell_max.iter().map(|v| out::f(*v, 3)).collect::<Vec<_>>());
+            }
+            if extra.contains(&"cell_min_v") {
+                v["cell_min_v"] = json!(c.cell_min.iter().map(|v| out::f(*v, 3)).collect::<Vec<_>>());
+            }
+            v
+        }),
+        None => None,
     };
     let cells: Vec<Value> = s.cells.iter().map(|c| Value::Array(c.iter().map(|v| out::f(*v, 3)).collect())).collect();
     Ok(json!({
         "from_t": out::t(s.from), "to_t": out::t(s.to), "step_s": out::f(Some(s.step / 1000.0), 1), "points": s.x.len(), "x_t_ms": s.x, "packs": by_pack, "system": sys,
         "cells_pack": cells_pack, "cells_v": cells, "raw_from_t": out::t_opt(raw_from), "time_zone": out::time_zone(),
-        "reductions": { "cell_range_mv": "bucket max of cell maxima minus min of cell minima (not simultaneous)", "cell_min_v": "min", "cell_max_v": "max", "current_a": "mean", "soc_pct": "mean", "voltage_v": "mean", "temp_max_c": "max", "temp_min_c": "min" },
+        "reductions": { "cell_range_mv": "bucket max of cell maxima minus min of cell minima (not simultaneous)", "cell_min_v": "min", "cell_max_v": "max", "current_a": "mean", "soc_pct": "mean", "voltage_v": "mean", "temp_max_c": "max", "temp_min_c": "min",
+            "remaining_ah": "mean", "ambient_c": "max", "mosfet_c": "max", "cycles": "max", "system": { "ccl_a": "min", "dcl_a": "min", "cvl_v": "min", "cell_max_v": "max", "cell_min_v": "min" } },
         "gaps": "empty buckets are null; nothing is carried forward",
     }))
 }

@@ -444,6 +444,42 @@ fn the_newest_block_is_the_newest_by_time() {
 }
 
 #[test]
+fn the_new_series_are_reduced_like_the_rows_and_the_defaults_stay() {
+    let dir = crate::fixture::temp_dir("tools-series");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 10);
+    let range = json!({ "installation": "inst-a", "from": t(base), "to": t(base + 7_000_000) });
+    // the defaults are unchanged: five pack metrics, the six master series
+    let mut d = range.clone();
+    d["system"] = json!(true);
+    let v = rec::history_series(&c, &d).unwrap().value;
+    let keys = |x: &Value| x.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&v["packs"]["0"]), vec!["cell_max_v", "cell_min_v", "cell_range_mv", "current_a", "soc_pct"]);
+    assert_eq!(keys(&v["system"]), vec!["ccl_a", "current_a", "cvl_v", "dcl_a", "soc_pct", "voltage_v"]);
+    // the new ones, as the rows hold them (remaining 140.00 Ah, ambient 20.0 °C, power stage 25.0 °C, 120 cycles)
+    let mut n = range.clone();
+    n["metrics"] = json!(["remaining_ah", "ambient_c", "mosfet_c", "cycles"]);
+    n["system_metrics"] = json!(["cell_max_v", "cell_min_v"]);
+    let v = rec::history_series(&c, &n).unwrap().value;
+    let first = |k: &str| v["packs"]["0"][k].as_array().unwrap().iter().find(|x| !x.is_null()).cloned().unwrap();
+    assert_eq!((first("remaining_ah"), first("ambient_c"), first("mosfet_c"), first("cycles")), (json!(140.0), json!(20.0), json!(25.0), json!(120.0)));
+    assert_eq!(keys(&v["system"]).len(), 8, "the six defaults and the two asked for");
+    assert_eq!(v["system"]["cell_max_v"].as_array().unwrap().iter().find(|x| !x.is_null()), Some(&json!(3.31)));
+    assert_eq!(rec::history_series(&c, &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 1), "system_metrics": ["soc_pct"] })).err().unwrap().code, Code::InvalidArgument);
+    // every series at once: the grid gets coarser, the caps hold
+    let mut all = range.clone();
+    all["metrics"] = json!(rec::METRICS);
+    all["system_metrics"] = json!(rec::SYSTEM_METRICS);
+    all["cells_pack"] = json!(1);
+    all["max_points"] = json!(2000);
+    let v = rec::history_series(&c, &all).unwrap().value;
+    crate::mcp::size::assert_fits("history_series", &v);
+    // the latest master row has its cell extremes
+    let l = rec::latest_values(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((l["system"]["cell_max_v"].as_f64(), l["system"]["cell_min_v"].as_f64()), (Some(3.31), Some(3.3)));
+}
+
+#[test]
 fn the_overview_gives_this_installations_recording_target_and_span() {
     let dir = crate::fixture::temp_dir("tools-recording");
     crate::fixture::rich(&dir, POLICY);
