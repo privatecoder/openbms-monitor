@@ -50,6 +50,9 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Pack view: "Full detection (live)" (Light 1.5.7, Full 1.6.8): internal SOC, full flag, waiting, the qualification counters and why the pack is not taken as full yet, including the raw Event6 bit 7.
 - Access matrix and help: firmware needs are named per line ("from Light 1.5.4 / Full 1.6.4"); new help pages for the full detection, its live diagnosis and Event6 bit 7.
 - Home Assistant (MQTT): the full detection and its live diagnosis are shown as not available over feed v1.
+- RS485: an ASCII answer counts only with the request's protocol header (VER, CID1); a frame of another header at the same address is neither a confirmation nor a refusal.
+- Full detection: the section reads again after any parameter, switch or board change of the pack and after every finished write; a save is shown only from a fresh read. The live panel drops a setting of another build, re-reads it when the evaluation disagrees or it is older than 5 minutes, never overlaps its reads, and states the last evaluation's blocker apart from the values measured now; the validity counter is labelled as its raw low byte.
+- Full detection: no answer, a refused or an unknown identity and a missing capability are told apart; a missing answer is no longer presented as proof of a polling master.
 
 ## 0.4.6-beta — 2026-11-28
 

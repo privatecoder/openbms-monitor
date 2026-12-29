@@ -35,7 +35,7 @@ the mask is exactly `0x007F` → unknown. An unknown identity enables no EXT fun
 - Request: ASCII `~20<ADR>4664E00209<CHK>\r` at the pack's own address (address 0: `~20004664E00209FD2A\r`, 1:
   `~20014664E00209FD29\r`). Answer RTN 00, LENGTH `C040`, 82 frame characters. Validate address, LENGTH nibble,
   checksum, RTN, exactly 32 bytes and byte 0 = 1; otherwise `err: "failed"`. Do not reject unknown codes in bytes 28–31
-  (the Monitor shows them as unknown); do reject a wrong length or format.
+  (a future Monitor would show them as unknown); do reject a wrong length or format.
 - Rate: at most every 60 s per pack, after the core reads of that cycle. Bus time at 9600 Bd (UART1): request 20 bytes
   ≈ 21 ms, answer 82 bytes ≈ 85 ms, plus the 200 ms idle rule between exchanges; one fresh 64/03 per pack and
   connection is enough (re-read after any error or reconnect).
@@ -62,6 +62,21 @@ Reference vector: INFO `01100000000003DDFF9C16300DDE0DDE15E0631F001E070800000000
   Monitor/Active code 51–59 (threshold = 3000 + 10 × code mV), spread ≤ 100; effective ∈ {0, mode} for OEM/Monitor and
   {2, 3} for Active. Example `0102371E02` = Active 3550 mV, 30 mV, effective Active; `0102371E03` = suspended.
 - Never send 64/0B. Never read 64/0A/09 from a pack without its own bit (no probing).
+
+### Lifecycle of `fd` and `r09` (mirror the existing CCL step, `meta.packs[].ccl`)
+
+- **Retained expiry:** `meta` is retained. When the last confirmed `fd` becomes older than 30 minutes, or after a definite
+  refusal (RTN 04/05) or a malformed answer, republish the retained `meta` with `fd: null`; never let an old value
+  stay available to late subscribers. A transient failure (timeout, busy bus) keeps the last value **with its original
+  `t`** until that bound; it never refreshes `t`.
+- **Clearing:** set `fd: null` (and stop reading 64/0A/09) at once when the pack's 64/03 identity, build ID or
+  capability mask changes, when the board (BMS serial) at the address changes, and on an add-on boot change; read the
+  identity again first.
+- **Polling ownership:** 64/09 and 64/0A belong to the add-on's own shared polling schedule, independent of whether the
+  OpenBMS feed is switched on: switching feed v1 on must add no periodic bus requests, it only publishes what the
+  schedule already read. No second polling client, no parallel exchange.
+- **Consumer side:** today's OpenBMS Monitor (`app/src-tauri/src/feed.rs`) ignores both fields; showing them (including
+  unknown codes as "unknown") is future consumer behaviour, to be added once the add-on publishes them.
 
 ## 3. Optional Home Assistant entities (read only)
 

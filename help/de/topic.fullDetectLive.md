@@ -9,6 +9,7 @@ related: topic.fullDetect, topic.event6bit7, topic.firmwareProfile
 - **Kandidat und Blocker:** Der letzte Kandidat (finale Q-Korrektur oder zusätzliches Warten) ist ein Entscheidungspunkt, keine Bestätigung, dass korrigiert oder gewartet wurde; das zeigen Voll-Flag, Nachladepause und der SOC danach. Der letzte Blocker sagt, woran es hing: Eingänge oder Grenzen, Zelldifferenz, Entladung, Warten, Spannungsdauer, Niedrigstromdauer, native Bedingungen oder SOC. Unbekannte Werte zeigt die App als Zahl, ohne Schluss.
 - **Hinweise:** Die Liste nennt nur, was die Werte hergeben: etwa „Erforderliche Packspannung noch nicht erreicht“, „Spannung noch nicht lange genug gehalten (1432 / 1801)“, „Ladestrom noch zu hoch“, „Niedrigstrom noch nicht lange genug (24 / 31)“. Stammt die Auswertung noch nicht von der gerade gelesenen Einstellung (direkt nach dem Speichern), sagt sie nur das.
 - **Light:** liefert die nativen Werte; die EXT-Felder sind dort null und gelten nicht als laufende Full-Funktion.
+- **Gültigkeitszähler:** Gesendet wird nur das untere Byte des 16-Bit-Zählers (Rohwert). Ab 30 ist das Tor sicher erfüllt; darunter kann der Zähler übergelaufen sein, die App zeigt dann keinen Fortschritt.
 - **Event6.Bit7:** siehe [Rohes Event6.Bit7](#topic.event6bit7).
 - **Über Home Assistant (MQTT):** Feed v1 überträgt die Momentaufnahme nicht; die App fragt nicht selbst.
 - **Wege** (jeder Weg unter „Zugriffswege“):

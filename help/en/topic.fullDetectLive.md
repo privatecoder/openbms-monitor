@@ -9,6 +9,7 @@ related: topic.fullDetect, topic.event6bit7, topic.firmwareProfile
 - **Candidate and blocker:** the last candidate (final Q correction or extra waiting) is a decision point, no confirmation that a correction or waiting happened; full flag, recharge waiting and the SOC afterwards show that. The last blocker says what held it: inputs or limits, cell spread, discharge, waiting, voltage dwell, low-current dwell, native gates or SOC. Unknown values are shown as their number, without a conclusion.
 - **Notes:** the list names only what the values give: e.g. “Required pack voltage not reached yet”, “Voltage not held long enough yet (1432 / 1801)”, “Charge current still too high”, “Low current not long enough yet (24 / 31)”. If the evaluation does not come from the setting just read yet (right after saving), it says only that.
 - **Light:** delivers the native values; the EXT fields are zero there and never count as a running Full function.
+- **Validity counter:** only the low byte of the 16-bit counter is sent (raw). From 30 the gate is surely met; below it the counter may have wrapped, so the app shows no progress then.
 - **Event6.bit7:** see [Raw Event6.bit7](#topic.event6bit7).
 - **Over Home Assistant (MQTT):** feed v1 does not carry the snapshot; the app does not ask itself.
 - **Ways** (every way under “Access paths”):
