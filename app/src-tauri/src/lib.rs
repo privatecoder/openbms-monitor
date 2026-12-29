@@ -145,17 +145,15 @@ pub(crate) fn new_link(state: &AppState, installation: Option<String>) {
 /// The live bank verdict of link `gen` for its polling set (`bank::live_verdict`), set in the cache; called on every
 /// identity transition and polling-set change. The locks are taken one after the other, never nested.
 pub(crate) fn ai_live_refresh(state: &AppState, gen: u64) {
-    let Some(packs) = state.ai_live.packs_of(gen) else { return };
-    let v = bank::live_verdict(state, gen, &packs);
-    state.ai_live.set_bank(gen, v);
+    bank::refresh_live(state, gen);
 }
 
 /// The live cache's writes of link `gen` (`ai_live.rs`), with the installation's label looked up once per link.
 pub(crate) fn ai_live_label(state: &AppState, gen: u64) {
-    if let Some(inst) = state.ai_live.needs_label(gen) {
+    if let Some((inst, rev)) = state.ai_live.needs_label(gen) {
         // the label number: creation order, as the reader numbers them
         let label = maint::with_store(state, |s| s.installations()).ok().and_then(|all| all.iter().position(|i| i.id == inst)).map(|i| i + 1);
-        state.ai_live.begin_label(gen, label);
+        state.ai_live.begin_label(gen, rev, label);
     }
 }
 
@@ -900,8 +898,11 @@ pub(crate) fn can_master_check(state: &AppState, gen: u64, inst: &str, battery: 
     let stored = maint::with_store(state, |s| Ok(s.current_board(inst, 0)?.and_then(|b| b.battery_serial))).ok().flatten();
     let matches = notify::master_matches(stored.as_deref(), battery);
     bank::can_master_read(state, gen, matches);
-    // only a stored serial that differs is a conflict; none stored is missing evidence (unverifiable)
-    bank::can_master_conflict(state, gen, stored.is_some() && !matches);
+    // a positive conflict only: a usable serial that differs from the stored one, or one that identifies another
+    // installation's master; no serial stored or no usable answer is missing evidence (unverifiable)
+    let differs = stored.is_some() && maint_store::real(battery).is_some() && !matches;
+    let other = maint::with_store(state, |s| bank::can_hint(s, inst, battery)).ok().flatten().is_some();
+    bank::can_master_conflict(state, gen, differs || other);
 }
 
 /// Poll the given packs in a loop and emit "pack" (and on the CAN socket bus "system") events.

@@ -119,6 +119,9 @@ pub struct Generation {
     pub labelled: bool,
     /// the polling set's token: answers of a replaced poller (same link) carry another one and are dropped
     pub poll: u64,
+    /// counts every change of the packs the bank verdict is about (polling set, a feed's new pack): a verdict computed
+    /// for an older set is not published
+    pub rev: u64,
     /// rs485 / can / mqtt; None until the first answer says
     pub source_kind: Option<&'static str>,
     pub bank: Bank,
@@ -129,7 +132,7 @@ pub struct Generation {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
     }
 }
 

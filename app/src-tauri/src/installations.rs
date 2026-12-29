@@ -276,6 +276,7 @@ pub async fn installation_merge(state: State<'_, AppState>, source: String, targ
     let done = with_store(&state, |s| s.merge(&source, &target, serde_json::to_value(&merged).unwrap_or_default(), history::now_ms())).map_err(maint::store_refusal)?;
     // the target may be connected and have taken the source's notification settings
     crate::notifications::reload(&state, &target);
+    state.ai_live.relabel();
     Ok(done)
 }
 
@@ -325,6 +326,8 @@ pub async fn installation_delete(state: State<'_, AppState>, installation: Strin
     if let Some(app) = state.app.get() {
         crate::mqtt_source::forget(app, &installation);
     }
+    // the positions behind the neutral labels moved
+    state.ai_live.relabel();
     Ok(())
 }
 
@@ -443,6 +446,7 @@ pub async fn installation_import_apply(app: AppHandle, state: State<'_, AppState
     if let Some(inst) = crate::link_now(&state).installation {
         crate::notifications::reload(&state, &inst);
     }
+    state.ai_live.relabel();
     Ok(applied)
 }
 

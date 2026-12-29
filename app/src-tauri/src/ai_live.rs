@@ -17,6 +17,8 @@ use std::time::Instant;
 #[derive(Default)]
 pub struct Cache {
     gen: RwLock<Generation>,
+    /// counts `relabel` calls: a lookup started before one is not stored
+    labels: std::sync::atomic::AtomicU64,
 }
 
 impl Cache {
@@ -28,36 +30,51 @@ impl Cache {
     /// A new link: everything before it is gone.
     pub fn begin(&self, link: u64, installation: Option<String>, label: Option<usize>) {
         if let Ok(mut g) = self.gen.write() {
-            *g = Generation { token: g.token + 1, link, installation, label, ..Default::default() };
+            *g = Generation { token: g.token + 1, rev: g.rev + 1, link, installation, label, ..Default::default() };
         }
     }
 
     /// The installation of link `link` while its label has not been looked up yet (once per link, found or not).
-    pub fn needs_label(&self, link: u64) -> Option<String> {
+    pub fn needs_label(&self, link: u64) -> Option<(String, u64)> {
+        let rev = self.labels.load(std::sync::atomic::Ordering::SeqCst);
         let g = self.gen.read().ok()?;
-        (g.link == link && !g.labelled).then(|| g.installation.clone()).flatten()
+        if g.link != link || g.labelled {
+            return None;
+        }
+        g.installation.clone().map(|i| (i, rev))
     }
 
     /// The label number of link `link`'s installation (None: not found); not looked up again on this link.
-    pub fn begin_label(&self, link: u64, label: Option<usize>) {
+    pub fn begin_label(&self, link: u64, rev: u64, label: Option<usize>) {
         if let Ok(mut g) = self.gen.write() {
-            if g.link == link {
+            if g.link == link && rev == self.labels.load(std::sync::atomic::Ordering::SeqCst) {
                 g.label = label;
                 g.labelled = true;
             }
         }
     }
 
-    /// The roster of link `link` and the packs seen (the bank verdict needs them).
-    pub fn packs_of(&self, link: u64) -> Option<Vec<u8>> {
-        let g = self.gen.read().ok()?;
-        (g.link == link).then(|| if g.roster.is_empty() { g.packs.keys().copied().collect() } else { g.roster.clone() })
+    /// Installations were deleted, merged or imported: positions changed, so the label is dropped and looked up again
+    /// with the next answer (none is shown meanwhile).
+    pub fn relabel(&self) {
+        self.labels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut g) = self.gen.write() {
+            g.label = None;
+            g.labelled = false;
+        }
     }
 
-    /// The bank verdict of link `link`, set on every identity transition and polling-set change.
-    pub fn set_bank(&self, link: u64, bank: Bank) {
+    /// The roster of link `link` and the packs seen (the bank verdict needs them).
+    pub fn packs_of(&self, link: u64) -> Option<(Vec<u8>, u64)> {
+        let g = self.gen.read().ok()?;
+        (g.link == link).then(|| (if g.roster.is_empty() { g.packs.keys().copied().collect() } else { g.roster.clone() }, g.rev))
+    }
+
+    /// The bank verdict of link `link`, computed for the packs of revision `rev`; a verdict of an older revision is
+    /// dropped (the set changed meanwhile, a newer refresh follows).
+    pub fn set_bank(&self, link: u64, rev: u64, bank: Bank) {
         if let Ok(mut g) = self.gen.write() {
-            if g.link == link {
+            if g.link == link && g.rev == rev {
                 g.bank = bank;
             }
         }
@@ -74,6 +91,7 @@ impl Cache {
         let kept = std::mem::take(&mut *g);
         *g = Generation {
             token,
+            rev: kept.rev + 1,
             poll: token,
             link,
             installation: kept.installation,
@@ -97,6 +115,11 @@ impl Cache {
             return;
         }
         g.source_kind = Some(kind);
+        if !g.packs.contains_key(&address) {
+            // a pack the verdict did not cover yet (a feed): the verdict must be computed again
+            g.rev += 1;
+            g.bank = Bank::Unconfirmed;
+        }
         let p = g.packs.entry(address).or_default();
         if telemetry.is_some() {
             p.learn(at);
@@ -532,6 +555,23 @@ mod tests {
         c.pack(1, Some(new), "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
         assert_eq!(c.copy().packs.len(), 1);
         assert!(c.copy().system.attempted.is_some(), "the initial system read survives the new polling set");
+    }
+
+    #[test]
+    fn a_lifecycle_change_drops_the_label_until_it_is_looked_up_again() {
+        let c = Cache::default();
+        c.begin(1, Some("b".into()), None);
+        let (inst, rev) = c.needs_label(1).unwrap();
+        assert_eq!(inst, "b");
+        c.begin_label(1, rev, Some(2));
+        assert_eq!(c.needs_label(1), None, "once per link");
+        c.relabel();
+        assert_eq!(c.copy().label, None, "no stale number shown");
+        let (_, rev2) = c.needs_label(1).unwrap();
+        // a lookup started before another lifecycle change is not stored
+        c.relabel();
+        c.begin_label(1, rev2, Some(9));
+        assert_eq!(c.copy().label, None);
     }
 
     #[test]

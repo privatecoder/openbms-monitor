@@ -744,7 +744,7 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
                 rec.pack(record_t, ui.address, &record);
             }
             crate::ai_live_label(state, *gen);
-            let new_pack = state.ai_live.packs_of(*gen).is_some_and(|p| !p.contains(&ui.address));
+            let new_pack = state.ai_live.packs_of(*gen).is_some_and(|p| !p.0.contains(&ui.address));
             state.ai_live.pack(*gen, None, "mqtt", ui.address, ui.telemetry.as_ref(), ui.status.as_ref(), ui.sent_at, std::time::Instant::now());
             // a feed has no polling set: a pack seen for the first time joins the verdict's packs
             if new_pack {

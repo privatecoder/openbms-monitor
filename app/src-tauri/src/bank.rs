@@ -428,23 +428,31 @@ pub(crate) fn foreign(state: &AppState, gen: u64) -> bool {
 /// confirmed only once the UI's identity reads ended and every one of these packs is a board known here; else
 /// unconfirmed. On the CAN socket and a feed (no BMS serial visible): unverifiable, foreign only on a positive conflict
 /// (the master's battery serial differs from the one stored), never for missing evidence.
-pub(crate) fn live_verdict(state: &AppState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank {
+fn verdict_of(b: &BankState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank {
     use openbms_read::live::Bank;
-    let Ok(b) = state.bank.lock() else { return Bank::Unconfirmed };
     match b.current(gen) {
         None => Bank::Unconfirmed,
+        // a pack of another installation, on either bus (on the CAN socket identified by its String 2 over the binary
+        // service), or a master serial of another installation / a stored one that differs
+        Some(b) if b.foreign() || (!b.pack_bus && b.can_conflict) => Bank::Foreign,
         Some(b) if b.pack_bus => {
-            if b.foreign() {
-                Bank::Foreign
-            } else if b.reads_done && !packs.is_empty() && packs.iter().all(|a| matches!(b.packs.get(a), Some(Seen::Known))) {
+            if b.reads_done && !packs.is_empty() && packs.iter().all(|a| matches!(b.packs.get(a), Some(Seen::Known))) {
                 Bank::Confirmed
             } else {
                 Bank::Unconfirmed
             }
         }
-        Some(b) if b.can_conflict => Bank::Foreign,
         Some(_) => Bank::Unverifiable,
     }
+}
+
+/// Compute and publish the live verdict of connection `gen` while holding the bank lock (bank → cache, the cache never
+/// takes the bank lock): two refreshes cannot publish out of order, and a verdict for an older set of packs is dropped.
+pub(crate) fn refresh_live(state: &AppState, gen: u64) {
+    let Ok(b) = state.bank.lock() else { return };
+    let Some((packs, rev)) = state.ai_live.packs_of(gen) else { return };
+    let v = verdict_of(&b, gen, &packs);
+    state.ai_live.set_bank(gen, rev, v);
 }
 
 /// The CAN socket's master battery serial differs from the one stored for the installation (a positive conflict).
@@ -1100,6 +1108,62 @@ mod tests {
         assert_eq!(bank(), Bank::Unverifiable);
         can_master_conflict(&state, gen, true);
         assert_eq!(bank(), Bank::Foreign);
+    }
+
+    /// CAN socket: a slave of another installation (identified over the binary service), a master serial of another
+    /// installation and a usable serial that differs are foreign; an unusable answer against a stored serial is not.
+    #[test]
+    fn the_can_socket_verdict_counts_positive_conflicts_only() {
+        use openbms_read::live::Bank;
+        let s = Store::open(&temp("can-verdict")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap().id;
+        let b = s.create_installation("B", None, vec![]).unwrap().id;
+        s.board_seen(&b, 0, &set("SYN-B0"), &set("BAT-B0-0123456789-ABCDEFGH"), 1).unwrap();
+        let state = AppState::default();
+        *state.maint.lock().unwrap() = Some(s);
+        crate::new_link(&state, Some(a.clone()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, false, None);
+        state.ai_live.roster(gen, &[0, 1]);
+        crate::ai_live_refresh(&state, gen);
+        let bank = || state.ai_live.copy().bank;
+        assert_eq!(bank(), Bank::Unverifiable);
+        // B's master serial behind A's CAN socket (A has none stored): foreign
+        crate::can_master_check(&state, gen, &a, &set("BAT-B0-0123456789-ABCDEFGH"));
+        assert_eq!(bank(), Bank::Foreign);
+        // A has a stored serial now; a truncated answer proves nothing
+        crate::maint::with_store(&state, |s| s.board_seen(&a, 0, &set("SYN-A0"), &set("BAT-A0-0000000000-AAAAAAAA"), 2)).unwrap();
+        crate::can_master_check(&state, gen, &a, &SerialValue::Set { value: "BAT-X".into(), truncated: true });
+        assert_eq!(bank(), Bank::Unverifiable);
+        crate::can_master_check(&state, gen, &a, &set("BAT-Z9-9999999999-ZZZZZZZZ"));
+        assert_eq!(bank(), Bank::Foreign, "a usable serial that differs");
+        // a foreign slave identified on the CAN socket
+        crate::can_master_check(&state, gen, &a, &set("BAT-A0-0000000000-AAAAAAAA"));
+        assert_eq!(bank(), Bank::Unverifiable);
+        note(&state, gen, 1, Seen::of(&Identity::Unconfirmed { why: Why::Foreign, other: None }, &set("SYN-B1"), &NONE));
+        assert_eq!(bank(), Bank::Foreign);
+    }
+
+    /// A verdict computed for an older set of packs is not published, even when it finishes last.
+    #[test]
+    fn an_older_verdict_never_overwrites_a_newer_one() {
+        use openbms_read::live::Bank;
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1]);
+        note(&state, gen, 1, Seen::Known);
+        state.bank.lock().unwrap().reads_done = true;
+        // a refresh reads its packs and revision …
+        let (_, old_rev) = state.ai_live.packs_of(gen).unwrap();
+        // … meanwhile a new polling set and a foreign find
+        state.ai_live.roster(gen, &[1, 2]);
+        note(&state, gen, 2, Seen::of(&Identity::Unconfirmed { why: Why::Foreign, other: None }, &set("SYN-X"), &NONE));
+        assert_eq!(state.ai_live.copy().bank, Bank::Foreign);
+        // … and the old refresh publishes last
+        state.ai_live.set_bank(gen, old_rev, Bank::Confirmed);
+        assert_eq!(state.ai_live.copy().bank, Bank::Foreign, "dropped");
     }
 
     #[test]
