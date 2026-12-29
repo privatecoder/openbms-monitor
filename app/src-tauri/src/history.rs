@@ -176,8 +176,9 @@ pub fn now_ms() -> i64 {
 pub struct Settings {
     /// Record while connected. Off by default.
     pub enabled: bool,
-    /// Pack addresses to record; empty = every polled pack.
-    pub packs: Vec<u8>,
+    /// What to record, per installation id; one without an entry records every polled pack. (An earlier global
+    /// `packs` list is no longer read: a second bank would have inherited it.)
+    pub targets: BTreeMap<String, Target>,
     /// Also record the master's Modbus system values (CAN socket bus only).
     pub system: bool,
     /// Minimum seconds between two rows of the same pack (0 = every poll).
@@ -190,7 +191,22 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: false, packs: vec![], system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 }
+        Settings { enabled: false, targets: BTreeMap::new(), system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 }
+    }
+}
+
+/// The packs to record of one installation: None = every polled pack, also ones found later; a list = only these
+/// (empty: none, only the master's values).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Target {
+    pub packs: Option<Vec<u8>>,
+}
+
+impl Settings {
+    /// Whether a pack of installation `site` is recorded.
+    pub fn records(&self, site: &str, address: u8) -> bool {
+        self.targets.get(site).and_then(|t| t.packs.as_ref()).is_none_or(|list| list.contains(&address))
     }
 }
 
@@ -203,6 +219,8 @@ pub struct Status {
     pub bytes: u64,
     /// rows written since the app started
     pub rows: u64,
+    /// the time of the latest row written since the app started (pack or master)
+    pub last_row: Option<i64>,
     /// the database is being prepared (a migration of a big file takes a while); recording starts after it
     pub preparing: bool,
     /// connected, but waiting until the bank is decided (`bank.rs`): nothing is recorded meanwhile
@@ -237,6 +255,7 @@ pub struct History {
     last_status: HashMap<u8, i64>,
     last_maintain: i64,
     rows: u64,
+    last_row: Option<i64>,
     error: Option<String>,
 }
 
@@ -353,6 +372,7 @@ impl History {
             path: self.path.as_ref().map(|p| p.display().to_string()),
             bytes,
             rows: self.rows,
+            last_row: self.last_row,
             preparing: self.preparing,
             held: self.settings.enabled && self.link.is_some() && self.held,
             held_reason: if self.settings.enabled && self.link.is_some() && self.held { self.held_reason } else { None },
@@ -458,7 +478,7 @@ impl History {
     /// read), values per the interval at the telemetry's own read time (`read_at`, else `t`).
     pub fn pack(&mut self, t: i64, address: u8, update: &Value) {
         let (event_t, t) = (t, update["read_at"].as_i64().unwrap_or(t));
-        if !self.settings.packs.is_empty() && !self.settings.packs.contains(&address) {
+        if self.link.as_ref().is_some_and(|l| !self.settings.records(&l.0, address)) {
             return;
         }
         let Some((session, site_key)) = self.session() else { return };
@@ -507,6 +527,7 @@ impl History {
         match r {
             Ok(true) => {
                 self.rows += 1;
+                self.last_row = Some(self.last_row.map_or(t, |l| l.max(t)));
                 self.error = None;
             }
             Ok(false) => {}
@@ -2117,9 +2138,36 @@ mod tests {
     }
 
     #[test]
+    fn the_recording_target_belongs_to_its_installation() {
+        let (path, mut h) = temp_db("targets");
+        // A records only pack 1; B has no entry (every pack); C records no pack, only the master
+        let targets = BTreeMap::from([
+            ("inst-a".to_string(), Target { packs: Some(vec![1]) }),
+            ("inst-c".to_string(), Target { packs: Some(vec![]) }),
+        ]);
+        h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
+        let count = |site: &str| -> i64 {
+            reader(&path).unwrap().query_row("SELECT COUNT(*) FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1)", [site], |r| r.get(0)).unwrap_or(0)
+        };
+        for (site, t0) in [("inst-a", 0), ("inst-b", 10_000), ("inst-c", 20_000)] {
+            h.connected(site, "can");
+            h.pack(t0 + 1000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+            h.pack(t0 + 1000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+            h.system(t0 + 1500, &system_update(1.0));
+            h.disconnected();
+        }
+        assert_eq!((count("inst-a"), count("inst-b"), count("inst-c")), (1, 2, 0));
+        assert_eq!(h.status().last_row, Some(21_500));
+        // an old file's global list is not read any more
+        let old: Settings = serde_json::from_str(r#"{"enabled":true,"packs":[1]}"#).unwrap();
+        assert!(old.targets.is_empty() && old.records("inst-b", 2));
+    }
+
+    #[test]
     fn clearing_keeps_the_pack_list_and_the_parameter_states() {
         let (path, mut h) = temp_db("clear-keeps");
-        h.set_settings(Settings { enabled: true, packs: vec![1], ..Settings::default() }).unwrap();
+        let targets = BTreeMap::from([("inst-a".to_string(), Target { packs: Some(vec![1]) })]);
+        h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
         h.connected("inst-a", "can");
         h.pack(1000, 1, &pack_update(1, 1.0, &[3.3], &["cell_low"]));
         let db = Connection::open(&path).unwrap();

@@ -182,8 +182,9 @@ export interface SerialSet { value: SerialValue | null; read_error: string | nul
 /** Recording into the history database. Off by default; changes apply at once. */
 export interface HistorySettings {
   enabled: boolean;
-  /** addresses to record, empty = every polled pack */
-  packs: number[];
+  /** per installation id: `packs` null = every polled pack (also ones found later), a list = only these (empty: the
+   *  master's values only); an installation without an entry records every pack */
+  targets: Record<string, { packs: number[] | null }>;
   system: boolean;
   /** minimum seconds between two rows per pack (0 = every poll) */
   interval_s: number;
@@ -193,7 +194,9 @@ export interface HistorySettings {
   keep_minutes_days: number;
 }
 /** `held`: connected, but recording waits until the bank is checked (right bank before writing) */
-export interface HistoryStatus { settings: HistorySettings; active: boolean; path: string | null; bytes: number; rows: number; preparing?: boolean; held?: boolean;
+export interface HistoryStatus { settings: HistorySettings; active: boolean; path: string | null; bytes: number; rows: number;
+  /** the time of the latest row written since the app started */
+  last_row?: number | null; preparing?: boolean; held?: boolean;
   /** why it waits: no read decided yet, only boards this installation does not know yet (until „Übernehmen“), a pack of another installation */
   held_reason?: "pending" | "confirm" | "foreign" | null; error: string | null }
 /** the frame capture under Diagnosis; `full`: it stopped itself at that limit */
@@ -1159,7 +1162,7 @@ const DEMO_PARAMS = [3.45, 3.35, 2.9, 3.1, 3.65, 3.45, 2.7, 3.1, 3.4, 1.5, 55.2,
   150, 145, -155, -153, 160, -160, -300, 2000, 280, 75, 0.5, 0.3, 0.03, 0.02, 10, 16, 10, 10, 30, 60, 5, 5, 1, 10, 10,
   30, 240, 48, 15, 5, 96, 80, 10, 9, 0, 13, 0];
 let demoHistory: HistoryStatus = {
-  settings: { enabled: false, packs: [], system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 },
+  settings: { enabled: false, targets: {}, system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 },
   active: false, path: "~/Library/Application Support/io.github.privatecoder.openbms-monitor/history.sqlite", bytes: 48_300_000, rows: 0, error: null,
 };
 
