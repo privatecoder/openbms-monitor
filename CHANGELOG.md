@@ -2,7 +2,7 @@
 
 All notable changes of OpenBMS Monitor. Newest first; the app shows this file in its About view.
 
-## Unreleased
+## 0.4.7-beta — 2026-12-29
 
 - View only no longer offers or accepts setting or clearing the maintenance marker; reading stays.
 - A firmware run's result, progress and flash series survive leaving the Firmware view; every way to another view is locked while a flash holds the port.
