@@ -1495,19 +1495,19 @@ mod tests {
         let a = s.create_installation("A", None, vec![]).unwrap();
         s.set_patch_proof(&a.id, 0, "SYN-0", "EMU1101-EXT Light 1.5.4", "flash", 1).unwrap();
         // the second step fails: no pending record stays behind, the proof is untouched
-        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), 2, |_| Err("disk I/O error".into())).is_err());
+        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), None, 2, |_| Err("disk I/O error".into())).is_err());
         assert!(s.all_pending().unwrap().is_empty());
         assert!(s.patch_proof(&a.id, 0).unwrap().is_some());
         s.note_hard_stop(&a.id, 0, 2).unwrap();
         // a failing step after both clears: nothing of it stays
-        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), 2, |st| {
+        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), None, 2, |st| {
             st.clear_patch_proof(&a.id, 0)?;
             st.clear_hard_stop(&a.id, 0)?;
             Err("disk I/O error".into())
         }).is_err());
         assert!(s.all_pending().unwrap().is_empty() && s.patch_proof(&a.id, 0).unwrap().is_some() && s.hard_stops(&a.id).unwrap().len() == 1);
         // all succeed: the record is there, the proof and the hard-stop observation gone
-        s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), 3, |st| {
+        s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), None, 3, |st| {
             st.clear_patch_proof(&a.id, 0)?;
             st.clear_hard_stop(&a.id, 0)
         }).unwrap();

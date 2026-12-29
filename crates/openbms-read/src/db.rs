@@ -271,7 +271,8 @@ mod tests {
 
         let m = fixture::maintenance(&r.path().join("maintenance.sqlite"));
         assert!(open(Some(&r), DbFile::Maintenance, &dl(), |_| Ok(())).is_ok());
-        for (v, code) in [(14, Code::LayoutOlder), (16, Code::LayoutNewer)] {
+        let n = crate::schema::MAINT_USER_VERSION;
+        for (v, code) in [(n - 1, Code::LayoutOlder), (n + 1, Code::LayoutNewer)] {
             m.pragma_update(None, "user_version", v).unwrap();
             assert_eq!(open(Some(&r), DbFile::Maintenance, &dl(), |_| Ok(())).err().unwrap().code, code);
         }

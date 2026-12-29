@@ -356,14 +356,14 @@ fn a_newer_layout_asks_for_a_restart_and_leaves_the_file_alone() {
         let c = rusqlite::Connection::open(data.join("history.sqlite")).unwrap();
         c.execute("UPDATE meta SET value = '5' WHERE key = 'migration'", []).unwrap();
         let m = rusqlite::Connection::open(data.join("maintenance.sqlite")).unwrap();
-        m.pragma_update(None, "user_version", 14).unwrap();
+        m.pragma_update(None, "user_version", openbms_read::schema::MAINT_USER_VERSION - 1).unwrap();
     }
     let before = files(&data);
     let mut m = Mcp::legacy(&data, &live);
     assert_eq!(m.code("latest_values", json!({ "installation": "inst-a" })), "layout_older", "the store is read first");
     {
         let c = rusqlite::Connection::open(data.join("maintenance.sqlite")).unwrap();
-        c.pragma_update(None, "user_version", 15).unwrap();
+        c.pragma_update(None, "user_version", openbms_read::schema::MAINT_USER_VERSION).unwrap();
     }
     assert_eq!(m.code("latest_values", json!({ "installation": "inst-a" })), "layout_newer");
     let (out, err) = m.finish();

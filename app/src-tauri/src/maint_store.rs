@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS bootloader_pending(id INTEGER PRIMARY KEY, endpoint T
 ";
 
 /// Migrations after SCHEMA, in order. The SQL is frozen as it was written: later changes are new steps.
-const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings];
+const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings, firmware_evidence];
 
 /// 1: the tables of installations that own their data.
 fn installation_data(db: &Connection) -> rusqlite::Result<()> {
@@ -206,6 +206,27 @@ fn mqtt_settings(db: &Connection) -> rusqlite::Result<()> {
 /// {"mode":"count","n":1..=16} or {"mode":"address","k":0..=DIP_MAX}; `valid_packs`).
 fn pack_settings(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE packs(installation TEXT PRIMARY KEY, data TEXT NOT NULL);")
+}
+
+/// 16: the firmware a board was seen running (`firmware_seen`, one row per installation, place and board row): the
+/// 0x51 OEM numbers with the CAN protocol's catalog code, and the 64/03 identity's numbers, each half with its own
+/// time, order and source; never a text of the answer. And the owner of a pending bootloader record (`installation`):
+/// set when an installation-bound flash writes it; NULL for every earlier row and for bench and recovery attempts,
+/// which stay global safety state that no installation's reader sees.
+fn firmware_evidence(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS firmware_seen(id INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, board INTEGER NOT NULL,
+           oem_major INTEGER, oem_minor INTEGER, oem_at INTEGER, oem_seq INTEGER, oem_source TEXT, can_code INTEGER, can_at INTEGER,
+           ext_state TEXT, ext_format INTEGER, base_major INTEGER, base_minor INTEGER, base_rev INTEGER, patch_major INTEGER, patch_minor INTEGER,
+           patch_rev INTEGER, build_id TEXT, image_flags INTEGER, read_caps INTEGER, ext_at INTEGER, ext_seq INTEGER, ext_source TEXT);
+         CREATE UNIQUE INDEX IF NOT EXISTS firmware_seen_place ON firmware_seen(installation, address, board);",
+    )?;
+    let mut stmt = db.prepare("SELECT name FROM pragma_table_info('bootloader_pending')")?;
+    let have = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !have.iter().any(|c| c == "installation") {
+        db.execute_batch("ALTER TABLE bootloader_pending ADD COLUMN installation TEXT;")?;
+    }
+    Ok(())
 }
 
 /// A pack selection as the UI stores it: search, a count 1..=16 (addresses 0..n-1) or one address 0..=DIP_MAX.
@@ -673,6 +694,9 @@ impl Store {
                 "DELETE FROM patch_proof WHERE installation = ?1",
                 "DELETE FROM maint_expected WHERE installation = ?1",
                 "DELETE FROM hard_stop_seen WHERE installation = ?1",
+                "DELETE FROM firmware_seen WHERE installation = ?1",
+                // a pending record stays as global safety state, but no installation owns it any more
+                "UPDATE bootloader_pending SET installation = NULL WHERE installation = ?1",
                 // its completed imports (an open one refused the delete): the same files can restore it later
                 "DELETE FROM import_status WHERE installation = ?1",
                 // the files stay; without their installation they are listed as „ohne Anlage“
@@ -884,19 +908,26 @@ impl Store {
     /// Written before the restart into the bootloader, so a crash or power loss leaves it behind. `bms_serial`: the
     /// target's String 2, if read as a real serial.
     /// `add_pending` and `then` (the flash start's other store step) in one transaction: a failure of either leaves no row.
-    pub fn add_pending_with(&self, endpoint: &str, pack: u8, release: &str, bms_serial: Option<&str>, now: i64, then: impl FnOnce(&Self) -> Result<(), String>) -> Result<i64, String> {
+    /// `installation`: the owner of an installation-bound flash (None: a bench flash, which stays unowned).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_pending_with(&self, endpoint: &str, pack: u8, release: &str, bms_serial: Option<&str>, installation: Option<&str>, now: i64, then: impl FnOnce(&Self) -> Result<(), String>) -> Result<i64, String> {
         self.atomic(|s| {
-            let id = s.add_pending(endpoint, pack, release, bms_serial, now)?;
+            let id = s.add_pending_of(endpoint, pack, release, bms_serial, installation, now)?;
             then(s)?;
             Ok(id)
         })
     }
 
+    /// An unowned record (recovery, bench): global safety state, invisible to every installation's reader.
     pub fn add_pending(&self, endpoint: &str, pack: u8, release: &str, bms_serial: Option<&str>, now: i64) -> Result<i64, String> {
+        self.add_pending_of(endpoint, pack, release, bms_serial, None, now)
+    }
+
+    fn add_pending_of(&self, endpoint: &str, pack: u8, release: &str, bms_serial: Option<&str>, installation: Option<&str>, now: i64) -> Result<i64, String> {
         self.db
             .execute(
-                "INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![endpoint, pack, release, now, bms_serial],
+                "INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![endpoint, pack, release, now, bms_serial, installation],
             )
             .map_err(e)?;
         Ok(self.db.last_insert_rowid())
@@ -1681,6 +1712,8 @@ impl Store {
             s.db.execute("DELETE FROM bms_records WHERE installation = ?1", [source]).map_err(e)?;
             moved.insert("bms_records".into(), n.into());
             s.db.execute("UPDATE legacy_sources SET installation = ?2 WHERE installation = ?1", params![source, target]).map_err(e)?;
+            // a pending record's owner moves with the source's endpoints
+            s.db.execute("UPDATE bootloader_pending SET installation = ?2 WHERE installation = ?1", params![source, target]).map_err(e)?;
             for ep in &src.endpoints {
                 s.db.execute("INSERT OR IGNORE INTO installation_links(installation, endpoint) VALUES (?1, ?2)", params![target, ep]).map_err(e)?;
             }
@@ -1723,6 +1756,8 @@ impl Store {
                 "DELETE FROM patch_proof WHERE installation = ?1",
                 "DELETE FROM maint_expected WHERE installation = ?1",
                 "DELETE FROM hard_stop_seen WHERE installation = ?1",
+                // the firmware seen belongs to the source's boards and places: not taken
+                "DELETE FROM firmware_seen WHERE installation = ?1",
                 "DELETE FROM installations WHERE id = ?1",
             ] {
                 s.db.execute(sql, [source]).map_err(e)?;
@@ -2297,6 +2332,67 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(crate::migrate::backups(&path).len(), MIGRATIONS.len(), "nothing left to migrate");
         assert_eq!(s.all_pending().unwrap().len(), 1);
+    }
+
+    /// A file at version 15: step 16 runs once after its copy, keeps every pending row unowned, gives the same layout
+    /// as a fresh file, runs again without change, and a second open does nothing.
+    #[test]
+    fn step_16_firmware_evidence() {
+        let path = temp("step16");
+        {
+            let s = Store::open(&path).unwrap();
+            s.add_pending("serial:/dev/p", 3, "16.06.13", Some("SYN-3"), 2).unwrap();
+            // back to the layout of version 15
+            s.db.execute_batch("DROP TABLE firmware_seen; ALTER TABLE bootloader_pending DROP COLUMN installation; PRAGMA user_version = 15;").unwrap();
+        }
+        for f in crate::migrate::backups(&path) {
+            std::fs::remove_file(path.with_file_name(f)).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(version(&s), 16);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-16".to_string()]);
+        let rows: Vec<(u8, Option<String>)> = s.db.prepare("SELECT pack, installation FROM bootloader_pending").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(rows, vec![(3, None)], "every row kept, a legacy record unowned");
+        firmware_evidence(&s.db).unwrap();
+        drop(s);
+        let fresh = temp("step16-fresh");
+        drop(Store::open(&fresh).unwrap());
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        let s = Store::open(&path).unwrap();
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (16, 1), "a second open runs nothing");
+    }
+
+    /// A step that fails leaves the file as it was: no column, the version unchanged.
+    #[test]
+    fn a_failing_step_16_rolls_back() {
+        let path = temp("step16-fail");
+        {
+            let s = Store::open(&path).unwrap();
+            // a table of that name in another layout: the unique index cannot be made
+            s.db.execute_batch("DROP TABLE firmware_seen; CREATE TABLE firmware_seen(x INTEGER); ALTER TABLE bootloader_pending DROP COLUMN installation; PRAGMA user_version = 15;").unwrap();
+        }
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 15);
+        assert!(db.prepare("SELECT installation FROM bootloader_pending").is_err());
+    }
+
+    #[test]
+    fn a_pending_records_owner_follows_delete_and_merge_and_bench_stays_unowned() {
+        let s = Store::open(&temp("pending-owner")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let b = s.create_installation("B", None, vec![]).unwrap();
+        let owner = |s: &Store, id: i64| s.db.query_row("SELECT installation FROM bootloader_pending WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0)).unwrap();
+        let bound = s.add_pending_with("serial:/dev/p", 3, "16.06.13", Some("SYN-3"), Some(&a.id), 2, |_| Ok(())).unwrap();
+        let bench = s.add_pending_with("serial:/dev/q", 4, "16.06.13", None, None, 2, |_| Ok(())).unwrap();
+        let recovery = s.add_pending("serial:/dev/q", crate::maint::RECOVERY_PACK, "new", None, 2).unwrap();
+        assert_eq!((owner(&s, bound), owner(&s, bench), owner(&s, recovery)), (Some(a.id.clone()), None, None));
+        s.clear_pending(bound, "flashed", 3).unwrap();
+        s.merge(&a.id, &b.id, serde_json::Value::Null, 4).unwrap();
+        assert_eq!(owner(&s, bound), Some(b.id.clone()), "the owner moves to the target");
+        s.delete_installation(&b.id).unwrap();
+        assert_eq!(owner(&s, bound), None, "the record stays, owned by nobody");
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM bootloader_pending", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
     }
 
     #[test]
