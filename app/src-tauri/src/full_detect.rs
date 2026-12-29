@@ -890,12 +890,15 @@ mod tests {
         crate::new_link(&state, Some("A".into()));
         let old = crate::link_now(&state).gen;
         crate::new_link(&state, Some("A".into()));
-        crate::bank::begin(&state, crate::link_now(&state).gen, false, None);
-        // the reservation and bus come from the new link; the request was made on the old one
-        let e = read_command(&state, 1, old).unwrap_err();
-        assert!(e == crate::LINK_CHANGED || e.contains("not connected"), "{e}");
-        let e = snapshot_command(&state, 1, true, old).unwrap_err();
-        assert!(e == crate::LINK_CHANGED || e.contains("not connected"), "{e}");
+        let now = crate::link_now(&state).gen;
+        crate::bank::begin(&state, now, false, None);
+        // a profile on the new link, so the reservation and its bus succeed: the order reservation → same_link → I/O
+        crate::bank::set_profile(&state, now, crate::profile::of("demo", Bus::CanSocketBus, None));
+        assert!(crate::bms_memory::bus_of(&state, &crate::link_now(&state)).is_ok());
+        // the request was made on the old link: refused exactly there, before any frame (no connection exists to send on)
+        assert_eq!(read_command(&state, 1, old).unwrap_err(), crate::LINK_CHANGED);
+        assert_eq!(snapshot_command(&state, 1, true, old).unwrap_err(), crate::LINK_CHANGED);
+        assert!(crate::control::pack_action(&state.ops, 1).is_none(), "the reservation is released");
         let l = crate::link_now(&state);
         assert_eq!(same_link(&l, old), Err(crate::LINK_CHANGED.into()));
         assert_eq!(same_link(&l, l.gen), Ok(()));
