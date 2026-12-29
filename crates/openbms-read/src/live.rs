@@ -272,6 +272,64 @@ pub fn dir_ok(dir: &std::path::Path) -> bool {
     m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.permissions().mode() & 0o777 == 0o700
 }
 
+/// Connect to the Unix socket at `path` within `limit`: non-blocking, so a listener with a full backlog cannot hold the
+/// call past its deadline.
+#[cfg(unix)]
+pub fn connect_within(path: &std::path::Path, limit: Duration) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is valid; the path is copied with room for its NUL
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *b as libc::c_char;
+    }
+    // SAFETY: plain socket calls on a descriptor owned here; it is closed on every error path or handed to UnixStream
+    unsafe {
+        let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fail = |fd| {
+            let e = std::io::Error::last_os_error();
+            libc::close(fd);
+            Err(e)
+        };
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return fail(fd);
+        }
+        let len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        if libc::connect(fd, &addr as *const libc::sockaddr_un as *const libc::sockaddr, len) < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINPROGRESS) && e.raw_os_error() != Some(libc::EAGAIN) {
+                libc::close(fd);
+                return Err(e);
+            }
+            let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            let ms = limit.as_millis().min(i32::MAX as u128) as libc::c_int;
+            if libc::poll(&mut p, 1, ms) != 1 {
+                libc::close(fd);
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            let mut err: libc::c_int = 0;
+            let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, &mut err as *mut libc::c_int as *mut libc::c_void, &mut l) < 0 || err != 0 {
+                libc::close(fd);
+                return Err(std::io::Error::from_raw_os_error(err));
+            }
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags) < 0 {
+            return fail(fd);
+        }
+        Ok(std::os::unix::net::UnixStream::from_raw_fd(fd))
+    }
+}
+
 /// The peer of a connected socket runs as this user.
 #[cfg(unix)]
 pub fn peer_is_me(fd: std::os::fd::RawFd) -> bool {
@@ -293,7 +351,7 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
         if !dir_ok(&dir) {
             return Err(not_running());
         }
-        let mut s = std::os::unix::net::UnixStream::connect(dir.join(SOCKET)).map_err(|_| not_running())?;
+        let mut s = connect_within(&dir.join(SOCKET), deadline.remaining()).map_err(|_| not_running())?;
         if !peer_is_me(s.as_raw_fd()) {
             return Err(Fail::new(Code::AppNotRunning, 101));
         }
@@ -436,6 +494,25 @@ mod tests {
         assert!((ms - 7_600.0).abs() < 1.0, "{ms}");
         assert_eq!(stale_after(p.interval), Duration::from_secs_f64(15.2));
         assert!(!p.telemetry.fresh(t0 + Duration::from_millis(12_000 + 15_600), p.interval));
+    }
+
+    /// A listener that never accepts and whose backlog is full: the connect gives up within its limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_connect_is_bounded() {
+        let dir = crate::fixture::temp_dir("live-connect");
+        let path = dir.join("s.sock");
+        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut held = vec![];
+        let t0 = Instant::now();
+        for _ in 0..512 {
+            match connect_within(&path, Duration::from_millis(100)) {
+                Ok(s) => held.push(s),
+                Err(_) => break,
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(60));
+        assert!(connect_within(&dir.join("none.sock"), Duration::from_millis(100)).is_err());
     }
 
     #[test]
