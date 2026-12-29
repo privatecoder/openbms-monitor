@@ -1,7 +1,9 @@
 name: CI
 
-# Runs every check from CLAUDE.md's command list on each push to main and on pull requests. macOS, because the app
-# builds there without extra system packages and it is the main release target.
+# The macOS job runs every check of the command list (`tools/check_all.sh` runs the same list locally before a push);
+# on a push to main it is skipped, since that list is run locally first — it runs for pull requests and by hand.
+# The Windows job runs on every push to main and every pull request: the only place the Windows-only code is compiled
+# and linted.
 on:
   push:
     branches: [main]
@@ -17,6 +19,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name != 'push'
     runs-on: macos-latest
     env:
       PYTHONDONTWRITEBYTECODE: "1"
