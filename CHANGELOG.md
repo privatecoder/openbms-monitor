@@ -111,6 +111,19 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Post-flash checks and the installation log report conflicting firmware or board data even when another check is unavailable.
 - Scans and polling stay on the connection where they started. MQTT reconnects ask for confirmation when the previous route is unknown and show TLS and topic separately.
 - After reconnecting or restarting the MQTT feed, recording indicators wait for the current session.
+- German screens show numbers, times and dates in German format (decimal comma, 24-hour clock), whatever the system's locale.
+- Pack numbers are always two-digit, also in the firmware view, the maintenance banner and the post-flash check.
+- Firmware errors (image check, bootloader, flash) are shown in the UI's language.
+- The banner's „Release master“ asks for the master's DIP slave count when none was kept by the halt.
+- Flashing is locked with a reason when the port shows another installation's master, and „Release master“ is locked while a flash series is confirmed or running.
+- A stopped flash series names the pack it stopped at and what its flash came to; the summary counts verified and not reached packs.
+- The result of an EMU1101-EXT update names the build it came from; the post-flash check shows the EXT build and says when a verified pack no longer answers.
+- A firmware proof that could not be stored no longer suggests reading again.
+- Hints about a polling master, DIP 5–8 and the inverter seeing only the master appear only for banks with slaves.
+- The parameter draft of an unconfirmed write can no longer be edited or overwritten until it is read back.
+- Diagnosis calls a pack „inconspicuous“ only after a measurement with another pack to compare with.
+- Connection errors in the sidebar are shown in full.
+- Wording fixes: latent maintenance marker banner, „1 pack“ instead of „1 packs“.
 
 ## 0.4.6-beta — 2026-11-28
 
