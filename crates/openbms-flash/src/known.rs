@@ -357,13 +357,18 @@ pub fn kind(image: &Image) -> (ImageKind, Option<&'static str>) {
 }
 
 pub fn identify(image: &Image) -> Result<&'static Release> {
+    identify_code(&image.code_sha256)
+}
+
+/// `identify` by the code hash alone.
+pub fn identify_code(code_sha256: &str) -> Result<&'static Release> {
     RELEASES
         .iter()
-        .find(|r| r.code_sha256 == image.code_sha256)
+        .find(|r| r.code_sha256 == code_sha256)
         .ok_or_else(|| {
             Error::Image(format!(
                 "unknown or unsupported vendor code SHA-256 {}",
-                image.code_sha256
+                code_sha256
             ))
         })
 }

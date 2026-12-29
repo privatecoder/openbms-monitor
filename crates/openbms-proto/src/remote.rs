@@ -178,7 +178,7 @@ pub struct SocRecord {
 impl SocRecord {
     /// remaining / full in %, None without a full capacity
     pub fn soc(&self) -> Option<f64> {
-        (self.full_ah > 0.0).then(|| self.remaining_ah / self.full_ah * 100.0)
+        (self.full_ah > 0.0).then_some(self.remaining_ah / self.full_ah * 100.0)
     }
 }
 

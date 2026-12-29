@@ -7,3 +7,4 @@ dist/
 app/src-tauri/gen/
 .orch/
 __pycache__/
+app/e2e-out/

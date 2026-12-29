@@ -36,6 +36,8 @@ mod profile;
 mod uart1_id;
 mod port;
 mod wiring;
+#[cfg(test)]
+mod sim_vectors;
 mod storage;
 mod updater;
 use history::{Format, Settings, SharedHistory};

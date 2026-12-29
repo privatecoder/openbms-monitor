@@ -89,7 +89,7 @@ pub(crate) fn rs485_kind(answer: PackAnswer) -> (&'static str, Option<ExtInfo>) 
     }
 }
 
-fn view(gen: u64, address: u8, can: bool, f: &Found) -> MarkerView {
+pub(crate) fn view(gen: u64, address: u8, can: bool, f: &Found) -> MarkerView {
     MarkerView {
         gen,
         address,
