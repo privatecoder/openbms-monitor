@@ -23,6 +23,7 @@ import { balancingBlocks, bmsBalancing, bmsWhy, extNow, type BmsBalancing, type 
 import { CellAnalysisPanel } from "./CellAnalysis";
 import { useConfirmedIdentity } from "../identity";
 import { DatasheetPanel } from "./DatasheetPanel";
+import { FullDetectLive } from "../components/FullDetectLive";
 
 export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEntry; bus: Bus | null; multi: boolean; onBack: () => void; scope: string | null; packs: Record<number, PackEntry> }) {
   const { t, i18n } = useTranslation();
@@ -183,6 +184,9 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
               </div>
             </Panel>
           </div>
+
+          {/* the full detection's live values of this pack (its own 64/03 capability bit 5) */}
+          <FullDetectLive address={p.address} known={canMaster ? (profile.master.kind === "patched" ? profile.master.caps?.read_caps : null) : own ? own.read_caps : undefined} />
 
           <CellAnalysisPanel pack={p.address} scope={scope} />
 

@@ -96,6 +96,15 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
 - **Save the master's CCL decrease step**
   - UART0 · RS485-1/2: EMU1101-EXT from Full 1.6.7 with the CCL decrease step capability (bit 4 of the firmware identity); note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Full 1.6.7 with the CCL decrease step capability (bit 4 of the firmware identity); Group0.bit0 (UART1 write release) = 1.
+- **Read a pack's live SOC diagnosis**
+  - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.7 / Full 1.6.8 with read capability live SOC snapshot (bit 5 of the firmware identity); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Light 1.5.7 / Full 1.6.8 with read capability live SOC snapshot (bit 5 of the firmware identity).
+- **Read a pack's full detection**
+  - UART0 · RS485-1/2: EMU1101-EXT from Full 1.6.8 with the full detection capability (bit 6 of the firmware identity); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Full 1.6.8 with the full detection capability (bit 6 of the firmware identity).
+- **Save a pack's full detection**
+  - UART0 · RS485-1/2: EMU1101-EXT from Full 1.6.8 with the full detection capability (bit 6 of the firmware identity); note: reliable only without a polling master.
+  - UART1 · CAN socket: EMU1101-EXT from Full 1.6.8 with the full detection capability (bit 6 of the firmware identity); Group0.bit0 (UART1 write release) = 1.
 - **Read maintenance state**
   - UART0 · RS485-1/2: EMU1101-EXT from Light 1.5.4 / Full 1.6.4 with identity and maintenance marker over RS485-1/2 (image flag bit 4); note: reliable only without a polling master.
   - UART1 · CAN socket: EMU1101-EXT from Light 1.5.4 / Full 1.6.4; only at the master, address 0.

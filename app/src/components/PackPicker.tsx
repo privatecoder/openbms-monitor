@@ -53,11 +53,11 @@ export function PackPicker({ sections, chosen, onToggle, count, note }: {
   );
 }
 
-export function Segmented({ value, onChange, items }: { value: string; onChange: (v: string) => void; items: [string, string][] }) {
+export function Segmented({ value, onChange, items, disabled, title }: { value: string; onChange: (v: string) => void; items: [string, string][]; disabled?: boolean; title?: string }) {
   return (
-    <div role="radiogroup" className="inline-flex rounded-md bg-sunken p-0.5">
+    <div role="radiogroup" title={title} className={cn("inline-flex rounded-md bg-sunken p-0.5", disabled && "opacity-50")}>
       {items.map(([v, label]) => (
-        <button type="button" role="radio" aria-checked={value === v} key={v} onClick={() => onChange(v)}
+        <button type="button" role="radio" aria-checked={value === v} key={v} onClick={() => onChange(v)} disabled={disabled}
           className={cn("rounded px-3 py-1 text-sm transition-colors", value === v ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink")}>
           {label}
         </button>

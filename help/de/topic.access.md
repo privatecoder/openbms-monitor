@@ -96,6 +96,15 @@ related: topic.buses, topic.patchGates, topic.control, topic.switches
 - **CCL-Abbaustufe des Masters speichern**
   - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.7 mit Fähigkeit CCL-Abbaustufe (Bit 4 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.7 mit Fähigkeit CCL-Abbaustufe (Bit 4 der Firmwarekennung); Group0.Bit0 (UART1-Schreibfreigabe) = 1.
+- **Live-SOC-Diagnose eines Packs lesen**
+  - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.7 / Full 1.6.8 mit Lesefähigkeit Live-SOC-Snapshot (Bit 5 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.7 / Full 1.6.8 mit Lesefähigkeit Live-SOC-Snapshot (Bit 5 der Firmwarekennung).
+- **Vollerkennung eines Packs lesen**
+  - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung).
+- **Vollerkennung eines Packs speichern**
+  - UART0 · RS485-1/2: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung); Hinweis: zuverlässig nur ohne pollenden Master.
+  - UART1 · CAN-Buchse: EMU1101-EXT ab Full 1.6.8 mit Fähigkeit Vollerkennung (Bit 6 der Firmwarekennung); Group0.Bit0 (UART1-Schreibfreigabe) = 1.
 - **Wartungsstatus lesen**
   - UART0 · RS485-1/2: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4 mit Kennung und Wartungsmarker über RS485-1/2 (Imageflag Bit 4); Hinweis: zuverlässig nur ohne pollenden Master.
   - UART1 · CAN-Buchse: EMU1101-EXT ab Light 1.5.4 / Full 1.6.4; nur am Master, Adresse 0.

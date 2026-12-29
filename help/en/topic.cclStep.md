@@ -1,7 +1,7 @@
 ---
 title: CCL decrease step (master)
 short: How fast the master lowers the bank's charge current limit (CCL): 1–20 A per online pack and update (EMU1101-EXT Full from 1.6.7). An EXT setting of its own, not a parameter.
-related: topic.firmwareProfile, topic.patchGates, topic.params, topic.mqtt, topic.access
+related: topic.firmwareProfile, topic.patchGates, topic.params, topic.fullDetect, topic.mqtt, topic.access
 ---
 - **What it does:** when the master lowers the charge current limit it requests for the whole bank (CCL), it takes off “online packs × step” amperes per completed update until the target is reached; the last remainder lands exactly on the target. Upwards it stays at 1 A per online pack and update. The default is 1, the usual behaviour of the original firmware.
 - **The unit:** A per online pack per update, not A/s and no current control of single packs. The master counts the online packs itself (itself and its reachable slaves, also those with a warning). An update follows only a complete polling round of the master; how long that takes depends on the number of packs and the firmware, there is no fixed rate. Example: 12 packs online, step 10: 120 A less per update; from 1560 A to 10 A that is 13 updates, not guaranteed 13 seconds. With step 1 it would be 130.
