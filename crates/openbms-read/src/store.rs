@@ -8,7 +8,7 @@ use crate::query::health::Pair;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Every SQL text of this module, for the column allow-list test.
-pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIASES, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_OLDER, Q_SNAPSHOT_PLACES, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
+pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIASES, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE, Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
 const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone FROM boards WHERE installation = ?1
@@ -28,9 +28,18 @@ const Q_SNAPSHOTS: &str = "SELECT id, address, bms_serial, at, kind FROM param_s
 const Q_SNAPSHOT: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE id = ?1 AND installation = ?2";
 const Q_SNAPSHOT_PLACE: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   ORDER BY at DESC, id DESC LIMIT 5000";
-const Q_SNAPSHOT_OLDER: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
-  AND (at < ?3 OR (at = ?3 AND id < ?4)) ORDER BY at DESC, id DESC LIMIT 5000";
 const Q_SNAPSHOT_PLACES: &str = "SELECT DISTINCT address FROM param_snapshots WHERE installation = ?1 ORDER BY address";
+/// The newest read or written block of a board (its String 2 or an alias), whatever else the place holds.
+const Q_SHOWN_OF: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
+  AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) ORDER BY at DESC, id DESC LIMIT 1";
+const Q_SHOWN_ANY: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
+  AND kind IN ('read', 'written') ORDER BY at DESC, id DESC LIMIT 1";
+/// The newest write or refusal of the same board before a block: what decides the unconfirmed-switch rule.
+const Q_DECISIVE: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
+  AND bms_serial IS ?3 AND kind IN ('written', 'refused') AND (at < ?4 OR (at = ?4 AND id < ?5)) ORDER BY at DESC, id DESC LIMIT 1";
+/// The newest read of the same board before a refusal (the stored state then).
+const Q_STORED_READ: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
+  AND bms_serial IS ?3 AND kind = 'read' AND (at < ?4 OR (at = ?4 AND id < ?5)) ORDER BY at DESC, id DESC LIMIT 1";
 const Q_ARCHIVE: &str = "SELECT id, record, read_at FROM bms_records WHERE installation = ?1 AND address = ?2 AND id > ?3 AND id <= ?4 ORDER BY id LIMIT ?5";
 const Q_ARCHIVE_STATS: &str = "SELECT COUNT(*), MAX(read_at), MAX(id) FROM bms_records WHERE installation = ?1 AND address = ?2";
 const Q_LOGS: &str = "SELECT id, address, at, kind, release, result FROM logs WHERE installation = ?1 AND (at < ?2 OR (at = ?2 AND id < ?3)) AND id <= ?4
@@ -202,28 +211,43 @@ pub fn place_snapshots(c: &Connection, inst: &str, address: u8) -> Res<Vec<Snap>
     Ok(rows)
 }
 
-/// The blocks of a place older than (`at`, `id`), newest first: the history the unconfirmed-switch rule looks at.
-pub fn older_snapshots(c: &Connection, inst: &str, address: u8, at: i64, id: i64) -> Res<Vec<Snap>> {
-    let mut st = c.prepare_cached(Q_SNAPSHOT_OLDER).or_fail()?;
-    let rows = st.query_map(params![inst, address, at, id], snap_row).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
-    Ok(rows)
-}
-
 /// The block the app shows for each place (`maint_store::latest_snapshots`): the newest read or written block of the
-/// current board, else the newest at all, with the unconfirmed-switch flag.
+/// current board, else the newest at all, with the unconfirmed-switch flag. Each by a direct query over the whole
+/// history, never a cut list.
 pub fn latest_per_place(c: &Connection, inst: &str, boards: &[Board]) -> Res<Vec<(Snap, bool)>> {
     let mut st = c.prepare_cached(Q_SNAPSHOT_PLACES).or_fail()?;
     let addresses: Vec<u8> = st.query_map([inst], |r| r.get(0)).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
     let mut out = vec![];
     for a in addresses {
-        let all = place_snapshots(c, inst, a)?;
         let current = boards.iter().find(|b| b.address == a && b.current);
-        let shown = |x: &Snap| x.kind == "read" || x.kind == "written";
-        let Some(i) = all.iter().position(|x| shown(x) && board_of(x.bms_serial.as_deref(), current) == "current").or(all.iter().position(shown)) else { continue };
-        let flag = switches_unconfirmed(&all[i], &all[i + 1..]);
-        out.push((all[i].clone(), flag));
+        let own = match current {
+            Some(b) => c.query_row(Q_SHOWN_OF, params![inst, a, b.bms_serial, b.id], snap_row).optional().or_fail()?,
+            None => None,
+        };
+        let shown = match own {
+            Some(s) => Some(s),
+            None => c.query_row(Q_SHOWN_ANY, params![inst, a], snap_row).optional().or_fail()?,
+        };
+        if let Some(s) = shown {
+            let flag = unconfirmed(c, inst, &s)?;
+            out.push((s, flag));
+        }
     }
     Ok(out)
+}
+
+/// The unconfirmed-switch rule (`switches_unconfirmed`) on the whole history of the block's board: the newest write or
+/// refusal before it decides; after a refusal, the read right before that refusal is the stored state.
+pub fn unconfirmed(c: &Connection, inst: &str, read: &Snap) -> Res<bool> {
+    if read.kind != "read" {
+        return Ok(false);
+    }
+    let Some(d) = c.query_row(Q_DECISIVE, params![inst, read.address, read.bms_serial, read.at, read.id], snap_row).optional().or_fail()? else { return Ok(false) };
+    if d.kind != "refused" || switches_of(&d.block) != switches_of(&read.block) {
+        return Ok(false);
+    }
+    let stored = c.query_row(Q_STORED_READ, params![inst, read.address, read.bms_serial, d.at, d.id], snap_row).optional().or_fail()?;
+    Ok(stored.is_none_or(|y| switches_of(&y.block) != switches_of(&read.block)))
 }
 
 fn snap_row(r: &rusqlite::Row) -> rusqlite::Result<Snap> {
@@ -415,6 +439,39 @@ mod tests {
         assert_eq!(cell_of("{\"cell\":\"model-a\",\"parallel\":2}"), Some("model-a".into()));
         assert_eq!(cell_of("model-a"), None);
         assert_eq!(cell_of("{\"cell\":\"model-a\",\"parallel\":0}"), None);
+    }
+
+    /// The query form of the rule gives what the app's rule gives on the full history, also when the refusal lies
+    /// more than 5 000 blocks back.
+    #[test]
+    fn the_rule_by_query_equals_the_rule_on_the_whole_history() {
+        let path = fixture::temp_dir("store-rule").join("maintenance.sqlite");
+        let db = fixture::maintenance(&path);
+        let block = |s: u8| {
+            let mut b = vec![0u8; 170];
+            b[151] = s;
+            b
+        };
+        let add = |at: i64, kind: &str, serial: &str, sw: u8| {
+            db.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('i', 0, ?1, ?2, ?3, ?4)", params![serial, at, kind, block(sw)]).unwrap();
+        };
+        add(1, "read", "S", 0);
+        add(2, "refused", "S", 1);
+        let tx = db.unchecked_transaction().unwrap();
+        for i in 0..5001 {
+            tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('i', 0, 'S', ?1, 'read', ?2)", params![3 + i, block(1)]).unwrap();
+        }
+        // another board's newer blocks at the same place do not hide this board's
+        tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('i', 0, 'OTHER', 999999, 'read', ?1)", params![block(0)]).unwrap();
+        tx.commit().unwrap();
+        let newest: Snap = db.query_row("SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE bms_serial = 'S' ORDER BY at DESC LIMIT 1", [], snap_row).unwrap();
+        let all: Vec<Snap> = db.prepare("SELECT id, address, bms_serial, at, kind, block FROM param_snapshots ORDER BY at DESC, id DESC").unwrap().query_map([], snap_row).unwrap().map(Result::unwrap).collect();
+        let i = all.iter().position(|x| x.id == newest.id).unwrap();
+        assert!(switches_unconfirmed(&all[i], &all[i + 1..]), "the full-history rule");
+        assert!(unconfirmed(&db, "i", &newest).unwrap(), "the query rule agrees beyond 5 000 rows");
+        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, aliases: vec![], current: true };
+        let shown = latest_per_place(&db, "i", &[board]).unwrap();
+        assert_eq!((shown[0].0.id, shown[0].1), (newest.id, true), "the current board's newest, not the other board's");
     }
 
     #[test]

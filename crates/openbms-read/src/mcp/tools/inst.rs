@@ -183,7 +183,7 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
         _ => None,
     };
     // the rule on the requested block's own predecessors at its place
-    let unconfirmed = store::switches_unconfirmed(&snap, &store::older_snapshots(&m.conn, &inst.id, snap.address, snap.at, snap.id)?);
+    let unconfirmed = store::unconfirmed(&m.conn, &inst.id, &snap)?;
     drop(m);
     let p = openbms_proto::Parameters::parse(&snap.block).map_err(|_| Fail::new(Code::LayoutUnknown, 73))?;
     let q = match &other {
