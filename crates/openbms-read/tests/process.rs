@@ -196,7 +196,8 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let o = m.ok("installation_overview", json!({ "installation": "inst-a" }));
     let serials: Vec<&str> = o["places"].as_array().unwrap().iter().flat_map(|p| p["boards"].as_array().unwrap().iter().map(|b| b["bms_serial"].as_str().unwrap())).collect();
     assert_eq!(serials, ["…6789", "****", "****"], "12, 4 and 3 characters");
-    assert_eq!(o["recording_retention"]["keep_full_days"], 7);
+    assert_eq!(o["recording"]["keep_full_days"], 7);
+    assert_eq!((o["recording"]["packs"].as_str(), o["recording"]["extrema"]["packs"].as_array().unwrap().len()), (Some("all"), 2));
     assert_eq!(o["places"][1]["last_firmware_log"]["release"], "unknown");
     assert_eq!(o["places"][1]["last_firmware_log"]["result"], "unknown");
 

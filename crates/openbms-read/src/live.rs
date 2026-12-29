@@ -133,11 +133,46 @@ pub struct Generation {
     pub meta: BTreeMap<u8, PackMeta>,
     /// the counter of this generation's tickets (`Ticket::seq`)
     pub seq: u64,
+    /// the recorder as it last reported (`Recording`); shown only for this link and installation
+    pub recording: Option<Recording>,
+}
+
+/// The recorder's state, as `history.rs` reports it on every row written and on every change of target, hold,
+/// start, stop and connection.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recording {
+    pub enabled: bool,
+    pub active: bool,
+    pub held: bool,
+    /// "pending" | "confirm" | "foreign"
+    pub held_reason: Option<&'static str>,
+    /// the link generation it records for (None: no connection)
+    pub link: Option<u64>,
+    /// the installation of that connection
+    pub site: Option<String>,
+    /// this installation's target: None every pack, a list only those (empty: none); the master's values
+    pub packs: Option<Vec<u8>>,
+    pub system: bool,
+    pub interval_s: u64,
+    pub first_row: Option<i64>,
+    pub last_row: Option<i64>,
+    pub saved_packs: Vec<u8>,
+    pub saved_system: bool,
+}
+
+/// The recorder of this link and installation, else null (another installation's, or none connected).
+fn recording(g: &Generation) -> Value {
+    let Some(r) = g.recording.as_ref().filter(|r| r.link == Some(g.link) && g.installation.is_some() && r.site == g.installation) else { return Value::Null };
+    json!({
+        "enabled": r.enabled, "active": r.active, "held": r.held, "held_reason": crate::catalog::known(r.held_reason, &["pending", "confirm", "foreign"]),
+        "packs": r.packs.as_ref().map_or(json!("all"), |p| json!(p)), "system": r.system, "interval_s": r.interval_s,
+        "first_row_t": out::t_opt(r.first_row), "last_row_t": out::t_opt(r.last_row), "saved_packs": r.saved_packs, "saved_system": r.saved_system,
+    })
 }
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0 }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None }
     }
 }
 
@@ -435,6 +470,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     }
     head["packs"] = json!(packs);
     head["firmware"] = firmware(g, now);
+    head["recording"] = recording(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
         Some(s) => {

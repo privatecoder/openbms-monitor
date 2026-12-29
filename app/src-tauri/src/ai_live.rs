@@ -118,6 +118,7 @@ impl Cache {
             // what was observed about an address that stays in the set stays; the rest goes
             meta: kept.meta.into_iter().filter(|(a, _)| addresses.contains(a)).collect(),
             seq: kept.seq,
+            recording: kept.recording,
             ..Default::default()
         };
         token
@@ -212,6 +213,14 @@ impl Cache {
                 let m = g.meta.entry(address).or_default();
                 m.board.bound = Some(m.board.rev);
             }
+        }
+    }
+
+    /// The recorder's state now (`history.rs`, on every row and every change of target, hold, start, stop and
+    /// connection); the snapshot shows it only for its own link and installation.
+    pub fn recording(&self, view: openbms_read::live::Recording) {
+        if let Ok(mut g) = self.gen.write() {
+            g.recording = Some(view);
         }
     }
 

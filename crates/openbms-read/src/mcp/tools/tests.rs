@@ -444,6 +444,24 @@ fn the_newest_block_is_the_newest_by_time() {
 }
 
 #[test]
+fn the_overview_gives_this_installations_recording_target_and_span() {
+    let dir = crate::fixture::temp_dir("tools-recording");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    let o = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let r = &o["recording"];
+    assert_eq!((r["enabled"].as_bool(), r["packs"].as_str(), r["system"].as_bool(), r["keep_full_days"].as_u64()), (Some(true), Some("all"), Some(true), Some(7)));
+    assert_eq!(r["extrema"]["packs"].as_array().unwrap().iter().map(|p| p["pack"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1]);
+    assert!(r["extrema"]["system"]["first_t"].is_string());
+    assert!(!o.to_string().contains("Private target"), "another key's target never");
+    // no packs, only the master's values
+    h.execute("UPDATE meta SET value = '{\"enabled\":true,\"system\":false,\"targets\":{\"inst-a\":{\"packs\":[],\"system\":true}}}' WHERE key = 'settings'", []).unwrap();
+    let r = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value["recording"].clone();
+    assert_eq!((r["packs"].clone(), r["system"].as_bool()), (json!([]), Some(true)));
+}
+
+#[test]
 fn a_snapshot_names_the_patch_it_was_read_under() {
     let dir = crate::fixture::temp_dir("tools-read-under");
     crate::fixture::rich(&dir, POLICY);

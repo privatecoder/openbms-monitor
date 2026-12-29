@@ -50,7 +50,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; recording retention.",
+      "description": "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; what the recording does for it (target, retention) and the span it holds per pack and of the master.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

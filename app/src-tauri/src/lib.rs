@@ -1414,6 +1414,7 @@ pub fn run() {
             // recorder starts once the file is ready, the status says so until then
             if let Ok(mut h) = state.history.lock() {
                 h.set_preparing(true);
+                h.set_live(state.ai_live.clone());
             }
             let history = state.history.clone();
             std::thread::spawn(move || {
