@@ -25,3 +25,14 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-std", "macros"
 [features]
 # --data-dir and the fixture builder, for tests only; never in a release build
 test-harness = []
+
+# The MCP server with --data-dir / --live-dir, for the process-level tests only (never in a release build).
+[[bin]]
+name = "openbms-mcp-harness"
+path = "src/bin/harness.rs"
+required-features = ["test-harness"]
+test = false
+
+[[test]]
+name = "process"
+required-features = ["test-harness"]

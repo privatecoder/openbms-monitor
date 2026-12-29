@@ -50,6 +50,7 @@ pub fn cell_datasheet(ctx: &Ctx, args: &Value) -> Res<Out> {
         s["source"] = json!("bundled");
         out.push(s);
     }
+    let mut users = vec![];
     for (i, c) in user.iter().enumerate() {
         let label = crate::sanitize::user_model_label(i + 1);
         let raw_id = c["id"].as_str().unwrap_or_default();
@@ -62,8 +63,11 @@ pub fn cell_datasheet(ctx: &Ctx, args: &Value) -> Res<Out> {
         let mut s = cells::sheet(c);
         s["id"] = json!(label);
         s["source"] = json!("user");
-        out.push(s);
+        users.push(s);
     }
+    // the user's own first: they are what the installations use
+    users.extend(out);
+    let mut out = users;
     let total = out.len();
     out.truncate(20);
     Ok(Out::new(json!({ "models": out, "total": total, "truncated": total > 20 })))

@@ -1,0 +1,772 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "How the data is organised (ownership, packs, raw and minute rows, units, local days, precision) and which tool answers which question. Read first.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "guide",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Installations shared with the AI: id, neutral label, recorded packs and period, cell types, groups and pairs.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "include_archived": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_installations",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; recording retention.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "installation_overview",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "The last recorded row per pack and of the master's system values, with its age.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "packs": {
+            "description": "Pack addresses (default: every recorded pack)",
+            "items": {
+              "maximum": 15,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "latest_values",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "live_state",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Chart data on a common time grid (bucket reductions, gaps stay null). No events: use the events tool.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cells_pack": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "max_points": {
+            "default": 120,
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "metrics": {
+            "items": {
+              "enum": [
+                "cell_range_mv",
+                "cell_min_v",
+                "cell_max_v",
+                "current_a",
+                "soc_pct",
+                "voltage_v",
+                "temp_max_c",
+                "temp_min_c"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "packs": {
+            "description": "Pack addresses (default: every recorded pack)",
+            "items": {
+              "maximum": 15,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "system": {
+            "default": false,
+            "type": "boolean"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "history_series",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Per pack and local day: Ah charged and discharged (raw rows), net estimate from minute rows, coverage, SOC and remaining capacity extremes, cycle count.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "packs": {
+            "description": "Pack addresses (default: every recorded pack)",
+            "items": {
+              "maximum": 15,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "daily_summary",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Stored rows of one pack (raw or minute, with cells and temperatures); at most 2 days per call.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pack": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "pack",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "history_rows",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Alarms and states with start and end (catalog keys, severity, help id and title).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "lang": {
+            "default": "en",
+            "enum": [
+              "en",
+              "de"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "packs": {
+            "description": "Pack addresses (default: every recorded pack)",
+            "items": {
+              "maximum": 15,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "warning",
+              "protection",
+              "fault"
+            ],
+            "type": "string"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "events",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Per pack and local day: cell spread and rest spread percentiles, cycles, warmest cell, balancing; per pair the current share; cycle rate of the whole period. Default: the last 30 days.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339 (default: 30 days before to)",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "packs": {
+            "description": "Pack addresses (default: every recorded pack)",
+            "items": {
+              "maximum": 15,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "pairs": {
+            "description": "Default: the stored pairs",
+            "items": {
+              "properties": {
+                "minus": {
+                  "maximum": 15,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "plus": {
+                  "maximum": 15,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "plus",
+                "minus"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "to": {
+            "description": "End, RFC 3339 (default: now)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "health_report",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "One pack's cells over at most 31 days: deviation at rest, top and bottom of charge and under load, resistance, order at the top, balancing periods of the BMS and of assigned devices.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "pack": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "pack",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "cell_analysis",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Stored parameter blocks (newest first): id, place, time, kind, which board, unconfirmed switches.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "parameter_snapshots",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "One parameter block decoded (values with units and raw, function switches by group and bit); with compare_to, before and after.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "compare_installation": {
+            "description": "Its installation (default: the same)",
+            "type": "string"
+          },
+          "compare_to": {
+            "description": "Another snapshot id",
+            "type": "integer"
+          },
+          "id": {
+            "type": "integer"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "parameter_snapshot",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "The pack's own history archive as read by the app: records with the board's clock fields, events and values.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pack": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation",
+          "pack"
+        ],
+        "type": "object"
+      },
+      "name": "bms_history",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Firmware updates of the installation: place, time, kind, release, result.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "firmware_logs",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Cell models: the bundled database and the user's own (numbers only), capacity, voltage limits, rates, charge derating.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "cell_datasheet",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "One help page of the app (ids from help_id fields, e.g. topic.healthReport, alarm.ev1.b0).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "lang": {
+            "default": "en",
+            "enum": [
+              "en",
+              "de"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "help_topic",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Expert: the read-only SQL views of the recording (numeric columns, scaling, helper functions, enum tables).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "sql_schema",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Expert: one numeric SELECT on the recording's views (v_pack, v_system, v_events, v_sessions) of one installation (`:site`).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "max_rows": {
+            "default": 100,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "params": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "sql": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "sql"
+        ],
+        "type": "object"
+      },
+      "name": "sql_query",
+      "outputSchema": {
+        "type": "object"
+      }
+    }
+  ]
+}

@@ -161,16 +161,17 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
     };
     let compare_inst = crate::mcp::ctx::opt_str(args, "compare_installation")?.unwrap_or(inst_id);
     let m = ctx.maint()?;
+    // both owners first: an excluded one is refused before anything about its blocks is looked at
     let inst = ctx.resolve(&m, inst_id)?;
+    let other_inst = compare.map(|_| ctx.resolve(&m, compare_inst)).transpose()?;
     let snap = store::snapshot(&m.conn, &inst.id, id)?.ok_or(Fail::new(Code::NotFound, 71))?;
     let mut insts = vec![inst.id.clone()];
-    let other = match compare {
-        Some(cid) => {
-            let other_inst = ctx.resolve(&m, compare_inst)?;
-            insts.push(other_inst.id.clone());
-            Some(store::snapshot(&m.conn, &other_inst.id, cid)?.ok_or(Fail::new(Code::NotFound, 72))?)
+    let other = match (compare, &other_inst) {
+        (Some(cid), Some(o)) => {
+            insts.push(o.id.clone());
+            Some(store::snapshot(&m.conn, &o.id, cid)?.ok_or(Fail::new(Code::NotFound, 72))?)
         }
-        None => None,
+        _ => None,
     };
     let unconfirmed = {
         let place = store::place_snapshots(&m.conn, &inst.id, snap.address)?;
