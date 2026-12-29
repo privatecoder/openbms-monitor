@@ -178,6 +178,15 @@ pub struct Connection {
     listened: bool,
 }
 
+/// VER and CID1 of an ASCII request (`~VVAACC…`); None when it is not one.
+fn header_of(request: &[u8]) -> Option<(u8, u8)> {
+    let hex = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|t| u8::from_str_radix(t, 16).ok());
+    if request.first() != Some(&b'~') || request.len() < 7 {
+        return None;
+    }
+    Some((hex(&request[1..3])?, hex(&request[5..7])?))
+}
+
 /// A failed write sent at most once (ein/aus `Connection::on_off_phased`, the CCL step `set_ccl_step`): `sent` whether
 /// the request had left completely before `error`.
 #[derive(Debug)]
@@ -477,6 +486,9 @@ impl Connection {
         // an answer of ours whose layout did not fit: returned only if no fitting one comes
         let mut misfit: Option<Frame> = None;
         let mut fitted = false;
+        // the protocol header our answer carries: the request's VER and CID1 (a frame of another protocol or device
+        // class with our address is neither our success nor our refusal)
+        let header = header_of(request);
         let result = loop {
             if Instant::now() > deadline {
                 break misfit.take().ok_or(Error::Timeout(limit));
@@ -496,7 +508,7 @@ impl Connection {
                     }
                 }
                 match parsed {
-                    Ok(f) if f.address == address && !(f.rtn == 0x5A && f.info.is_empty()) => {
+                    Ok(f) if f.address == address && header.is_none_or(|h| h == (f.version, f.cid1)) && !(f.rtn == 0x5A && f.info.is_empty()) => {
                         if f.rtn == 0x5A && request.get(7..9) != Some(b"5A") {
                             continue; // intra-pack answer of a slave to the master, not ours
                         }
@@ -2048,6 +2060,43 @@ mod tests {
         assert!(scripted(vec![(read.clone(), answer(3, 0x00, &[1, 7, 1, 1, 20]))]).full_detect(3).is_err());
         assert!(matches!(scripted(vec![(read.clone(), vec![])]).full_detect(3), Err(Error::Timeout(_))));
         assert!(scripted(vec![(read.clone(), answer(3, 0x04, &[]))]).full_detect(3).is_err());
+    }
+
+    /// A frame with another VER or CID1 (checksum recomputed) for `address`.
+    fn header_frame(ver: u8, address: u8, cid1: u8, rtn: u8, info: &[u8]) -> Vec<u8> {
+        let hex: String = info.iter().map(|b| format!("{b:02X}")).collect();
+        let n = hex.len() as u16;
+        let check = (!(((n >> 8) & 15) + ((n >> 4) & 15) + (n & 15))).wrapping_add(1) & 15;
+        let body = format!("{ver:02X}{address:02X}{cid1:02X}{rtn:02X}{check:X}{n:03X}{hex}");
+        let sum = (!body.bytes().map(u16::from).fold(0u16, u16::wrapping_add)).wrapping_add(1);
+        format!("~{body}{sum:04X}\r").into_bytes()
+    }
+
+    #[test]
+    fn only_the_requests_ver_and_cid1_count_as_its_answer() {
+        use openbms_proto::full_detect::{self, Effective, Mode, Setting};
+        let s = Setting::new(Mode::Active, 3550, 30).unwrap();
+        let set = full_detect::set_request(3, &s).unwrap();
+        let good = answer(3, 0x00, &hex("0102371E02"));
+        // the helper builds a frame the parser takes, and the same header gives the real answer
+        assert_eq!(header_frame(0x20, 3, 0x46, 0x00, &hex("0102371E02")), good);
+        for (ver, cid1) in [(0x21, 0x46), (0x20, 0x47), (0x10, 0x4A)] {
+            for (rtn, info) in [(0x00, hex("0102371E02")), (0x04, vec![]), (0x05, vec![]), (0x08, vec![])] {
+                let wrong = header_frame(ver, 3, cid1, rtn, &info);
+                assert!(frame::parse(&wrong).is_ok(), "{ver:02X} {cid1:02X}");
+                // alone: no answer at all, the outcome stays open and nothing is sent again
+                let f = scripted(vec![(set.clone(), wrong.clone())]).set_full_detect(3, &s).unwrap_err();
+                assert!(f.sent && f.unclear(), "{ver:02X} {cid1:02X} {rtn:02X}");
+                // followed by the real answer: that one counts
+                let both = [wrong.clone(), good.clone()].concat();
+                assert_eq!(scripted(vec![(set.clone(), both)]).set_full_detect(3, &s).unwrap().effective, Effective::Active);
+                // the separate read-back the same way
+                let read = full_detect::read_request(3).unwrap();
+                let w = header_frame(ver, 3, cid1, rtn, &if rtn == 0 { hex("0101371E01") } else { vec![] });
+                assert!(scripted(vec![(read.clone(), w.clone())]).full_detect(3).is_err());
+                assert_eq!(scripted(vec![(read.clone(), [w, good.clone()].concat())]).full_detect(3).unwrap().effective, Effective::Active);
+            }
+        }
     }
 
     #[test]
