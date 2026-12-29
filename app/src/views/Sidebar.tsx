@@ -596,8 +596,8 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
     if (portsFor.current !== maint.installation) { setTargets(targetsForInstallation(f)); portsFor.current = maint.installation; }
     apply(f);
   }, [maint.installation, maint.loaded, storedPorts]); // eslint-disable-line react-hooks/exhaustive-deps
-  // The broker of the chosen installation (or the "view only" one) fills the Home Assistant tab, and the way last used
-  // with it is preselected; an answer for an installation chosen before is dropped. Never while connected.
+  // The chosen installation supplies the broker and the way last used with it (preselected); "view only" loads no
+  // saved broker; an answer for an installation chosen before is dropped. Never while connected.
   const mqGen = useRef(0);
   const mqFor = useRef<string | null | undefined>(undefined);
   // what the form holds was read for this installation at this settings revision
