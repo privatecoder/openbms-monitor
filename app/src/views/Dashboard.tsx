@@ -80,7 +80,7 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
   // waits for every found pack: right after connecting, a partial sum would look like a violation
   const cellSum = (f: (cell: Cell, parallel: number, tm: Telemetry) => number | undefined) => {
     // and only with the master's bank: one address chosen under a master of several packs is not compared
-    if (!s || !coversBank(liveTm, list.length, s, expected)) return undefined;
+    if (!s || !coversBank(live.map((p) => ({ address: p.address, telemetry: p.telemetry! })), list.map((p) => p.address), s, expected)) return undefined;
     let sum = 0;
     for (const p of live) {
       const a = assigned[p.address];

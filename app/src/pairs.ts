@@ -30,6 +30,14 @@ export function validPairs(pairs: Pair[], present: number[]): Pair[] {
   });
 }
 
+/** The configured pairs of the polled packs (`roster`, whether they answered or not), and of them the ones left out of
+ *  a comparison because a member has no current values (`fresh`): a member that never answered is named like a silent
+ *  one, never dropped unseen. */
+export function rosterPairs(pairs: Pair[], roster: number[], fresh: number[]): { pairs: Pair[]; out: Pair[] } {
+  const valid = validPairs(pairs, roster);
+  return { pairs: valid, out: valid.filter((p) => !fresh.includes(p.plus) || !fresh.includes(p.minus)) };
+}
+
 /** Pack pairs (diagonal wiring), stored per installation like the groups. */
 export function usePairs(scope: string | null) {
   const { settings, save } = useSettings(scope);

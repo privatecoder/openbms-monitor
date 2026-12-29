@@ -15,7 +15,7 @@ export type Outcome =
   | { kind: "unread"; error: string; fresh?: boolean }
   | { kind: "refused"; refusal: "refused" | "invalid" | "locked"; live: number }
   | { kind: "skipped"; why: "blocked"; blockers: Blocker[] }
-  | { kind: "skipped"; why: "same" | "pending" | "stale" | "grown" }
+  | { kind: "skipped"; why: "same" | "pending" | "stale" | "grown" | "board" }
   | { kind: "skipped"; why: "bank" | "busy" | "uart1"; error: unknown }
   | { kind: "unreached"; error: unknown }
   | { kind: "cancelled" };
@@ -74,6 +74,9 @@ export interface PackResult { out: Outcome; attempts: number; gaveUp: boolean }
 export async function attemptAgain(address: number, change: ParamChange | ((read: Parameters) => ParamChange), seriesUnlocked: boolean, o: {
   read: (address: number) => Promise<Parameters>; send: (plan: TargetPlan) => Promise<Outcome>; stop: () => boolean;
   confirmed?: (read: Parameters) => void;
+  /** the board the run was confirmed for: a fresh read of another board, or without its board where one was known,
+   *  stops the pack before planning (nothing confirmed, nothing sent) */
+  board?: (read: Parameters) => boolean;
   /** the changes confirmed for this pack */
   scope?: Change[];
 }): Promise<Outcome> {
@@ -84,6 +87,7 @@ export async function attemptAgain(address: number, change: ParamChange | ((read
     return f.kind === "unreached" ? { kind: "unread", error: typeof e === "string" ? e : String(e), fresh: true } : f;
   }
   if (o.stop()) return { kind: "cancelled" };
+  if (o.board && !o.board(read)) return { kind: "skipped", why: "board" };
   const plan = planTarget(typeof change === "function" ? change(read) : change, address, rawsOf(read), read.function_switches, seriesUnlocked);
   if (plan.blockers.length) return { kind: "skipped", why: "blocked", blockers: plan.blockers };
   if (o.scope && scopeGrew(o.scope, plan.changes)) return { kind: "skipped", why: "grown" };

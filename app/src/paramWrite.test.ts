@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RULES, afterUart1Write, keepProof, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, reconcile, holds, violations, fullRequests, type Requested } from "./paramWrite";
+import { RULES, afterUart1Write, keepProof, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, reconcile, holds, replacedBoards, sameBoard, shownRequest, withRequest, violations, fullRequests, type Requested } from "./paramWrite";
 import { KEYS, UNITS, type Parameters, type Source } from "./params";
 
 /** A synthetic, plausible configuration (display values, P0..P86). */
@@ -358,6 +358,43 @@ describe("a write whose read-back failed", () => {
     expect(reconcile(req(), read(sent, SW), "L2", 200).kind).toBe("unchecked");
     expect(reconcile(req("SYN-A"), read(sent, SW), "L2", 200).kind).toBe("unchecked");
     expect(reconcile(req("SYN-A"), withSerial(read(sent, SW), "SYN-A"), "L2", 200).kind).toBe("match");
+  });
+  it("a known board needs the equal serial: a read without one settles nothing, also after a mismatch", () => {
+    // the parameter read worked, String 2 did not: on the same connection that is no evidence for board A
+    expect(reconcile(req("SYN-A"), withSerial(read(sent, SW), null), "L1", 200).kind).toBe("noBoard");
+    expect(reconcile(req("SYN-A"), read(sent, SW), "L1", 200).kind).toBe("noBoard");
+    const afterB: Requested = { ...req("SYN-A"), stale: "otherBoard", at: 200 };
+    expect(reconcile(afterB, withSerial(read(sent, SW), null), "L1", 300).kind).toBe("noBoard");
+    expect(reconcile(afterB, withSerial(read(sent, SW), "SYN-A"), "L1", 300).kind).toBe("match");
+    // without a known board (the RS485 bus names none) the same connection is all there is
+    expect(reconcile(req(), read(sent, SW), "L1", 200).kind).toBe("match");
+  });
+  it("sameBoard: an equal known serial, else the same connection where none was known", () => {
+    expect(sameBoard("SYN-A", "L1", "SYN-A", "L2")).toBe("same");
+    expect(sameBoard("SYN-A", "L1", "SYN-B", "L1")).toBe("other");
+    expect(sameBoard("SYN-A", "L1", undefined, "L1")).toBe("unknown");
+    expect(sameBoard(null, "L1", "SYN-B", "L1")).toBe("same");
+    expect(sameBoard(null, "L1", null, "L2")).toBe("unknown");
+  });
+  it("a read of another board at the edited address voids the edit's draft; a read without the board does not", () => {
+    const colOf = (serial: string | null | undefined, link = "L1"): Source[] => [{ id: "pack-1", kind: "pack", address: 1, label: "01", read: withSerial(read(sent, SW), serial ?? null), link }];
+    const bound = [{ address: 1, serial: "SYN-A" }];
+    expect(replacedBoards(bound, colOf("SYN-B"), "L1")).toEqual([1]);
+    expect(replacedBoards(bound, colOf("SYN-A"), "L1")).toEqual([]);
+    expect(replacedBoards(bound, colOf(null), "L1")).toEqual([]);
+    // a column of an earlier connection is not the bus now
+    expect(replacedBoards(bound, colOf("SYN-B", "L0"), "L1")).toEqual([]);
+  });
+  it("a write to a new board at the address keeps the open one of the board before", () => {
+    const a = req("SYN-A"), b = { ...req("SYN-B"), at: 300 };
+    const both = withRequest([{ ...a, stale: "otherBoard" }], b);
+    expect(both.map((r) => r.serial)).toEqual(["SYN-A", "SYN-B"]);
+    // the one holding the pack is shown, A's stays as the older note
+    expect(shownRequest(both, "L1")?.serial).toBe("SYN-B");
+    // a new write to the same known board replaces its earlier request
+    expect(withRequest(both, { ...a, at: 400 }).map((r) => [r.serial, r.at])).toEqual([["SYN-B", 300], ["SYN-A", 400]]);
+    // without a known board nothing is replaced
+    expect(withRequest([req()], req()).length).toBe(2);
   });
   it("it holds the pack only on its own connection and board", () => {
     expect(holds(req(), "L1")).toBe(true);

@@ -3,12 +3,12 @@ import { useTranslation } from "react-i18next";
 import { Gauge, RotateCcw, Trash2 } from "lucide-react";
 import { effectiveCurrent } from "../api";
 import type { PackEntry } from "../store";
-import { freshOnly, isFresh, olderBaselines, useDiag, type Refs } from "../diag/store";
+import { freshOnly, isFresh, olderBaselines, rating, useDiag, type Refs } from "../diag/store";
 import { decideUi, lockProps } from "../locks";
 import { useNow } from "../components/live";
 import type { RefPoint } from "../diag/calc";
 import { MIN_CURRENT_A, REST_CURRENT_A, flagHigh, resolutionMilliohm } from "../diag/calc";
-import { checkPairs, usePairs, validPairs } from "../pairs";
+import { checkPairs, rosterPairs, usePairs } from "../pairs";
 import { Button } from "../components/ui/button";
 import { Panel } from "../components/ui/card";
 import { FrameCapture } from "../components/FrameCapture";
@@ -34,12 +34,14 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
   const staleNote = (old: number[], empty: boolean) => (empty
     ? <p className="text-xs text-discharge">{t("diag.nothingFresh")}</p>
     : old.length > 0 && <p className="text-xs text-discharge">{t("diag.stale", { packs: old.map(packNo).join(", ") })}</p>);
-  const list = Object.values(packs).filter((p) => p.telemetry).sort((a, b) => a.address - b.address);
+  // every polled pack, also one that never answered (its row says it has no current values)
+  const list = Object.values(packs).sort((a, b) => a.address - b.address);
   // rest, load and both steps count only packs with a current answer (`isFresh`); the others are named
   const now = useNow();
   const fresh = list.filter((p) => isFresh(p, now));
   const waiting = list.filter((p) => !isFresh(p, now)).map((p) => p.address);
-  const pairs = validPairs(allPairs, list.map((p) => p.address));
+  // pairs of the polled packs, also with a member that never answered: such a pair is named as left out below
+  const { pairs, out: pairsOut } = rosterPairs(allPairs, Object.values(packs).map((p) => p.address), fresh.map((p) => p.address));
   const d = useDiag(scope, packs, pairs);
   // input keys: "bus" or the plus pack of a pair
   const refsOf = (vals: Record<string, string>): Refs => ({ bus: num(vals.bus ?? ""), perPair: Object.fromEntries(pairs.map((p) => [p.plus, num(vals[p.plus] ?? "")])) });
@@ -82,7 +84,6 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
   const time = (ms: number) => new Date(ms).toLocaleString(i18n.language, { dateStyle: "short", timeStyle: "short" });
   // pairs compare only packs with current values; a pair with a silent pack is named as left out
   const pairRows = checkPairs(pairs, (a) => (freshAddr.includes(a) && packs[a]?.telemetry ? effectiveCurrent(packs[a].telemetry!) : undefined));
-  const pairsOut = pairs.filter((p) => !freshAddr.includes(p.plus) || !freshAddr.includes(p.minus));
   const mOhm = (v: number | undefined) => (v === undefined ? "–" : fmt(v, 1, "mΩ"));
 
   return (
@@ -149,15 +150,20 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
           <tbody>
             {list.map((p) => {
               const out = last?.rows[p.address]?.outer;
-              const flags = [innerFlags.has(p.address) && t("diag.flagInner"), outerFlags.has(p.address) && t("diag.flagOuter")].filter(Boolean);
               const live = freshAddr.includes(p.address);
+              // live status first; the outer finding is the last measurement's, shown with its time
+              const r = rating({ live, innerHigh: innerFlags.has(p.address), outerHigh: outerFlags.has(p.address), zeroed: !!d.zeroAt });
               return (
                 <tr key={p.address} className="border-b border-line last:border-b-0">
                   <td className="py-2 pr-4 font-display text-lg font-semibold">{packNo(p.address)}</td>
-                  <td className="py-2 pr-4 text-right">{fmt(effectiveCurrent(p.telemetry!), 2, "A")}</td>
+                  {/* a silent pack's last current is not shown as if it flowed now */}
+                  <td className={cn("py-2 pr-4 text-right", !live && "text-muted")} title={live ? undefined : t("diag.noFresh")}>{live ? fmt(effectiveCurrent(p.telemetry!), 2, "A") : "–"}</td>
                   <td className={cn("py-2 pr-4 text-right", innerFlags.has(p.address) && "font-medium text-alarm")}>{d.zeroAt && live ? mOhm(innerNow[p.address]) : "–"}</td>
                   <td className={cn("py-2 pr-4 text-right", outerFlags.has(p.address) && "font-medium text-alarm")}>{mOhm(out)}</td>
-                  <td className={cn("py-2", flags.length ? "text-alarm" : "text-muted")}>{flags.length ? flags.join(", ") : !live ? t("diag.noFresh") : d.zeroAt ? t("diag.ok") : ""}</td>
+                  <td className="py-2">
+                    {r.live && <span className={r.live === "inner" ? "text-alarm" : r.live === "noFresh" ? "text-discharge" : "text-muted"}>{t(r.live === "inner" ? "diag.flagInner" : r.live === "noFresh" ? "diag.noFresh" : "diag.ok")}</span>}
+                    {r.outer && last && <span className="block text-alarm">{t("diag.flagOuterAt", { at: time(last.at) })}</span>}
+                  </td>
                 </tr>
               );
             })}

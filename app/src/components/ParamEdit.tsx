@@ -20,6 +20,9 @@ export interface Edit {
   /** inputs as typed, until the field is left (then the value shows rounded to the raw resolution) */
   text: Record<number, string>;
   seriesUnlocked: boolean;
+  /** the board the edit was opened on (String 2 of its read; null where the path names none): its writes, the run's
+   *  retries and a capacity confirmation belong to that board only */
+  serial: string | null;
 }
 
 /** Inputs that are not a number. */
