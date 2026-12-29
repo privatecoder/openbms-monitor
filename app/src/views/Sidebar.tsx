@@ -92,7 +92,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
   // the data source: the monitor's own RS485 connection, or the Seplos BMS add-on's feed over MQTT (read-only)
   const [src, setSrc] = useState<"bus" | "mqtt">(() => (localStorage.getItem("conn.source") === "mqtt" ? "mqtt" : "bus"));
   const [mq, setMq] = useState<MqttSettings>(MQTT_EMPTY);
-  // the broker stored for the chosen installation (or the "view only" one): what a successful connect compares with
+  // the broker stored for the chosen installation ("view only" stores none): what a successful connect compares with
   const [mqStored, setMqStored] = useState<MqttSettings | null>(null);
   // after a connect with another broker than the installation's: the offer to keep it
   const [mqttAsk, setMqttAsk] = useState<{ inst: string; name: string; settings: MqttSettings } | null>(null);

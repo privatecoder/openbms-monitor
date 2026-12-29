@@ -71,8 +71,8 @@ impl Bound {
     }
 }
 
-/// `mqtt.json` in the app data: the "view only" connection (no installation) and each installation's password. Never in
-/// an installation export. Earlier versions kept one flat `MqttSettings`: it becomes the "view only" one.
+/// `mqtt.json` in the app data: each installation's password. Never in an installation export. "View only" settings are
+/// transient: a `view_only` entry (or the flat `MqttSettings` of earlier versions) is read only to be cleared.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Passwords {
     version: u32,
@@ -102,8 +102,8 @@ fn read_passwords(path: &Path) -> Result<Passwords, String> {
     }
 }
 
-/// The settings to show: an installation's broker (from its store row) with its password if bound to that broker,
-/// else the "view only" one.
+/// The settings to show: an installation's broker (from its store row) with its password if bound to that broker;
+/// none for "view only", whose legacy entry is cleared.
 pub(crate) fn load_from(path: &Path, installation: Option<(&str, Option<BrokerConfig>)>) -> Option<MqttSettings> {
     let file = read_passwords(path).ok();
     match installation {
@@ -174,7 +174,7 @@ fn write_file(path: &Path, file: &Passwords) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// The broker of `installation` (its stored row, its password if bound to that broker), or the "view only" one.
+/// The broker of `installation` (its stored row, its password if bound to that broker); none for "view only".
 #[tauri::command]
 pub fn load_mqtt_settings(app: AppHandle, state: State<'_, AppState>, installation: Option<String>) -> Option<MqttSettings> {
     let path = settings_path(&app).ok()?;
@@ -187,7 +187,8 @@ pub fn load_mqtt_settings(app: AppHandle, state: State<'_, AppState>, installati
     }
 }
 
-/// Keep the broker: for `installation` in its store row (no password) and its password locally; else as "view only".
+/// Keep the broker: for `installation` in its store row (no password) and its password locally; "view only" keeps
+/// nothing (a legacy entry is cleared).
 #[tauri::command]
 pub fn save_mqtt_settings(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, settings: MqttSettings) -> Result<(), String> {
     if settings.host.trim().is_empty() || settings.port == 0 || settings.base.is_empty() || settings.base.contains(['+', '#']) {

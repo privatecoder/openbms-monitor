@@ -16,9 +16,9 @@
 //! nothing, but once the UI's reads of the connection ended (`bank_reads_done`, also with no pack) it records. The first
 //! `Record` links the endpoint. Rows polled while held are dropped, not kept pending (simpler, and a few seconds of
 //! history are worth less than a wrong installation's); the rows recorded before a later foreign find stay. A parameter
-//! read checks 0xA4 first and keeps a snapshot only of a known or unchecked board. On the CAN socket the BMS serial is
-//! not visible: recording and the link run from the start, a master battery serial of another installation is only a
-//! hint (`can_hint`).
+//! read checks 0xA4 first and keeps a snapshot only of a known or unchecked board. On the CAN socket recording and the
+//! link run from the start; a pack's BMS serial is read there only where its firmware offers it (EMU1101-EXT, `strict`),
+//! and without it a master battery serial of another installation is only a hint (`can_hint`).
 
 use crate::maint_store::{real, SerialPlace, Store};
 use crate::notify::Check;
