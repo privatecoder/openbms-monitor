@@ -2,6 +2,50 @@
 
 All notable changes of OpenBMS Monitor. Newest first; the app shows this file in its About view.
 
+## Unreleased
+
+- View only no longer offers or accepts setting or clearing the maintenance marker; reading stays.
+- A firmware run's result, progress and flash series survive leaving the Firmware view; every way to another view is locked while a flash holds the port.
+- The firmware result is green only when transfer, restart, board, identity and comparison were all checked; otherwise it names the open check. The series and the installation's flash log follow the same rule (verified, transferred but unconfirmed, differs).
+- Bench recovery needs a fresh bootloader probe after a search, a port change or another image, and never shows an unknown recovery address as pack 00.
+- The pack bus panel no longer stops a running monitor on its own; it asks before taking the port. A port that cannot be opened or listened to shows its error instead of "no port", and the advice to quiet the bus appears only when traffic was heard.
+- Each pack in the pack bus panel says whether its serial number was read, is missing, blank or shared, and the series lock names the pack whose serial is missing.
+- A custom firmware image is shown with its file name, a short checksum and the port where a flash or series is confirmed; a series confirmation closes when image, search, port or targets change.
+- New post-flash check after flashing from the pack bus panel: per-address status against the state before the flash, re-reads on the quiet bus, reconnect and a list of packs not answering.
+- After a failed reconnect the sidebar no longer shows the old connection as connected.
+- Shorter texts for the series rules, the unknown image warning, the bench recovery and the firmware guide.
+- Parameter files are never overwritten: a second export of the same name gets a suffix, and the saved name is shown.
+- A loaded stored parameter state stays on its revision after a read or write; "Newer state available" takes the new one.
+- Two parameter files with the same name open as separate columns; broken TOML names the line, and other formats are refused with a short hint.
+- Writing to several packs offers "Read target now" for unread packs without closing the open edit.
+- The multi-pack confirmation shows what each pack actually gets and which Group0 bits it keeps; retries plan the same way and stop if they would change more.
+- A parameter write whose read-back failed keeps its column marked "Write unconfirmed", with "Read again and compare".
+- Columns from an earlier connection are labelled "before" with their read time; control warnings use only this connection's readings.
+- Name and serial number writes update the pack view's header; an unconfirmed result offers a targeted read.
+- Access paths and identity rechecks show a failed check instead of an empty list.
+- "Set all packs" for the clock is offered whenever one pack qualifies, with a preview and a reason for each pack that fails.
+- View only shows the hard stop setting and the CCL step read-only.
+- Reading the maintenance marker no longer blocks the pack picker.
+- The Parameters toolbar shows why reading is locked; reads no longer block saving or removing columns.
+- The browser preview marks actions as simulated and keeps written clocks and serial numbers for the session.
+- History: exporting with no pack shown no longer exports pack 00; the master's values are their own export choice and the export names its scope before saving.
+- History: a CSV export never overwrites an existing `…_master.csv`; both files get a fresh name instead.
+- History: a recording with only the master's values (CAN socket before any pack answered) is charted and exported; packs answering later and the end of "All" follow while connected.
+- BMS history over the CAN socket: "asking", "not offered" and "no answer" are told apart; a pack that did not answer can be asked again.
+- Notifications: thresholds can be prepared while notifications are off.
+- Recording: the pack choice belongs to each installation (all packs, a selection or the master only); deselecting the last pack no longer selects all; warnings when a selection matches no answering pack or nothing would be stored; the time of the last stored row is shown.
+- Dashboard: bank totals name their source (master, sum of the packs, "sum · 2 of 3 current") and show a dash without any sample; datasheet cell limits are compared with the master's only when the packs shown are its whole bank.
+- Diagnosis: rest detection, zeroing and measuring use only packs with a current answer; others keep their earlier offsets and are named; nothing empty is saved.
+- Pack details: the balancing cause is shown only with current cell values, with their time.
+- Sidebar: a gateway known for another installation is suggested with "Use it" instead of switching the installation by itself.
+- Sidebar: "View only" no longer remembers address, port, bus, pack choice or broker.
+- Sidebar: packs found outside a fixed selection are polled only after "Poll them too"; the polled and answering addresses are shown; "Search the whole bus" searches all addresses again while connected.
+- Sidebar: navigation and connection scroll as one region in a short window; connect and disconnect stay reachable; recording and maintenance have visible labels.
+- Installations: a new or chosen installation's card opens; a new installation with only an RS485-1/2 port fills the connection form with it.
+- Installations: a failed wiring save is shown with "Save again".
+- Installations: opening another installation (or its stored parameter states) while one is connected asks once to disconnect it.
+- Installations: the ZIP export re-checks the recording and names the rows and span it took; the import result names every setting kept from the destination and points to its ports.
+
 ## 0.4.6-beta — 2026-11-28
 
 - Parameters (maintenance functions): the pack picker has its own line above the sections it applies to (clock, hard stop, diagnosis, serial numbers, name, calibration, control, marker, access routes), and each of their headers names the chosen pack; the master's CCL decrease step follows under its own heading “Master”, which applies to the whole bank whichever pack is chosen.
