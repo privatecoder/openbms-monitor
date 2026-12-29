@@ -45,6 +45,11 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Installations: a failed wiring save is shown with "Save again".
 - Installations: opening another installation (or its stored parameter states) while one is connected asks once to disconnect it.
 - Installations: the ZIP export re-checks the recording and names the rows and span it took; the import result names every setting kept from the destination and points to its ports.
+- Firmware: EMU1101-EXT Light 1.5.7 and Full 1.6.8 are recognised and accepted as flash images; an identity whose capability bits do not fit together is treated as unknown.
+- Parameters: per pack, "EXT — full detection" (Full 1.6.8): stored and effective mode (a suspended Active and a Monitor the parameters do not allow are named), OEM / Monitor / Active with threshold and cell spread, the firmware's parameter checks before saving, an explicit save with read-back; packs without it get one line. The CCL decrease step stays master-only.
+- Pack view: "Full detection (live)" (Light 1.5.7, Full 1.6.8): internal SOC, full flag, waiting, the qualification counters and why the pack is not taken as full yet, including the raw Event6 bit 7.
+- Access matrix and help: firmware needs are named per line ("from Light 1.5.4 / Full 1.6.4"); new help pages for the full detection, its live diagnosis and Event6 bit 7.
+- Home Assistant (MQTT): the full detection and its live diagnosis are shown as not available over feed v1.
 
 ## 0.4.6-beta — 2026-11-28
 
