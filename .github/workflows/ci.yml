@@ -38,6 +38,9 @@ jobs:
       - name: Frontend build
         working-directory: app
         run: npm run build
+      # the simulated bank (app/src/sim/) is dev-server only: its marker must not reach the production bundle
+      - name: No simulator in the bundle
+        run: "! grep -rq OPENBMS_SIM_BUNDLE app/dist"
       - name: Type check
         working-directory: app
         run: npx tsc --noEmit -p .

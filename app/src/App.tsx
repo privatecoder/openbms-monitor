@@ -29,9 +29,10 @@ import i18n from "./i18n";
 import { notifyTexts } from "./notifications";
 import { startUpdateChecks } from "./update";
 import { getRun, held, listenRun, useRun } from "./flashRun";
+import { isSim } from "./simMode";
 
-const demoPack = isDemo ? new URLSearchParams(location.search).get("pack") : null;
-const demoView = isDemo ? new URLSearchParams(location.search).get("view") : null;
+const demoPack = isDemo || isSim ? new URLSearchParams(location.search).get("pack") : null;
+const demoView = isDemo || isSim ? new URLSearchParams(location.search).get("view") : null;
 // views listed in the sidebar only while "show maintenance functions" is on
 const MAINT_VIEWS = ["diag", "params", "firmware"];
 
