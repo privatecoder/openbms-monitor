@@ -119,6 +119,8 @@ pub struct SnapshotRead {
     pub snapshot: SocSnapshot,
     pub policy: Option<Policy>,
     pub limits: Option<Limits>,
+    /// when the setting and limits were read (None: not asked this time)
+    pub detail_at_ms: Option<i64>,
 }
 
 /// A confirmed read of one pack's setting, with its String 2 and the fresh limits and Group0 of the same session (None:
@@ -184,10 +186,11 @@ fn silent(channel: Channel) -> String {
 }
 
 /// A read that did not give a value: silence, a malformed answer, a refusal; never a stand-in.
-fn read_error(channel: Channel, e: openbms_transport::Error) -> String {
+/// After a valid identity the pack did answer on this bus: a missing answer now is no sign of a polling master.
+fn read_error(_channel: Channel, e: openbms_transport::Error) -> String {
     use openbms_transport::Error as E;
     match e {
-        E::Timeout(_) | E::Incomplete => silent(channel),
+        E::Timeout(_) | E::Incomplete => uart1_refusal("fd-no-answer"),
         E::Proto(openbms_proto::Error::Rtn(code)) => serde_json::json!({ "kind": "uart1", "error": "fd-read-refused", "code": code }).to_string(),
         E::Proto(_) => uart1_refusal("fd-malformed"),
         e => crate::error_text(e),
@@ -198,7 +201,13 @@ fn read_error(channel: Channel, e: openbms_transport::Error) -> String {
 fn announces(dev: &mut impl FdIo, address: u8, bit: u8) -> Result<ExtInfo, String> {
     match dev.ext_info(address) {
         Ok(i) if i.supported() && i.cap(bit) => Ok(i),
-        Ok(_) | Err(openbms_transport::Error::Proto(_)) => Err(uart1_refusal("fd-no-cap")),
+        // a valid identity without the bit, or one the app does not support
+        Ok(_) => Err(uart1_refusal("fd-no-cap")),
+        // a refusal of 64/03 (the original answers RTN 04): no EXT identity to go by
+        Err(openbms_transport::Error::Proto(openbms_proto::Error::Rtn(code))) => Err(serde_json::json!({ "kind": "uart1", "error": "fd-id-refused", "code": code }).to_string()),
+        // an answer that is no identity the app decodes (another format, a mask it does not know)
+        Err(openbms_transport::Error::Proto(_)) => Err(uart1_refusal("fd-id-unknown")),
+        // no answer at all: on RS485-1/2 a polling master is one possible cause
         Err(openbms_transport::Error::Timeout(_) | openbms_transport::Error::Incomplete) => Err(silent(dev.channel())),
         Err(e) => Err(crate::error_text(e)),
     }
@@ -215,18 +224,32 @@ fn fresh_params(dev: &mut impl FdIo, address: u8) -> Result<Parameters, String> 
 
 /// The snapshot's session: fresh 64/03 (bit 5), 64/09; with `detail` (on open and on an explicit refresh) and bit 6 also
 /// 64/0A and a fresh 0x47 for the limits (failures there leave them out, the snapshot stays).
-pub(crate) fn snapshot_session(dev: &mut impl FdIo, address: u8, detail: bool) -> Result<(PackIdentity, SocSnapshot, Option<Policy>, Option<Limits>), String> {
+/// What one snapshot session gave: the identity, the 09 answer with the time it arrived, and with `detail` the setting
+/// and limits with the time their reads ended (`detail_at_ms`; None without `detail`).
+pub(crate) struct SnapshotSession {
+    pub identity: PackIdentity,
+    pub snapshot: SocSnapshot,
+    pub at_ms: i64,
+    pub policy: Option<Policy>,
+    pub limits: Option<Limits>,
+    pub detail_at_ms: Option<i64>,
+}
+
+pub(crate) fn snapshot_session(dev: &mut impl FdIo, address: u8, detail: bool) -> Result<SnapshotSession, String> {
     let info = announces(dev, address, CAP_SOC_SNAPSHOT)?;
     let policy_bit = info.cap(CAP_FULL_DETECT);
     let snapshot = dev.snapshot(address, policy_bit).map_err(|e| read_error(dev.channel(), e))?;
-    let (policy, limits) = if detail {
+    // the sample's time is its own arrival, not after the optional reads below
+    let at_ms = now_ms();
+    let (policy, limits, detail_at_ms) = if detail {
+        // a pack without bit 6 has no setting: never one of another pack or build
         let policy = if policy_bit { dev.policy_read(address).ok() } else { None };
         let limits = fresh_params(dev, address).ok().and_then(|p| Limits::of(&p));
-        (policy, limits)
+        (policy, limits, Some(now_ms()))
     } else {
-        (None, None)
+        (None, None, None)
     };
-    Ok((PackIdentity::of(&info), snapshot, policy, limits))
+    Ok(SnapshotSession { identity: PackIdentity::of(&info), snapshot, at_ms, policy, limits, detail_at_ms })
 }
 
 /// The read's session: fresh 64/03 (bit 6), the pack's String 2, 64/0A, a fresh 0x47 (limits and Group0).
@@ -411,30 +434,38 @@ fn now_ms() -> i64 {
 /// The live SOC snapshot of the pack at `address` (read only, no installation needed). `detail`: also the setting and
 /// the limits (on open and on an explicit refresh; the periodic refresh asks only 64/03 and 64/09).
 #[tauri::command]
-pub async fn soc_snapshot_read(state: tauri::State<'_, AppState>, address: u8, detail: bool) -> Result<SnapshotRead, String> {
-    snapshot_command(&state, address, detail)
+pub async fn soc_snapshot_read(state: tauri::State<'_, AppState>, address: u8, detail: bool, gen: u64) -> Result<SnapshotRead, String> {
+    snapshot_command(&state, address, detail, gen)
 }
 
-fn snapshot_command(state: &AppState, address: u8, detail: bool) -> Result<SnapshotRead, String> {
+/// A read asked on connection `gen`: refused when the reservation came only after another connection took over (no
+/// frame on a link the request was not made for).
+fn same_link(link: &Link, gen: u64) -> Result<(), String> {
+    if link.gen == gen { Ok(()) } else { Err(crate::LINK_CHANGED.into()) }
+}
+
+fn snapshot_command(state: &AppState, address: u8, detail: bool, gen: u64) -> Result<SnapshotRead, String> {
     // over the add-on's feed the add-on owns the bus; feed v1 carries no snapshot
     crate::bms_io_allowed(state)?;
     let PackAction { guard: _guard, link, bus } = PackAction::read(state, address, "fd_snapshot")?;
+    same_link(&link, gen)?;
     let channel = on_bus(Action::ReadSocSnapshot, bus)?;
-    let (identity, snapshot, policy, limits) = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
+    let s = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { snapshot_session(&mut Ascii { c }, address, detail) } else { snapshot_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, detail) })
     })??;
-    Ok(SnapshotRead { address, gen: link.gen, at_ms: now_ms(), identity, snapshot, policy, limits })
+    Ok(SnapshotRead { address, gen: link.gen, at_ms: s.at_ms, identity: s.identity, snapshot: s.snapshot, policy: s.policy, limits: s.limits, detail_at_ms: s.detail_at_ms })
 }
 
 /// „Lesen“: the pack's setting as stored now, with its fresh limits. Needs no installation and no release bit.
 #[tauri::command]
-pub async fn full_detect_read(state: tauri::State<'_, AppState>, address: u8) -> Result<FdRead, String> {
-    read_command(&state, address)
+pub async fn full_detect_read(state: tauri::State<'_, AppState>, address: u8, gen: u64) -> Result<FdRead, String> {
+    read_command(&state, address, gen)
 }
 
-fn read_command(state: &AppState, address: u8) -> Result<FdRead, String> {
+fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, String> {
     crate::bms_io_allowed(state)?;
     let PackAction { guard: _guard, link, bus } = PackAction::read(state, address, "fd_read")?;
+    same_link(&link, gen)?;
     let channel = on_bus(Action::ReadFullDetect, bus)?;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { read_session(&mut Ascii { c }, address, link.gen) } else { read_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen) })
@@ -518,6 +549,9 @@ mod tests {
         params: std::collections::HashMap<u8, Parameters>,
         sent: Vec<String>,
         channel: Channel,
+        /// 64/03 answers nothing (timeout) or something undecodable
+        silent: bool,
+        malformed: bool,
     }
 
     impl Dev for Script {
@@ -542,6 +576,12 @@ mod tests {
         }
         fn ext_info(&mut self, address: u8) -> openbms_transport::Result<ExtInfo> {
             self.sent.push(format!("64/03@{address}"));
+            if self.silent {
+                return Err(E::Timeout(Duration::from_millis(1)));
+            }
+            if self.malformed {
+                return Err(E::Proto(openbms_proto::Error::Layout("x")));
+            }
             self.infos.get(&address).copied().ok_or(E::Proto(openbms_proto::Error::Rtn(4)))
         }
         fn snapshot(&mut self, address: u8, policy: bool) -> openbms_transport::Result<SocSnapshot> {
@@ -577,7 +617,7 @@ mod tests {
         }
         let infos = [(0, info(FULL_168)), (1, info(FULL_168)), (2, info(LIGHT_157)), (3, info(FULL_167))].into_iter().collect();
         let params = (0..5).map(|a| (a, limits_block(a, g0, 5760))).collect();
-        Script { bank: b, infos, reads, set: Some(set), params, sent: vec![], channel: Channel::Uart1 }
+        Script { bank: b, infos, reads, set: Some(set), params, sent: vec![], channel: Channel::Uart1, silent: false, malformed: false }
     }
 
     fn uart0(set: Result<Policy, SwitchFailure>, reads: Vec<openbms_transport::Result<Policy>>) -> Script {
@@ -657,7 +697,8 @@ mod tests {
             let mut d = bank(0xFF, Ok(pol("0100000000")), vec![]);
             let refs = (0..5).map(|x| board(x, &format!("SYN-{x}"), Some(true))).collect();
             let r = write_session(&mut d, "A", a, &format!("SYN-{a}"), BUILD_168, &facts(refs), &s);
-            assert_eq!(err(&r)["error"], "fd-no-cap", "{a}");
+            // an original refuses 64/03 (RTN 04): told apart from a valid identity without the bit
+            assert_eq!(err(&r)["error"], if a == 4 { "fd-id-refused" } else { "fd-no-cap" }, "{a}");
             assert_eq!(d.sent, [format!("64/03@{a}")]);
         }
         // the build changed since the read
@@ -762,8 +803,9 @@ mod tests {
         assert_eq!(sets(&d), 0);
         // a pack without an identity answer gets nothing that changes it
         let mut silent = Script { infos: Default::default(), ..uart0(Ok(pol("0100000000")), vec![]) };
-        // no 64/03 at 0 at all (an RTN 04 in this script) is no capability
-        assert_eq!(err_of(&write_session_uart0(&mut silent, 0, "SYN-0", BUILD_168, &Setting::OEM))["error"], "fd-no-cap");
+        // 64/03 refused (RTN 04 in this script): no EXT identity, nothing written
+        assert_eq!(err_of(&write_session_uart0(&mut silent, 0, "SYN-0", BUILD_168, &Setting::OEM))["error"], "fd-id-refused");
+        assert_eq!(sets(&silent), 0);
         // another board at the address
         let mut d = uart0(Ok(pol("0100000000")), vec![]);
         d.bank.strings2.insert(1, Some(raw("SYN-OTHER")));
@@ -781,7 +823,8 @@ mod tests {
         assert_eq!(d.sent, ["64/03@0", "64/0A@0", "47@0"]);
         for a in [2u8, 3, 4] {
             let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0100000000"))]);
-            assert_eq!(read_session(&mut d, a, 7).unwrap_err(), uart1_refusal("fd-no-cap"), "{a}");
+            let e = read_session(&mut d, a, 7).unwrap_err();
+            assert!(e.contains(if a == 4 { "fd-id-refused" } else { "fd-no-cap" }), "{a}: {e}");
             assert_eq!(d.sent, [format!("64/03@{a}")]);
         }
         // a stored setting the limits no longer allow names the conditions (the firmware reports effective suspended)
@@ -805,22 +848,57 @@ mod tests {
     fn the_snapshot_follows_bit_5_and_reads_the_tail_only_with_bit_6() {
         // Light 1.5.7: the snapshot, its tail not taken as Full state, no 64/0A even on an explicit refresh
         let mut d = bank(0x00, Ok(pol("0100000000")), vec![]);
-        let (id, s, p, l) = snapshot_session(&mut d, 2, true).unwrap();
-        assert_eq!((id.read_caps, s.ext, p, l.map(|l| l.cells)), (0x002F, None, None, Some(16)));
+        let r = snapshot_session(&mut d, 2, true).unwrap();
+        assert_eq!((r.identity.read_caps, r.snapshot.ext, r.policy, r.limits.map(|l| l.cells)), (0x002F, None, None, Some(16)));
+        assert!(r.detail_at_ms.is_some_and(|t| t >= r.at_ms), "the sample's time is taken before the detail reads");
         assert_eq!(d.sent, ["64/03@2", "64/09@2", "47@2"]);
         // Full 1.6.8: periodic refresh only 64/03 and 64/09; the explicit one also 64/0A and 0x47
         let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0102371E02"))]);
-        let (_, s, p, _) = snapshot_session(&mut d, 1, false).unwrap();
-        assert_eq!((s.ext.is_some(), p), (true, None));
+        let r = snapshot_session(&mut d, 1, false).unwrap();
+        assert_eq!((r.snapshot.ext.is_some(), r.policy, r.detail_at_ms), (true, None, None));
         assert_eq!(d.sent, ["64/03@1", "64/09@1"]);
-        let (_, _, p, _) = snapshot_session(&mut d, 1, true).unwrap();
-        assert_eq!(p, Some(pol("0102371E02")));
+        assert_eq!(snapshot_session(&mut d, 1, true).unwrap().policy, Some(pol("0102371E02")));
         // Full 1.6.7 and an original: no snapshot, nothing but the 64/03
         for a in [3u8, 4] {
             let mut d = bank(0x00, Ok(pol("0100000000")), vec![]);
-            assert_eq!(snapshot_session(&mut d, a, true).unwrap_err(), uart1_refusal("fd-no-cap"));
+            let e = snapshot_session(&mut d, a, true).err().unwrap();
+            assert!(e.contains(if a == 3 { "fd-no-cap" } else { "fd-id-refused" }), "{e}");
             assert_eq!(d.sent, [format!("64/03@{a}")]);
         }
+    }
+
+    #[test]
+    fn silence_malformed_identities_and_late_timeouts_are_told_apart() {
+        // RS485-1/2: no identity answer at all (a polling master is one possible cause)
+        let mut d = uart0(Ok(pol("0100000000")), vec![]);
+        d.infos.clear();
+        d.silent = true;
+        assert_eq!(snapshot_session(&mut d, 1, false).err().unwrap(), uart1_refusal("fd-silent"));
+        assert_eq!(read_session(&mut d, 1, 7).unwrap_err(), uart1_refusal("fd-silent"));
+        // an identity the app does not decode is not a missing capability
+        let mut d = uart0(Ok(pol("0100000000")), vec![]);
+        d.malformed = true;
+        assert_eq!(read_session(&mut d, 1, 7).unwrap_err(), uart1_refusal("fd-id-unknown"));
+        // a valid identity, then no answer to 64/0A: no answer, not a polling master
+        let mut d = uart0(Ok(pol("0100000000")), vec![]);
+        assert_eq!(read_session(&mut d, 1, 7).unwrap_err(), uart1_refusal("fd-no-answer"));
+    }
+
+    #[test]
+    fn a_read_asked_on_another_connection_sends_nothing() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("A".into()));
+        let old = crate::link_now(&state).gen;
+        crate::new_link(&state, Some("A".into()));
+        crate::bank::begin(&state, crate::link_now(&state).gen, false, None);
+        // the reservation and bus come from the new link; the request was made on the old one
+        let e = read_command(&state, 1, old).unwrap_err();
+        assert!(e == crate::LINK_CHANGED || e.contains("not connected"), "{e}");
+        let e = snapshot_command(&state, 1, true, old).unwrap_err();
+        assert!(e == crate::LINK_CHANGED || e.contains("not connected"), "{e}");
+        let l = crate::link_now(&state);
+        assert_eq!(same_link(&l, old), Err(crate::LINK_CHANGED.into()));
+        assert_eq!(same_link(&l, l.gen), Ok(()));
     }
 
     #[test]
@@ -861,8 +939,8 @@ mod tests {
         crate::new_link(&state, Some("inst-a".into()));
         let s: SettingIn = serde_json::from_value(json!({ "mode": "oem" })).unwrap();
         assert_eq!(write_command(&state, Some("inst-a"), 1, &s, "SYN-1", BUILD_168, 1).unwrap_err(), crate::MQTT_SOURCE);
-        assert_eq!(read_command(&state, 1).unwrap_err(), crate::MQTT_SOURCE);
-        assert_eq!(snapshot_command(&state, 1, true).unwrap_err(), crate::MQTT_SOURCE);
+        assert_eq!(read_command(&state, 1, 1).unwrap_err(), crate::MQTT_SOURCE);
+        assert_eq!(snapshot_command(&state, 1, true, 1).unwrap_err(), crate::MQTT_SOURCE);
         assert!(crate::control::pack_action(&state.ops, 1).is_none());
     }
 
