@@ -70,18 +70,26 @@ test("M3 release asks for the DIP slave count", async ({ page, sim, shot }) => {
   await go(page, sim, "firmware");
   await panelReady(page, sim);
   await shot("marker-on");
-  // the panel's release (the banner above has one of its own, which asks nothing: see the findings)
+  // the panel's release (the banner above has one of its own)
   const r = await sim.key("maint.release");
-  const rel = page.getByRole("button", { name: new RegExp(`^\\s*${r.source}\\s*$`) }).last();
-  if (await rel.isVisible()) {
-    await rel.click();
-    await page.waitForTimeout(500);
-    await shot("ask-slaves");
+  const rel = page.locator("main section").getByRole("button", { name: new RegExp(`^\\s*${r.source}\\s*$`) }).first();
+  await rel.click();
+  const field = page.locator("main section").getByRole("spinbutton", { name: await sim.key("maint.done.askSlaves") });
+  await expect(field).toBeVisible();
+  await shot("ask-slaves");
+  // only a whole count 0–15 releases: empty, a fraction or out of range stay locked with the reason
+  const again = page.locator("main section").getByRole("button", { name: new RegExp(`^\\s*${r.source}\\s*$`) }).first();
+  for (const bad of ["", "1.5", "16"]) {
+    await field.fill(bad);
+    await expect(again).toBeDisabled();
+    await expect(again).toHaveAttribute("title", await sim.t("lock.slaveCount"));
   }
   const calls = (await sim.state()).calls;
   expect(calls).toContain("maint_expected_slaves");
   // the panel asks first: no release is sent without a confirmed count
   expect(calls).not.toContain("maint_release");
+  await field.fill("2");
+  await expect(again).toBeEnabled();
 });
 
 test("M4 latent marker: banner, discard", async ({ page, sim, shot }) => {
