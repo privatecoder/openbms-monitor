@@ -17,9 +17,11 @@ const no = (a: number) => String(a).padStart(2, "0");
 export interface Row { address: number; out?: Outcome; attempts?: number; gaveUp?: boolean }
 
 /** „Auch auf weitere Packs …“: the other packs of the bus; only those with a read column of this connection can be
- *  picked (what is written there is the change on top of that read). */
-export function TargetPicker({ candidates, chosen, disabled, onChange }: {
-  candidates: { address: number; readable: boolean }[]; chosen: number[]; disabled: boolean; onChange: (chosen: number[]) => void;
+ *  picked (what is written there is the change on top of that read). An unread one gets „Ziel jetzt lesen“: that pack
+ *  alone, the edit stays open (`onRead`, held while `readLock` names a reason). */
+export function TargetPicker({ candidates, chosen, disabled, onChange, onRead, readLock, readingAt }: {
+  candidates: { address: number; readable: boolean; failed?: boolean }[]; chosen: number[]; disabled: boolean; onChange: (chosen: number[]) => void;
+  onRead?: (address: number) => void; readLock?: { disabled: boolean; title?: string }; readingAt?: number | null;
 }) {
   const { t } = useTranslation();
   const readable = candidates.filter((c) => c.readable).map((c) => c.address);
@@ -30,7 +32,11 @@ export function TargetPicker({ candidates, chosen, disabled, onChange }: {
         {candidates.map((c) => (
           <label key={c.address} className={cn("flex items-center gap-1.5", c.readable ? "cursor-pointer" : "text-muted")} title={c.readable ? undefined : t("pw.multi.readFirst")}>
             <input type="checkbox" className="h-4 w-4 accent-[var(--charge)]" checked={chosen.includes(c.address)} disabled={disabled || !c.readable} onChange={() => toggle(c.address)} />
-            {t("par.pack", { n: no(c.address) })}{!c.readable && <span className="text-xs">({t("pw.multi.readFirst")})</span>}
+            {t("par.pack", { n: no(c.address) })}
+            {!c.readable && (readingAt === c.address ? <span className="text-xs">({t("pw.multi.readingTarget")})</span>
+              : onRead ? <button type="button" className="text-xs text-ink underline disabled:opacity-40" {...readLock} onClick={() => onRead(c.address)}>
+                  {t(c.failed ? "pw.multi.readTargetAgain" : "pw.multi.readTarget")}</button>
+              : <span className="text-xs">({t("pw.multi.readFirst")})</span>)}
           </label>
         ))}
         <Button size="sm" variant="ghost" disabled={disabled || !readable.length} onClick={() => onChange(readable)}>{t("pw.multi.allRead")}</Button>
@@ -42,9 +48,11 @@ export function TargetPicker({ candidates, chosen, disabled, onChange }: {
 }
 
 /** The one confirmation of a run: the change once, the packs it goes to, the packs left out and why, and whose
- *  learned full capacity the write resets. `capacity` null: still being read (`reading`: the pack being read). */
-export function MultiConfirm({ changes, packs, skipped, capacity, reading, onConfirm, onCancel }: {
+ *  learned full capacity the write resets. `capacity` null: still being read (`reading`: the pack being read).
+ *  `targets`: what each further pack actually gets (fewer changes where it has a value already, bits it keeps). */
+export function MultiConfirm({ changes, packs, skipped, capacity, reading, onConfirm, onCancel, targets = [] }: {
   changes: Change[]; packs: number[]; skipped: Row[];
+  targets?: { address: number; changes: Change[]; kept: Change[] }[];
   capacity: { resets: number[]; unknown: number[] } | null; reading: number | null;
   onConfirm: (retries: number) => void; onCancel: () => void;
 }) {
@@ -61,6 +69,16 @@ export function MultiConfirm({ changes, packs, skipped, capacity, reading, onCon
           {c.kind === "param" ? `${pname(c.index)} → ${fmt(c.index, c.to)}` : swLine(c.group, c.bit, c.on)}
         </li>)}
       </ul>
+      {targets.some((x) => x.kept.length || x.changes.length !== changes.length) && (
+        <ul className="space-y-0.5 text-muted">
+          {targets.filter((x) => x.kept.length || x.changes.length !== changes.length).map((x) => (
+            <li key={x.address}>
+              {t("pw.multi.effective", { pack: no(x.address), count: x.changes.length })}
+              {x.kept.length > 0 && ` · ${t("pw.multi.retained", { pack: no(x.address), list: x.kept.map((c) => (c.kind === "switch" ? swLine(c.group, c.bit, c.on) : "")).join(", ") })}`}
+            </li>
+          ))}
+        </ul>
+      )}
       {skipped.length > 0 && (
         <ul className="space-y-0.5 text-discharge">
           {skipped.map((r) => <li key={r.address}>{t("par.pack", { n: no(r.address) })}: <OutcomeText out={r.out} /></li>)}

@@ -2,7 +2,7 @@
 import type { PackPatch, SnapshotParams } from "./api";
 import CATALOG from "./generated/access.json";
 import PARAM_FILE from "./generated/param_file.json";
-import { parse as parseToml } from "smol-toml";
+import { parse as parseToml, TomlError } from "smol-toml";
 import { hardStopConfigurable } from "./access";
 
 export interface Parameter { index: number; key: string; raw: number; value: number; unit: string }
@@ -95,6 +95,8 @@ export interface Source {
   read?: Parameters;
   /** pack columns: the link (`linkNow()`) the read belongs to; only columns of the current one are write targets */
   link?: string;
+  /** pack columns: when the read came in (ms), shown once the column is of an earlier connection */
+  at?: number;
   /** pack columns read over the CAN socket's parameter service (patched firmware): nothing of it is stored */
   path?: "uart1";
   /** last write of this pack at this installation (ms) and the parameters it replaced */
@@ -102,12 +104,21 @@ export interface Source {
   previous?: Parameters | null;
   /** after a write: values and switch bytes the read-back does not show as sent */
   notTaken?: { params: Set<number>; switches: Set<number> };
+  /** pack columns: a write went out but its read-back failed; the column still shows the state before it, `requested`
+   *  is what was sent (raws, switch bytes). The next read of the pack compares against it (`notTaken`). */
+  requested?: { raws: number[]; switches: number[] };
   /** pack columns: shown for a pack on the bus before anything was read from it (empty, „nicht gelesen“) */
   notRead?: boolean;
   /** pack columns: an ein/aus changed the pack and its re-read failed; bit 5 (the lock state) is shown unclear until a read */
   lockUnclear?: boolean;
   /** stored columns: when and how the block was kept, and whether it is of the place's current board */
   stored?: { id: number; at: number; kind: "read" | "written" | "refused"; board: "current" | "previous" | "unclear"; serial: string | null; unconfirmed?: boolean };
+  /** stored columns: a newer block of the place, kept since this one was loaded; the column stays on its own block (a
+   *  comparison must not turn into one with the read that made the newer block) until the user takes it */
+  newer?: SnapshotParams;
+  /** file columns: the file's own name (`label` may carry a „(2)“ when two files share it); a syntax error's line */
+  fileName?: string;
+  errorLine?: number;
 }
 
 /** A stored block keeps the firmware proof that gives its release bits their meaning. */
@@ -118,19 +129,28 @@ export const fromStored = (s: SnapshotParams): Source => ({
   stored: { id: s.id, at: s.at, kind: s.kind, board: s.board, serial: s.bms_serial, unconfirmed: !!s.switches_unconfirmed },
 });
 
-/** Merge by the database's snapshot order. Only an explicit load opens columns for additional addresses. */
+/** Merge by the database's snapshot order. An explicit load (`add`) replaces the stored columns shown with their
+ *  place's newest block and opens columns for additional addresses; a refresh after a read or write only notes a newer
+ *  block (`newer`), so a loaded column stays pinned to its revision until the user takes the new one (`takeNewer`). */
 export const refreshedStored = (cols: Source[], rows: SnapshotParams[], add = false): Source[] => {
   const fresh = new Map(rows.map((r) => [`stored-${r.address}`, r]));
+  const later = (a: { at: number; id: number }, b: { at: number; id: number }) => a.at > b.at || (a.at === b.at && a.id > b.id);
   const next = cols.map((col) => {
     const row = col.kind === "stored" ? fresh.get(col.id) : undefined;
     if (!row) return col;
     fresh.delete(col.id);
     const old = col.stored;
-    if (old && (old.at > row.at || (old.at === row.at && old.id > row.id))) return col;
+    // never back to an older block (a late answer of an earlier request)
+    if (old && !later(row, old)) return col;
+    if (old && !add) return col.newer && !later(row, col.newer) ? col : { ...col, newer: row };
     return fromStored(row);
   });
   return add ? [...next, ...Array.from(fresh.values(), fromStored)] : next;
 };
+
+/** „Neuer Stand verfügbar“ taken: the column moves onto the newer block. */
+export const takeNewer = (cols: Source[], id: string): Source[] =>
+  cols.map((c) => (c.id === id && c.newer ? fromStored(c.newer) : c));
 
 /** A pack column; `address` is the address asked, not byte 0 of the answer, so a write goes where the column says. */
 export const fromPack = (p: Parameters, address = p.address): Source => ({
@@ -153,11 +173,14 @@ export const FILE_VERSION = 1;
  *  else, a BatteryMonitor export or a file of an earlier app version among it, is refused ("foreign", "structure",
  *  "value"): the user saves a fresh file with this app. */
 export function parseExport(text: string, label: string): Source {
-  const id = `file-${label}-${text.length}`;
-  const fail = (error: string): Source => ({ id, kind: "file", label, error });
+  const id = `file-${label}`;
+  const fail = (error: string, errorLine?: number): Source => ({ id, kind: "file", label, fileName: label, error, ...(errorLine ? { errorLine } : {}) });
   let doc: Record<string, unknown>;
-  try { doc = parseToml(text.replace(/^\uFEFF/, "")) as Record<string, unknown>; }
-  catch { return fail("foreign"); }
+  const body = text.replace(/^\uFEFF/, "");
+  try { doc = parseToml(body) as Record<string, unknown>; }
+  // XML (a BatteryMonitor export, an earlier app version) is another format; anything else that does not parse is a
+  // broken TOML file, named by its line
+  catch (e) { return /^\s*</.test(body) ? fail("foreign") : fail("syntax", e instanceof TomlError ? e.line : undefined); }
   if (doc.format !== FILE_FORMAT || doc.version !== FILE_VERSION) return fail("foreign");
   const params = doc.parameters, groups = doc.function_switches;
   if (!params || typeof params !== "object" || !groups || typeof groups !== "object") return fail("structure");
@@ -171,9 +194,24 @@ export function parseExport(text: string, label: string): Source {
     || switches.some((v) => typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 255)) return fail("value");
   const bad = KEYS.map((_, i) => i).filter((i) => !plausible(i, values[i] as number));
   return {
-    id, kind: "file", label, values: values as number[], switches: switches as number[], suspectFrom: bad.length ? bad[0] : null,
+    id, kind: "file", label, fileName: label, values: values as number[], switches: switches as number[], suspectFrom: bad.length ? bad[0] : null,
     device: typeof doc.device === "string" ? doc.device.trim() : "",
   };
+}
+
+/** An opened file as its own column: a file of the same name and the same content (or the same failure) replaces the
+ *  earlier one; any other gets its own id, and a name shown already gets „(2)“, „(3)“ … */
+export function withFile(s: Source[], f: Source): Source[] {
+  const files = s.filter((x) => x.kind === "file");
+  const key = (x: Source) => JSON.stringify([x.fileName ?? x.label, x.error ?? null, x.errorLine ?? null, x.device ?? null, x.values ?? null, x.switches ?? null]);
+  const same = files.find((x) => key(x) === key(f));
+  if (same) return s.map((x) => (x === same ? { ...f, id: same.id, label: same.label } : x));
+  const ids = new Set(s.map((x) => x.id)), labels = new Set(files.map((x) => x.label));
+  let n = 1;
+  while (ids.has(`file-${n}`)) n++;
+  let label = f.label;
+  for (let k = 2; labels.has(label); k++) label = `${f.label} (${k})`;
+  return [...s, { ...f, id: `file-${n}`, label }];
 }
 
 /** A TOML basic string. */
@@ -303,6 +341,11 @@ export function withPlaceholders(s: Source[], packs: number[], readsBus: boolean
   ];
   return next.length === s.length && next.every((x, i) => x === s[i]) ? s : next;
 }
+
+/** The read and stored columns of before no longer belong to the packs on the bus: another installation, or with
+ *  „Nur ansehen“ a new connection (view-only connections share no installation, so it may be another bank; after a
+ *  disconnect the columns stay for comparison). Opened files stay. */
+export const otherBank = (keptSite: string, site: string, connected: boolean) => keptSite !== site || (site === "" && connected);
 
 /** A device name the block can hold: 1–10 printable ASCII characters without leading or trailing space. */
 export const nameInputOk = (s: string) => /^[\x21-\x7e]([\x20-\x7e]{0,8}[\x21-\x7e])?$/.test(s);

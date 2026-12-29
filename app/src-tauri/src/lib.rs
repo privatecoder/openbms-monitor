@@ -1137,18 +1137,34 @@ fn parameters_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("parameters"))
 }
 
-/// Save a parameter export (BatteryMonitor XML, built by the UI) and return its path.
+/// Save a parameter file (TOML, built by the UI) and return its path.
 #[tauri::command]
 fn save_parameters(app: AppHandle, name: String, content: String) -> Result<String, String> {
+    let dir = parameters_dir(&app)?;
+    write_new(&dir, &name, &content).map(|p| p.display().to_string())
+}
+
+/// Write `content` to a new file `name` in `dir`, never over an existing one: on a collision the name gets a suffix
+/// (`x_2.toml`, `x_3.toml`, …). Created exclusively, so a second export cannot truncate the first.
+fn write_new(dir: &std::path::Path, name: &str, content: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
     // the name comes from the UI: keep it a plain file name
     if name.is_empty() || name.contains(['/', '\\', ':']) || name.starts_with('.') {
         return Err(format!("invalid file name: {name}"));
     }
-    let dir = parameters_dir(&app)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(name);
-    std::fs::write(&path, content).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(path.display().to_string())
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let (stem, ext) = match name.rfind('.') { Some(i) => (&name[..i], &name[i..]), None => (name, "") };
+    for n in 1..1000 {
+        let path = dir.join(if n == 1 { name.to_string() } else { format!("{stem}_{n}{ext}") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                return f.write_all(content.as_bytes()).map(|_| path.clone()).map_err(|e| format!("{}: {e}", path.display()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!("no free file name for {name}"))
 }
 
 /// Show a file (or the folder itself) in the file manager. Only paths inside `dir`, so the UI cannot open
@@ -1330,6 +1346,22 @@ pub fn run() {
 #[cfg(test)]
 mod port_reservation_tests {
     use super::*;
+
+    #[test]
+    fn a_second_parameter_export_of_the_same_name_gets_its_own_file() {
+        let dir = std::env::temp_dir().join(format!("openbms-param-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = write_new(&dir, "Parameter_pack00.toml", "first").unwrap();
+        let b = write_new(&dir, "Parameter_pack00.toml", "second").unwrap();
+        let c = write_new(&dir, "Parameter_pack00.toml", "third").unwrap();
+        assert_eq!(a.file_name().unwrap(), "Parameter_pack00.toml");
+        assert_eq!(b.file_name().unwrap(), "Parameter_pack00_2.toml");
+        assert_eq!(c.file_name().unwrap(), "Parameter_pack00_3.toml");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "second");
+        assert!(write_new(&dir, "../x.toml", "").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_poll_round_asks_the_answering_packs_first_and_the_silent_ones_in_turns() {

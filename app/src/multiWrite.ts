@@ -3,7 +3,7 @@
 
 import type { ParamWrite } from "./api";
 import { bankRefusal, linkChanged, packBusy, uart1Error } from "./control";
-import { notTaken, planTarget, rawsOf, switchDiff, type Blocker, type ParamChange, type Raws, type TargetPlan } from "./paramWrite";
+import { notTaken, planTarget, rawsOf, scopeGrew, switchDiff, type Blocker, type Change, type ParamChange, type Raws, type TargetPlan } from "./paramWrite";
 import type { Parameters } from "./params";
 
 /** One pack's line in the result. `refused.live`: switch bits sent that are live but not stored after RTN 06.
@@ -15,7 +15,7 @@ export type Outcome =
   | { kind: "unread"; error: string; fresh?: boolean }
   | { kind: "refused"; refusal: "refused" | "invalid" | "locked"; live: number }
   | { kind: "skipped"; why: "blocked"; blockers: Blocker[] }
-  | { kind: "skipped"; why: "same" | "pending" | "stale" }
+  | { kind: "skipped"; why: "same" | "pending" | "stale" | "grown" }
   | { kind: "skipped"; why: "bank" | "busy" | "uart1"; error: unknown }
   | { kind: "unreached"; error: unknown }
   | { kind: "cancelled" };
@@ -65,13 +65,17 @@ export const retried = (o: Outcome) =>
  *  allowed one (a pack stopped between attempts by a cancel or link change is not given up). */
 export interface PackResult { out: Outcome; attempts: number; gaveUp: boolean }
 
-/** A retry: a fresh read of the pack, the run's change planned on it again, and only what still differs written.
- *  The read already showing the change counts as written (`confirmed` gets that read); new blockers skip the pack; a
- *  failed read is a failed attempt, classified like a failed write. `stop`: cancelled or the link changed during the
- *  read, so nothing is written (the read may belong to another connection). */
-export async function attemptAgain(address: number, change: ParamChange, seriesUnlocked: boolean, o: {
+/** A retry: a fresh read of the pack, the run's change planned on it again (`change`: as this pack takes it, from its
+ *  fresh read, e.g. without the Group0 bits it keeps), and only what still differs written. The read already showing
+ *  the change counts as written (`confirmed` gets that read); new blockers skip the pack, and so does a plan that would
+ *  change more than the confirmation listed for it (`scope`); a failed read is a failed attempt, classified like a
+ *  failed write. `stop`: cancelled or the link changed during the read, so nothing is written (the read may belong to
+ *  another connection). */
+export async function attemptAgain(address: number, change: ParamChange | ((read: Parameters) => ParamChange), seriesUnlocked: boolean, o: {
   read: (address: number) => Promise<Parameters>; send: (plan: TargetPlan) => Promise<Outcome>; stop: () => boolean;
   confirmed?: (read: Parameters) => void;
+  /** the changes confirmed for this pack */
+  scope?: Change[];
 }): Promise<Outcome> {
   let read: Parameters;
   try { read = await o.read(address); } catch (e) {
@@ -80,8 +84,9 @@ export async function attemptAgain(address: number, change: ParamChange, seriesU
     return f.kind === "unreached" ? { kind: "unread", error: typeof e === "string" ? e : String(e), fresh: true } : f;
   }
   if (o.stop()) return { kind: "cancelled" };
-  const plan = planTarget(change, address, rawsOf(read), read.function_switches, seriesUnlocked);
+  const plan = planTarget(typeof change === "function" ? change(read) : change, address, rawsOf(read), read.function_switches, seriesUnlocked);
   if (plan.blockers.length) return { kind: "skipped", why: "blocked", blockers: plan.blockers };
+  if (o.scope && scopeGrew(o.scope, plan.changes)) return { kind: "skipped", why: "grown" };
   if (!plan.changes.length) { o.confirmed?.(read); return { kind: "written", byRead: true }; }
   return o.send(plan);
 }

@@ -8,7 +8,7 @@ import { G0, accessHint } from "../access";
 import { chargeLine, writeError, belowSocProtection, blockingAlarms, chargeFree, commandedOff, cutoffOutcome, dischargeFree, energyText, errorText, heaterOn, lockState, noAnswer, offCutoffText, offExpect, offKind, offOutcome, offReasons, remainingAllowed, remainingRaw, learnedFullAllowed, learnedFullRaw, socOf, cutoffError, shownOff, switchUnclear, relockable, relockAsk, type RestartResult } from "../control";
 import { helpTitle } from "../help";
 import { masterBroadcast } from "../power";
-import { capacityResets } from "../paramWrite";
+import { capacityResets, RATED_INDEX } from "../paramWrite";
 import { CUTOFF_BIT, getProfile, inverseG0, positivePatch } from "../profile";
 import { cn } from "../lib/utils";
 import { useCurrent } from "./Calibration";
@@ -38,7 +38,7 @@ const RS485_ONLY = ["force-heater", "set-remaining", "set-learned-full", "clear-
 
 /** „Steuern“: restart, on/off, heater, remaining capacity and clearing history and counters of the chosen pack; over the
  *  CAN socket (`mode` "power") only restart and on/off of a pack with the power and clock service. */
-export function PackControlSection({ address, usable, mode = "full", offers = () => true, powerLocked = null, cutoff = false, positive = false, group0, locked, onBusy, onChanged, p79: p79Shown, rated, linkKey, readCaps }: {
+export function PackControlSection({ address, usable, mode = "full", offers = () => true, powerLocked = null, cutoff = false, positive = false, group0, locked, onBusy, onChanged, p79: p79Shown, rated: ratedShown, linkKey, readCaps }: {
   address: number | null; usable: boolean; locked?: boolean; onBusy?: (busy: boolean) => void;
   /** the read-capability mask as this connection knows it (EXT05): the restart dialog shows the stored state */
   readCaps?: number | null;
@@ -55,10 +55,10 @@ export function PackControlSection({ address, usable, mode = "full", offers = ()
   group0?: number;
   /** after a restart, and after ein/aus where the pack may store a cutoff: the pack's parameters column (if shown) is read again */
   onChanged?: (address: number) => void;
-  /** P79 (SOC protection, %) from the pack's read or stored column; null: read once when the field is used */
+  /** P79 (SOC protection, %) from the pack's read on this connection; null: read once when the field is used */
   p79?: number | null;
-  /** P58 (rated capacity, Ah) from the pack's read or stored column: a later parameter write puts the learned full
-   *  capacity back to it when the two differ by 10 Ah or more */
+  /** P58 (rated capacity, Ah) from the pack's read on this connection: a later parameter write puts the learned full
+   *  capacity back to it when the two differ by 10 Ah or more; null: read once when the field is used */
   rated?: number | null;
   /** installation and connection: results of an action begun on another one are dropped */
   linkKey: string;
@@ -68,6 +68,7 @@ export function PackControlSection({ address, usable, mode = "full", offers = ()
   const [open, setOpen] = useState(false);
   const [live, setLive] = useState<PackLive | { error: string } | null>(null);
   const [p79Read, setP79] = useState<number | null>(null);
+  const [ratedRead, setRated] = useState<number | null>(null);
   const [busy, setBusy] = useState<Action | null>(null);
   const [note, setNote] = useState<Note>(null);
   // where the result line shows: under the control that started the action
@@ -114,7 +115,7 @@ export function PackControlSection({ address, usable, mode = "full", offers = ()
     try {
       const p = await api.parameters(a);
       if (ticket !== request47.current || !same(a, lk)) return undefined;
-      setP79(p.parameters[P79]?.value ?? null);
+      setP79(p.parameters[P79]?.value ?? null); setRated(p.parameters[RATED_INDEX]?.value ?? null);
       const f = { address: a, link: lk, g0: p.function_switches[0], patch: p.patch ?? null };
       setFresh47(f);
       return f;
@@ -124,7 +125,7 @@ export function PackControlSection({ address, usable, mode = "full", offers = ()
     }
   };
   useEffect(() => {
-    setLive(null); setNote(null); setAh(""); setFullText(""); setP79(null); setAsk(null); setFresh47(null); p79Asked.current.clear();
+    setLive(null); setNote(null); setAh(""); setFullText(""); setP79(null); setRated(null); setAsk(null); setFresh47(null); p79Asked.current.clear();
     if (!open || !usable || address === null) return;
     void reload(address);
   }, [open, usable, address, linkKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -137,15 +138,17 @@ export function PackControlSection({ address, usable, mode = "full", offers = ()
     void read47(address, linkKey);
     return () => { request47.current += 1; };
   }, [open, usable, address, linkKey, cutoff, group0]); // eslint-disable-line react-hooks/exhaustive-deps
-  // P79 only when no column shows it and the field is used: one 0x47 per pack; a pack that does not answer gets the
-  // general hint
+  // P79 and P58 only when no column of this connection shows them and a field is used: one 0x47 per pack; a pack that
+  // does not answer gets the general hint
   const p79 = p79Shown ?? p79Read;
+  const rated = ratedShown ?? ratedRead;
+  const wants = (ah.trim() !== "" && offers("set-remaining") && p79 === null) || (fullText.trim() !== "" && offers("set-learned-full") && (rated === null || p79 === null));
   useEffect(() => {
-    if (!open || !usable || !offers("set-remaining") || address === null || p79 !== null || !ah.trim() || p79Asked.current.has(address)) return;
+    if (!open || !usable || address === null || !wants || p79Asked.current.has(address)) return;
     p79Asked.current.add(address);
     const a = address, lk = linkNow.current;
-    api.parameters(a).then((p) => { if (same(a, lk)) setP79(p.parameters[P79]?.value ?? null); }, () => {});
-  }, [open, usable, mode, address, ah, p79]); // eslint-disable-line react-hooks/exhaustive-deps
+    api.parameters(a).then((p) => { if (same(a, lk)) { setP79(p.parameters[P79]?.value ?? null); setRated(p.parameters[RATED_INDEX]?.value ?? null); } }, () => {});
+  }, [open, usable, mode, address, wants]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!usable || address === null) return null;
   const can = mode === "power";
 

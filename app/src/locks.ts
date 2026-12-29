@@ -74,6 +74,12 @@ export type UiAction =
   | "params.restore"
   /** read one pack again (e.g. after its lock bit changed) */
   | "params.reread"
+  /** the multi-write picker's „Ziel jetzt lesen“: one unread target, while the edit of another pack stays open */
+  | "params.readTarget"
+  /** the CCL step's input field: only with an installation (view-only shows the value read-only) */
+  | "ccl.edit"
+  /** Hard-Stop's switch: shown with an installation; view-only shows the state only */
+  | "hs.switch"
   /** one of the single-pack sections (clock, CAN protocol, Hard-Stop, serials, name, calibration, control, marker,
    *  diagnosis reads): `section` names it */
   | "params.section"
@@ -415,6 +421,12 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "params.reread":
       if (f.reading) return lock("lock.reading");
       return paramsWrite(f) ? lock("lock.writeRunning") : show();
+    // an open edit does not hold it: the target is another pack, the draft stays (the backend compares fresh before
+    // every write anyway)
+    case "params.readTarget":
+      if (!f.canReadParams) return lock("lock.notConnected");
+      if (f.reading) return lock("lock.reading");
+      return paramsWrite(f) || f.writes?.ctl ? lock("lock.writeRunning") : show();
     case "params.section":
       if (f.section === undefined) return otherWrite(f) ? lock("lock.writeRunning") : show();
       if (otherWrite(f, f.section)) return lock("lock.writeRunning");
@@ -551,6 +563,13 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "ccl.feed":
       return f.source === "mqtt" && f.offered && !f.demo ? show() : hide;
     case "ccl.read":
+      if (f.busy) return lock("lock.busy");
+      return f.held ? lock("lock.writeRunning") : show();
+    case "ccl.edit":
+      if (!f.chosen) return hide;
+      return f.busy ? lock("lock.busy") : show();
+    case "hs.switch":
+      if (!f.chosen) return hide;
       if (f.busy) return lock("lock.busy");
       return f.held ? lock("lock.writeRunning") : show();
     case "ccl.save":
