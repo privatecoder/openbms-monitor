@@ -362,6 +362,28 @@ struct LinkTiming {
     classes: Vec<openbms_transport::timing::ClassView>,
 }
 
+/// The link the backend holds now: its generation and source (None: no link). A failed manual reconnect asks this, so a
+/// broker feed that kept running is not shown as disconnected (the MQTT source holds no monitor connection).
+#[derive(Serialize)]
+struct LinkState {
+    gen: u64,
+    source: SourceKind,
+}
+
+#[tauri::command]
+fn link_state(state: State<'_, AppState>) -> Option<LinkState> {
+    let source = state.source.lock().ok().and_then(|s| *s)?;
+    Some(LinkState { gen: link_now(&state).gen, source })
+}
+
+/// A step the UI began for connection `gen` (a search, the polling after it): refused once another one is current.
+fn same_link(state: &AppState, gen: Option<u64>) -> Result<(), String> {
+    match gen {
+        Some(g) if link_now(state).gen != g => Err(LINK_CHANGED.into()),
+        _ => Ok(()),
+    }
+}
+
 #[tauri::command]
 fn link_timing(state: State<'_, AppState>) -> Option<LinkTiming> {
     let gen = link_now(&state).gen;
@@ -413,6 +435,8 @@ struct Connected {
     gen: u64,
     /// the first pack address that answered the check (Modbus answer of the master on the CAN socket: 0)
     answered: u8,
+    /// the check was answered by the master's system values (CAN socket), not by a pack at `answered`
+    system: bool,
     /// the firmware profile read on this endpoint (`profile.rs`); the UI configures itself from it
     profile: profile::ProfileView,
     source: SourceKind,
@@ -420,12 +444,12 @@ struct Connected {
 
 /// Ask once whether anything answers: on the CAN socket the master's Modbus values first, then 0x51 of 0..=15
 /// (the addresses to be polled first), stop at the first answer. Read-only.
-fn check_link(conn: &mut Connection, bus: Bus, first: &[u8], cancel: &AtomicBool) -> Result<u8, openbms_transport::Probe> {
+fn check_link(conn: &mut Connection, bus: Bus, first: &[u8], cancel: &AtomicBool) -> Result<(u8, bool), openbms_transport::Probe> {
     if bus == Bus::CanSocketBus && conn.system_values().is_ok() {
-        return Ok(0);
+        return Ok((0, true));
     }
     let p = conn.probe(openbms_transport::probe_order(first).into_iter().take_while(|_| !cancel.load(Ordering::SeqCst)));
-    p.answered.ok_or(p)
+    p.answered.map(|a| (a, false)).ok_or(p)
 }
 
 /// The error of a connect whose check found no pack: JSON, so the UI can explain it.
@@ -498,7 +522,7 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     if state.connect_cancel.swap(false, Ordering::SeqCst) {
         return Err(CONNECT_CANCELLED.into());
     }
-    let answered = checked.map_err(|p| no_answer_error(&p))?;
+    let (answered, system) = checked.map_err(|p| no_answer_error(&p))?;
     // the firmware profile on exactly this endpoint, while the port is ours alone (CAN socket: 0x64; RS485-1/2 has none)
     let read = (bus == Bus::CanSocketBus).then(|| profile::detect(&mut conn));
     let found = profile::of(&key, bus, read);
@@ -543,7 +567,7 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
         return Err(CONNECT_CANCELLED.into());
     }
     *state.source.lock().map_err(|e| e.to_string())? = Some(SourceKind::Bus);
-    Ok(Connected { linked, answered, gen, profile: profile::view(gen, &found), source: SourceKind::Bus })
+    Ok(Connected { linked, answered, system, gen, profile: profile::view(gen, &found), source: SourceKind::Bus })
 }
 
 /// What answered at the other bus's baud rate on a USB port whose connect check found nothing.
@@ -582,7 +606,7 @@ async fn probe_other_bus(state: State<'_, AppState>, path: String, bus: BusArg, 
         return Err(CONNECT_CANCELLED.into());
     }
     Ok(match checked {
-        Ok(a) => OtherBus { answered: Some(a), noise: false, intra: false, busy: false, pack_at_9600: other == Bus::CanSocketBus && conn.answers_parameters(a) },
+        Ok((a, _)) => OtherBus { answered: Some(a), noise: false, intra: false, busy: false, pack_at_9600: other == Bus::CanSocketBus && conn.answers_parameters(a) },
         Err(p) if p.refused.is_some() => return Err(no_answer_error(&p)),
         Err(p) => OtherBus { answered: None, noise: p.noise, intra: p.intra, busy: p.busy, pack_at_9600: false },
     })
@@ -647,7 +671,8 @@ async fn disconnect(state: State<'_, AppState>, lost: Option<bool>) -> Result<()
 }
 
 #[tauri::command]
-async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting: Option<bool>) -> Result<Vec<(u8, DeviceInfo)>, String> {
+async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting: Option<bool>, gen: Option<u64>) -> Result<Vec<(u8, DeviceInfo)>, String> {
+    same_link(&state, gen)?;
     // without addresses every DIP address 0..=15 is asked; with a fixed pack count only those
     let addresses = addresses.unwrap_or_else(|| openbms_proto::address::DIP.collect());
     // only the search of a connect stops on its „Abbrechen“ (not e.g. the calibration's device query)
@@ -663,6 +688,8 @@ async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting
         // a bus that never got quiet fails the whole query: an address not asked is no missing pack
         found.extend(with_conn(&state.conn, &state.flashing, |c| c.scan([a]))?);
     }
+    // a search of connection `gen` that ended on another one is not that connection's answer
+    same_link(&state, gen)?;
     Ok(found)
 }
 
@@ -823,10 +850,11 @@ pub(crate) fn can_master_check(state: &AppState, gen: u64, inst: &str, battery: 
 
 /// Poll the given packs in a loop and emit "pack" (and on the CAN socket bus "system") events.
 #[tauri::command]
-fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, interval_ms: u64) -> Result<(), String> {
+fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, interval_ms: u64, gen: Option<u64>) -> Result<(), String> {
     if state.flashing.load(Ordering::SeqCst) {
         return Err(FLASHING.into());
     }
+    same_link(&state, gen)?;
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
     let running = Arc::new(AtomicBool::new(true));
     {
@@ -1330,7 +1358,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![diagnosis::pack_diagnosis, diagnosis::pack_image_flags, diagnosis::pack_calibration, diagnosis::pack_soc_store, diagnosis::firmware_soc_store, ccl::ccl_step_read, ccl::ccl_step_write, list_ports, connect, connect_cancel, probe_other_bus, disconnect, scan, system_once, telemetry, serial_numbers, start_polling, stop_polling, set_poll_pairs, load_user_cells, save_user_cells, history_status, history_settings, history_sites, history_series, health_report, balancer_timeline, cell_analysis, history_export, history_import, history_dirs, storage::storage_overview, storage::storage_clear, storage::storage_delete_backups, storage::storage_empty, storage::storage_empty_retry, storage::storage_empty_drop, reveal_history, app_info, open_link, updater::update_check, updater::update_install, parameters, save_parameters, reveal_parameters, bms_memory::bms_clock, bms_memory::set_bms_clock, bms_memory::pack_live, bms_memory::pack_full_capacity, bms_memory::bms_calibrate, bms_memory::set_can_protocol, bms_memory::write_parameters, bms_memory::param_history, bms_memory::set_serial, bms_memory::write_name, uart1_id::bank_mark_gone, bms_memory::bms_history, bms_memory::bms_history_cancel, bms_memory::bms_archive_packs, bms_memory::bms_archive, bms_memory::save_bms_history, bank::bank_confirm, bank::bank_reads_done, control::pack_restart, control::pack_on_off, control::pack_heater, control::pack_clear_history, control::pack_set_remaining, control::pack_set_learned_full, marker::marker_read, marker::marker_set, firmware::firmware_check_image, bench::bench_scan, firmware::firmware_start, firmware::firmware_series_begin, firmware::firmware_series_end, firmware::firmware_series_end_idle, firmware::firmware_recovery_probe, firmware::firmware_recovery_start, firmware::firmware_group0, firmware::firmware_recheck, firmware::reveal_firmware_logs, maint::maint_installations, maint::maint_installations_of, maint::maint_save_installation, maint::maint_create_installation, installations::installations_migrate, installations::installation_settings, installations::set_installation_setting, installations::installation_packs_init, installations::set_installation_cell_types, installations::installation_overview, installations::installation_merge, installations::installation_archive, installations::installation_rename, installations::installation_delete, installations::installation_snapshots, installations::logs_unassigned, installations::installation_export, installations::installation_import_inspect, installations::installation_import_apply, installations::installation_imports_open, installations::installation_import_discard, installations::installation_import_abandon, maint::maint_adopt_master_serial, maint::maint_alerts, maint::maint_clear_pending, maint::maint_discard_latent_marker, maint::maint_live, maint::maint_scan_packs, maint::maint_scan_cancel, maint::maint_halt, maint::maint_release, maint::maint_expected_slaves, profile::firmware_profile, profile::firmware_profile_check, profile::hard_stops, profile::pack_probe, profile::pack_probes, profile::access_view, profile::patch_proof_confirm, profile::patch_proof_revoke, capture::capture_start, capture::capture_stop, capture::capture_clear, capture::capture_status, link_timing, capture::capture_export, notifications::notify_texts, notifications::notify_test, notifications::notify_status, wiring::set_wiring, mqtt_source::connect_mqtt, mqtt_source::load_mqtt_settings, mqtt_source::save_mqtt_settings])
+        .invoke_handler(tauri::generate_handler![diagnosis::pack_diagnosis, diagnosis::pack_image_flags, diagnosis::pack_calibration, diagnosis::pack_soc_store, diagnosis::firmware_soc_store, ccl::ccl_step_read, ccl::ccl_step_write, list_ports, connect, connect_cancel, probe_other_bus, disconnect, scan, system_once, telemetry, serial_numbers, start_polling, stop_polling, set_poll_pairs, load_user_cells, save_user_cells, history_status, history_settings, history_sites, history_series, health_report, balancer_timeline, cell_analysis, history_export, history_import, history_dirs, storage::storage_overview, storage::storage_clear, storage::storage_delete_backups, storage::storage_empty, storage::storage_empty_retry, storage::storage_empty_drop, reveal_history, app_info, open_link, updater::update_check, updater::update_install, parameters, save_parameters, reveal_parameters, bms_memory::bms_clock, bms_memory::set_bms_clock, bms_memory::pack_live, bms_memory::pack_full_capacity, bms_memory::bms_calibrate, bms_memory::set_can_protocol, bms_memory::write_parameters, bms_memory::param_history, bms_memory::set_serial, bms_memory::write_name, uart1_id::bank_mark_gone, bms_memory::bms_history, bms_memory::bms_history_cancel, bms_memory::bms_archive_packs, bms_memory::bms_archive, bms_memory::save_bms_history, bank::bank_confirm, bank::bank_reads_done, control::pack_restart, control::pack_on_off, control::pack_heater, control::pack_clear_history, control::pack_set_remaining, control::pack_set_learned_full, marker::marker_read, marker::marker_set, firmware::firmware_check_image, bench::bench_scan, firmware::firmware_start, firmware::firmware_series_begin, firmware::firmware_series_end, firmware::firmware_series_end_idle, firmware::firmware_recovery_probe, firmware::firmware_recovery_start, firmware::firmware_group0, firmware::firmware_recheck, firmware::firmware_post_end, firmware::reveal_firmware_logs, maint::maint_installations, maint::maint_installations_of, maint::maint_save_installation, maint::maint_create_installation, installations::installations_migrate, installations::installation_settings, installations::set_installation_setting, installations::installation_packs_init, installations::set_installation_cell_types, installations::installation_overview, installations::installation_merge, installations::installation_archive, installations::installation_rename, installations::installation_delete, installations::installation_snapshots, installations::logs_unassigned, installations::installation_export, installations::installation_import_inspect, installations::installation_import_apply, installations::installation_imports_open, installations::installation_import_discard, installations::installation_import_abandon, maint::maint_adopt_master_serial, maint::maint_alerts, maint::maint_clear_pending, maint::maint_discard_latent_marker, maint::maint_live, maint::maint_scan_packs, maint::maint_scan_cancel, maint::maint_halt, maint::maint_release, maint::maint_expected_slaves, profile::firmware_profile, profile::firmware_profile_check, profile::hard_stops, profile::pack_probe, profile::pack_probes, profile::access_view, profile::patch_proof_confirm, profile::patch_proof_revoke, capture::capture_start, capture::capture_stop, capture::capture_clear, capture::capture_status, link_timing, link_state, capture::capture_export, notifications::notify_texts, notifications::notify_test, notifications::notify_status, wiring::set_wiring, mqtt_source::connect_mqtt, mqtt_source::load_mqtt_settings, mqtt_source::save_mqtt_settings])
         .build(tauri::generate_context!())
         .expect("error while running OpenBMS Monitor")
         .run(|app, event| {

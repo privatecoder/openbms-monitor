@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { actLocked, decideUi } from "../locks";
+import { actLocked, decideUi, lockProps } from "../locks";
 import { useTranslation } from "react-i18next";
 import { Clock } from "lucide-react";
 import { api, isDemo, linkNow, type BmsTime, type Bus } from "../api";
@@ -85,6 +85,7 @@ export function ClockLine({ connected, bus, packs, address, locked, onBusy, inst
   // „Alle Packs stellen“: every pack the catalog lets set the clock over this channel (each lock is read fresh before its
   // command); offered as soon as one qualifies, whichever pack is chosen
   const batch = clockTargets(packs, (a) => accessOf(a, null).write);
+  const all = decideUi("clock.setAll", { source: null, chosen: null, available: packs.length > 1 && batch.targets.length > 0, busy: !!busy, held: !!locked });
 
   // the label names exactly what a click sends: this second's local time and the zone it belongs to
   const pc = new Date(now);
@@ -151,12 +152,12 @@ export function ClockLine({ connected, bus, packs, address, locked, onBusy, inst
       )}
       {decideUi("pack.section", { source: null, chosen: null, address, connected: usable, offered: access.write }).visible && (
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" disabled={actLocked(!!busy, !!locked)} onClick={setOne} className="tabular-nums">{label}</Button>
+          <Button size="sm" {...lockProps(decideUi("section.act", { source: null, chosen: null, busy: !!busy, held: !!locked }), t)} onClick={setOne} className="tabular-nums">{label}</Button>
         </div>
       )}
-      {packs.length > 1 && batch.targets.length > 0 && (
+      {all.visible && (
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="ghost" disabled={actLocked(!!busy, !!locked)} onClick={setAll}>{t("clock.setAll")}</Button>
+          <Button size="sm" variant="ghost" {...lockProps(all, t)} onClick={setAll}>{t("clock.setAll")}</Button>
           <span className="text-muted">{t("clock.setAllPreview", { list: batch.targets.map(no).join(", ") })}
             {batch.skipped.length > 0 && ` ${t("clock.setAllSkipped", { list: batch.skipped.map(no).join(", ") })}`}</span>
         </div>

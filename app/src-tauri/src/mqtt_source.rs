@@ -620,7 +620,7 @@ pub async fn connect_mqtt(app: AppHandle, state: State<'_, AppState>, settings: 
     let profile = profile::of(&key, Bus::CanSocketBus, None);
     let thread_app = app.clone();
     std::thread::spawn(move || run(thread_app, client, conn, feeder, stop_flag, gen, installation));
-    Ok(Connected { linked: false, answered: 0, gen, profile: profile::view(gen, &profile), source: SourceKind::Mqtt })
+    Ok(Connected { linked: false, answered: 0, system: false, gen, profile: profile::view(gen, &profile), source: SourceKind::Mqtt })
 }
 
 /// The receive loop: each message through `Feeder::handle`, its effects applied here. Ends on stop, on a new link

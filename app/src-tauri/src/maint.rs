@@ -740,12 +740,18 @@ pub fn live_port(port: &str, main: Option<&(String, Bus)>, take: bool) -> Option
     (!take && must_stop_monitor(main, &key)).then_some("monitor")
 }
 
+/// The user's „Monitoring anhalten und Bus prüfen“ counts only for the monitor it was given for: the connection
+/// generation the panel saw (`take`) must still be the current one, a reconnect since then is never stopped.
+pub fn take_counts(take: Option<u64>, gen: u64) -> bool {
+    take == Some(gen)
+}
+
 /// The panel's live status (every 2 s while it is open): a short listen on the pack bus (sends nothing) and,
 /// with a CAN socket endpoint, the master read. Refused (busy) while a flash or another operation runs. A monitor on
 /// this adapter or on the pack bus is never stopped by the loop: only `take` (the user's „Monitoring anhalten und Bus
-/// prüfen“) stops it.
+/// prüfen“, with the generation of the monitor it was given for) stops it.
 #[tauri::command]
-pub async fn maint_live(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, port: String, take: Option<bool>) -> Result<LiveStatus, MaintError> {
+pub async fn maint_live(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, port: String, take: Option<u64>) -> Result<LiveStatus, MaintError> {
     if state.flashing.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(MaintError::Busy);
     }
@@ -753,7 +759,8 @@ pub async fn maint_live(app: AppHandle, state: State<'_, AppState>, installation
     let _a = begin_action(&state, "live");
     let inst = installation.as_deref().map(|id| self::installation(&state, id)).transpose()?;
     let main = state.main.lock().map_err(|e| store_err(e.to_string()))?.clone();
-    let (bus, polled, bus_error) = if let Some(held) = live_port(&port, main.as_ref(), take.unwrap_or(false)) {
+    let take = take_counts(take, crate::link_now(&state).gen);
+    let (bus, polled, bus_error) = if let Some(held) = live_port(&port, main.as_ref(), take) {
         (held, vec![], None)
     } else {
         match open_pack_for(&state, &app, &port) {
@@ -837,6 +844,8 @@ pub fn scan_addresses(cancel: &std::sync::atomic::AtomicBool) -> impl Iterator<I
 /// One `0x51` scan of addresses 0–15 on the pack bus (when the bus became quiet, or the re-scan button); „Abbrechen“
 /// (`maint_scan_cancel`) stops it before the next address and the packs found so far are listed. A pending pack that
 /// answers with the String 2 stored in its record is cleared; with an installation selected the master's serial number is compared.
+/// A monitor that holds the port is never stopped by a search: refused "monitor" (checked under the reservation, so a
+/// reconnect between the live status and this search keeps running).
 #[tauri::command]
 pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, installation: Option<String>, port: String) -> Result<PackScan, MaintError> {
     let key = pack_key(&port)?;
@@ -852,6 +861,10 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
         return Ok(PackScan { packs: vec![], bank: BankView { state: "none", serial: None }, cleared: vec![], cancelled: true, identities: vec![], no_serial: vec![], series_scan: None, serials: vec![] });
     }
     let inst = installation.as_deref().map(|id| self::installation(&state, id)).transpose()?;
+    let main = state.main.lock().map_err(|e| store_err(e.to_string()))?.clone();
+    if must_stop_monitor(main.as_ref(), &key) {
+        return Err(refused("monitor"));
+    }
     let mut link = open_pack_for(&state, &app, &key)?;
     // RS485-1/2 has no bus quiet to wait for; an error here is the link's
     let packs = link.scan(scan_addresses(&state.scan_cancel)).map_err(|e| MaintError::Connection { message: e.to_string() })?;
@@ -1656,6 +1669,10 @@ mod tests {
         // a monitor on another adapter at the CAN socket stays and the panel listens
         assert_eq!(live_port("serial:/dev/a", Some(&can), false), None);
         assert_eq!(live_port("serial:/dev/a", None, false), None);
+        // the consent counts for the monitor it was given for, never for one connected since
+        assert!(take_counts(Some(4), 4));
+        assert!(!take_counts(Some(4), 5));
+        assert!(!take_counts(None, 4));
     }
 
     #[test]

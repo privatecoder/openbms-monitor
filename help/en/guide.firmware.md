@@ -25,7 +25,7 @@ The guide gives the order, the decision and the expected result; conditions and 
    - **Several packs as a series**
      1. Tick the packs (or “All”; with C′ untick the master again), then “Flash selected”. Check the targets, type the text shown and “Start series”. Expected: the slaves by address first, the master last.
 9. Read the result: green “Update complete” only once everything was checked; otherwise the app names the open check. A series shows “Flashed · stopped · not flashed” at its end and one line per pack. If something stops, go on with the last step. → [Firmware update](#topic.firmware)
-10. Post-flash check while the bus is still quiet: below the result every address stands with its result. “Read all” compares version, name, serial number, identity and parameters with the state before the flash. Expected: no address “changed” or “open”; an open bootloader record is settled first. → [Firmware update](#topic.firmware)
+10. Post-flash check while the bus is still quiet: below the result every address stands with its result. “Read all” checks each address's identity and version against its image again and compares serial number, parameters and charge with the state before its flash. “Verified” only once everything is checked and the proof is stored. Expected: no address “changed” or “open”; an open bootloader record is settled first. → [Firmware update](#topic.firmware)
 11. Give the bus back to the master, only in the case from above (with C either C or C′): → [Maintenance on the RS485-1/2 bus](#topic.maintenance)
     - **A**
       1. Nothing to do.
@@ -38,7 +38,7 @@ The guide gives the order, the decision and the expected result; conditions and 
       2. Under “Done” tick “DIP 5–8 of the master are OFF” and press “Release master” while the patched firmware still runs. Expected: “Marker ended. The master works without slaves”, bus quiet; only then “Check & flash” at the master becomes free.
       3. Flash the master as above.
       4. Set DIP 5–8 of the master back. Expected: “Master polls N slaves”.
-12. In the post-flash check “Connect again”. Expected: “All packs answer”; otherwise it names the missing ones, which are read again per address. Then check clock, ways and hard stop under Parameters. → [Firmware update](#topic.firmware)
+12. In the post-flash check “Connect again”: it names installation, port and pack selection; a port other than at the last connect is confirmed first. Expected: “All packs answer”; otherwise it names the missing ones. Clock, access ways, hard stop and CCL step are not checked by it: check them under Parameters. While recording, it shows the first new row. → [Firmware update](#topic.firmware)
 13. Only if something stops, the case that fits:
     - **Series stopped**
       1. Read the stopped pack's line: it names the reason; packs not reached read “not flashed”. Repeat nothing blindly. → [Maintenance on the RS485-1/2 bus](#topic.maintenance)

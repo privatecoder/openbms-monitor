@@ -113,8 +113,11 @@ describe("flash result", () => {
     }
     expect(flashOutcome({ ...base, comparison: cmp("differs") }, image)).toEqual({ kind: "differs", why: "differs" });
     expect(flashOutcome({ ...base, after: info("16.04") }, image)).toEqual({ kind: "differs", why: "version" });
-    // a recovery has no comparison: never green
-    expect(transferSummary({ ...base, comparison: null, recovery: true, recovered_at: 3 }, image, null, tr("de")).tone).toBe("warn");
+    // the bench and a recovery never point to the post-flash check, which only the pack bus panel has
+    expect(transferSummary({ ...base, comparison: null }, image, null, tr("de"), "bench").detail).toBe(tr("de")("fw.outcome.nextBench"));
+    // a recovery has no comparison: never green, and its next step promises none
+    const rec = transferSummary({ ...base, comparison: null, recovery: true, recovered_at: 3 }, image, null, tr("de"), "recovery");
+    expect(rec).toMatchObject({ tone: "warn", detail: tr("de")("fw.outcome.nextRecovery") });
     expect(flashOutcome({ ...base, comparison: null, recovery: true, recovered_at: null }, image)).toEqual({ kind: "unverified", why: "noAddress" });
     // an unknown image: verified as far as it goes, and says what was not
     const custom = { ...image, kind: "custom" as const, custom: true };

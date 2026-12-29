@@ -82,8 +82,16 @@ export function useLiveData() {
       return next;
     });
 
+  // packs joined to the running poll: added empty, the ones polled before keep their values
+  const addPacks = (found: [number, DeviceInfo | undefined][]) =>
+    setPacks((prev) => {
+      const next = { ...prev };
+      for (const [a, d] of found) if (!next[a]) next[a] = { address: a, device: d, telemetry: null, status: null, error: null, updated: 0, statusUpdated: 0, telemetryOk: false, statusOk: false };
+      return next;
+    });
+
   const setSerials = (address: number, serials: SerialNumbers) =>
     setPacks((prev) => (prev[address] ? { ...prev, [address]: { ...prev[address], serials } } : prev));
 
-  return { packs, system, setDevices, addDevices, setSerials, reset: () => { setPacks({}); setSystem(null); resetLivePairs(); } };
+  return { packs, system, setDevices, addDevices, addPacks, setSerials, reset: () => { setPacks({}); setSystem(null); resetLivePairs(); } };
 }

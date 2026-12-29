@@ -100,9 +100,12 @@ export function flashOutcome(done: DoneFacts, image: FirmwareImage | null): Flas
 }
 
 /** One headline for a completed transfer (`flashOutcome`): green only for what was verified, the open check and the
- *  next read otherwise. A contradictory identity wins even when the application restarted. */
-export function transferSummary(done: DoneFacts & Pick<FirmwareDone, "before">, image: FirmwareImage | null, checked: string | null, t: T): { tone: "ok" | "warn" | "alarm"; text: string; detail?: string } {
+ *  next read otherwise. A contradictory identity wins even when the application restarted. The next read is the
+ *  post-flash check only for the pack bus panel (`where` "bus"); on the bench a new search with version and serial
+ *  number, after a recovery the same without a before/after comparison. */
+export function transferSummary(done: DoneFacts & Pick<FirmwareDone, "before">, image: FirmwareImage | null, checked: string | null, t: T, where: "bus" | "bench" | "recovery" = "bus"): { tone: "ok" | "warn" | "alarm"; text: string; detail?: string } {
   const o = flashOutcome(done, image);
+  const next = t(where === "bus" ? "fw.outcome.next" : where === "bench" ? "fw.outcome.nextBench" : "fw.outcome.nextRecovery");
   const label = image ? imageLabel(image, t) : "?";
   switch (o.kind) {
     case "verified":
@@ -112,8 +115,8 @@ export function transferSummary(done: DoneFacts & Pick<FirmwareDone, "before">, 
       return { tone: "alarm", text: t("fw.mismatch", { image: label, v: done.mismatch ?? done.after?.firmware_version ?? "?" }) };
     case "unverified":
       if (o.why === "noAddress") return { tone: "warn", text: t("fw.rec.okUnchecked") };
-      if (o.why === "recovery") return { tone: "warn", text: t("fw.rec.okFound", { address: done.recovered_at, version: done.after?.firmware_version ?? "?" }), detail: t("fw.outcome.next") };
-      return { tone: "warn", text: t("fw.outcome.unverified", { why: t(`fw.outcome.why.${o.why}`) }), detail: t("fw.outcome.next") };
+      if (o.why === "recovery") return { tone: "warn", text: t("fw.rec.okFound", { address: done.recovered_at, version: done.after?.firmware_version ?? "?" }), detail: next };
+      return { tone: "warn", text: t("fw.outcome.unverified", { why: t(`fw.outcome.why.${o.why}`) }), detail: next };
     case "pending":
       return { tone: "alarm", text: t("fw.outcome.pending") };
     case "failed":

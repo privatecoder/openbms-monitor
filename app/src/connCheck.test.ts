@@ -136,15 +136,15 @@ describe("a fixed pack count", () => {
   it("keeps its fast path when its addresses answer, else searches", async () => {
     const { fixedFallback, fixedSearchedLine } = await import("./connCheck");
     const { default: i18n } = await import("./i18n");
-    // the connect check answered at 01, one pack set (address 00): search at once
-    expect(fixedFallback([0], 1, null)).toBe("search");
-    expect(fixedFallback([0, 1, 2], 1, null)).toBe("keep");
+    // before the device query the set is kept, whatever answered the connect check
+    expect(fixedFallback([0], null)).toBe("keep");
+    expect(fixedFallback([0, 1, 2], null)).toBe("keep");
     // the device query of the fixed addresses found none of them: search
-    expect(fixedFallback([0], 0, [])).toBe("search");
+    expect(fixedFallback([0], [])).toBe("search");
     // „Anzahl n“ incomplete: search (a pack may sit outside 0..n-1, e.g. addresses 1–12 with „Anzahl 12“)
-    expect(fixedFallback([0, 1], 0, [1])).toBe("search");
-    expect(fixedFallback(Array.from({ length: 12 }, (_, i) => i), 1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])).toBe("search");
-    expect(fixedFallback([0, 1], 0, [0, 1])).toBe("keep");
+    expect(fixedFallback([0, 1], [1])).toBe("search");
+    expect(fixedFallback(Array.from({ length: 12 }, (_, i) => i), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])).toBe("search");
+    expect(fixedFallback([0, 1], [0, 1])).toBe("keep");
     const de = i18n.getFixedT("de");
     expect(fixedSearchedLine([0], [1], de)).toBe("Keine Antwort an Adresse 00; gesucht: Pack 01 gefunden.");
     expect(fixedSearchedLine([0, 1, 2], [], de)).toBe("Keine Antwort an Adresse 00–02; gesucht: kein Pack gefunden.");
@@ -172,10 +172,20 @@ describe("which packs a connection polls", () => {
   it("a fixed address keeps its fast path, else searches", async () => {
     const { fixedFallback, fixedSearchedLine } = await import("./connCheck");
     const { default: i18n } = await import("./i18n");
-    expect(fixedFallback([1], 1, null)).toBe("keep");
-    expect(fixedFallback([1], 3, null)).toBe("search");
-    expect(fixedFallback([1], 1, [], "address")).toBe("search");
-    expect(fixedFallback([1], 1, [1], "address")).toBe("keep");
+    expect(fixedFallback([1], null)).toBe("keep");
+    expect(fixedFallback([1], [], "address")).toBe("search");
+    expect(fixedFallback([1], [1], "address")).toBe("keep");
+  });
+  it("a fixed slave never widens to the bank: the master's system answer is no outside pack, an outside answer only an offer", async () => {
+    const { fixedFallback, fixedOutside, extraFound, fixedSearchedLine } = await import("./connCheck");
+    // CAN socket, only slave 02: the master's system values answer the check as 00; 02 stays the only one polled
+    expect(fixedOutside([2], 0, true)).toBe(false);
+    expect(fixedFallback([2], null)).toBe("keep");
+    expect(fixedFallback([2], [2], "address")).toBe("keep");
+    // RS485-1/2, only 02 chosen, only 05 answers: 02 is polled, the search after the device query offers 05
+    expect(fixedOutside([2], 5, false)).toBe(true);
+    expect(fixedFallback([2], [], "address")).toBe("search");
+    expect(extraFound([2], [5])).toEqual([5]);
     expect(fixedSearchedLine([1], [3], i18n.getFixedT("de"))).toBe("Keine Antwort an Adresse 01; gesucht: Pack 03 gefunden.");
   });
   it("an installation's stored selection is read strictly, and shown as one line", async () => {
@@ -317,6 +327,21 @@ describe("when the sidebar reads the broker again", () => {
     expect(profileLoadNeeded({ inst: "a", rev: 0 }, "a", 1)).toBe(true);
     expect(profileLoadNeeded({ inst: "a", rev: 1 }, "b", 1)).toBe(true);
     expect(profileLoadNeeded({ inst: null, rev: 0 }, null, 0)).toBe(false);
+  });
+});
+
+describe("the post-flash check's reconnect plan", () => {
+  it("names a route other than the last connect, and nothing when it is the same or unknown", async () => {
+    const { planChanged } = await import("./connCheck");
+    const de = i18n.getFixedT("de");
+    const plan = { way: "bus" as const, kind: "serial" as const, target: "/dev/x", bus: "pack" as const, host: "" };
+    const last = { kind: "serial" as const, target: "/dev/x", bus: "pack" as const };
+    expect(planChanged(plan, last, "serial", de)).toBeNull();
+    expect(planChanged(plan, null, null, de)).toBeNull();
+    expect(planChanged({ ...plan, target: "/dev/y" }, last, "serial", de)).toContain("/dev/x");
+    expect(planChanged({ ...plan, bus: "can" }, last, "serial", de)).not.toBeNull();
+    expect(planChanged({ ...plan, way: "mqtt", host: "broker.local" }, last, "serial", de)).toContain("/dev/x");
+    expect(planChanged(plan, last, "mqtt", de)).not.toBeNull();
   });
 });
 

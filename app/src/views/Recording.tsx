@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { decideUi, lockProps, type UiFacts } from "../locks";
+import { decideUi, lockProps, type UiDecision, type UiFacts } from "../locks";
 import { useTranslation } from "react-i18next";
 import { ChartLine, FolderOpen, HardDrive } from "lucide-react";
 import { api, isDemo, type HistorySettings, type HistoryStatus, type NotifyStatus } from "../api";
@@ -49,8 +49,10 @@ export function RecDot({ active, className }: { active: boolean; className?: str
 }
 
 /** Sidebar entry: opens the recording settings and shows at a glance whether the app records. */
-export function RecordingEntry({ scope, packs, systemAvailable, connected, onOpenHistory, onOpenStorage }: {
-  scope: string | null; packs: number[]; systemAvailable: boolean; connected: boolean; onOpenHistory: () => void; onOpenStorage: () => void;
+export function RecordingEntry({ scope, packs, systemAvailable, connected, nav, onOpenHistory, onOpenStorage }: {
+  scope: string | null; packs: number[]; systemAvailable: boolean; connected: boolean;
+  /** the app's navigation decision: the links to History and storage say why they wait (a flash holds the port) */
+  nav?: UiDecision; onOpenHistory: () => void; onOpenStorage: () => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -65,15 +67,15 @@ export function RecordingEntry({ scope, packs, systemAvailable, connected, onOpe
         aria-label={`${t("rec.title")}: ${state}`} title={`${t("rec.title")}: ${state}`}>
         <RecDot active={!!s?.active} />{t("rec.title")}
       </Button>
-      <RecordingSheet open={open} onOpenChange={setOpen} rec={rec} scope={scope} packs={packs} systemAvailable={systemAvailable} connected={connected}
+      <RecordingSheet open={open} onOpenChange={setOpen} rec={rec} scope={scope} packs={packs} systemAvailable={systemAvailable} connected={connected} nav={nav}
         onOpenHistory={() => { setOpen(false); onOpenHistory(); }} onOpenStorage={() => { setOpen(false); onOpenStorage(); }} />
     </>
   );
 }
 
-function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable, connected, onOpenHistory, onOpenStorage }: {
+function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable, connected, nav, onOpenHistory, onOpenStorage }: {
   open: boolean; onOpenChange: (o: boolean) => void; rec: ReturnType<typeof useHistoryStatus>;
-  scope: string | null; packs: number[]; systemAvailable: boolean; connected: boolean; onOpenHistory: () => void; onOpenStorage: () => void;
+  scope: string | null; packs: number[]; systemAvailable: boolean; connected: boolean; nav?: UiDecision; onOpenHistory: () => void; onOpenStorage: () => void;
 }) {
   const { t } = useTranslation();
   const { groups } = useGroups(scope);
@@ -131,9 +133,9 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
             {s.error && <p className="mt-2 text-sm text-alarm">{t("rec.writeError", { err: s.error })}</p>}
             {err && <p className="mt-2 text-sm text-alarm">{err}</p>}
             <div className="mt-4 flex flex-wrap gap-2">
-              <Button variant="secondary" onClick={onOpenHistory}><ChartLine className="h-4 w-4" />{t("rec.openHistory")}</Button>
+              <Button variant="secondary" {...(nav ? lockProps(nav, t) : {})} onClick={onOpenHistory}><ChartLine className="h-4 w-4" />{t("rec.openHistory")}</Button>
               {decideUi("history.reveal", { source: null, chosen: null, demo: isDemo }).visible && <Button variant="ghost" onClick={() => api.revealHistory(s.path)}><FolderOpen className="h-4 w-4" />{t("rec.reveal")}</Button>}
-              <Button variant="ghost" onClick={onOpenStorage}><HardDrive className="h-4 w-4" />{t("rec.storage")}</Button>
+              <Button variant="ghost" {...(nav ? lockProps(nav, t) : {})} onClick={onOpenStorage}><HardDrive className="h-4 w-4" />{t("rec.storage")}</Button>
             </div>
             {opts.enabled && !connected && <p className="mt-2 text-sm text-muted">{t("rec.needConnection")}</p>}
             {opts.enabled && scope === null && !isDemo && <p className="mt-2 text-sm text-discharge">{t("rec.viewOnly")}</p>}

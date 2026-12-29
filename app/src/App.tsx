@@ -18,7 +18,7 @@ import { useLiveData } from "./store";
 import { packFresh } from "./freshness";
 import { useMaint } from "./maintStore";
 import { useWiringSync } from "./wiring";
-import { movePackSelections } from "./connCheck";
+import { movePackSelections, type ConnectPlan } from "./connCheck";
 import { reloadSettings } from "./installData";
 import { usePollPairsSync } from "./pairs";
 import { api, isDemo, type Bus } from "./api";
@@ -72,6 +72,8 @@ export default function App() {
   useEffect(() => { if (run.last) void maint.loadLists(); }, [run.last?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // „Wieder verbinden“ of the post-flash check: the sidebar connects once per request
   const [connectRequest, setConnectRequest] = useState(0);
+  // what the sidebar would connect now, for the post-flash check to show and decide alike
+  const [plan, setPlan] = useState<ConnectPlan | null>(null);
   const [boards, setBoards] = useState<BoardNotice[]>([]);
   // counts actions the user starts in the firmware view or the pack bus panel: the sidebar's wait for a busy port stops
   const [userActions, setUserActions] = useState(0);
@@ -129,6 +131,8 @@ export default function App() {
           view={view}
           setView={navigate}
           connectRequest={connectRequest}
+          onPlan={setPlan}
+          onPacksAdded={live.addPacks}
           onConnected={(found, b) => { live.setDevices(found); setBus(b); setConnected(true); setMonitor("connected"); setBoards([]); if (!isDemo) setPack(null); }}
           onDevices={live.addDevices}
           onSerials={live.setSerials}
@@ -147,7 +151,7 @@ export default function App() {
           {view === "firmware" && maintenance && !decideUi("view.busTools", { source, chosen: scope }).visible ? (
             noBms
           ) : view === "firmware" && maintenance ? (
-            <Firmware connected={connected} answering={answering} onParams={() => navigate("params")} maint={maint} onBack={() => navigate("dashboard")} onEditPorts={() => navigate("installations")} onUserAction={userAction} onReconnect={() => setConnectRequest((n) => n + 1)} />
+            <Firmware connected={connected} bus={bus} plan={plan} answering={answering} onParams={() => navigate("params")} maint={maint} onBack={() => navigate("dashboard")} onEditPorts={() => navigate("installations")} onUserAction={userAction} onReconnect={() => setConnectRequest((n) => n + 1)} />
           ) : view === "installations" ? (
             <Installations maint={maint} connected={connected}
               onParameters={(id) => { if (!mayNavigate()) return; showStoredParameters(); void maint.switchTo(id).then(() => { enableMaintenance(); navigate("params"); }); }} />
