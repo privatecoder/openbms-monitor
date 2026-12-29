@@ -118,6 +118,7 @@ fn the_worst_live_snapshot_fits_the_result_and_the_transport() {
     let policy = crate::policy::Policy { enabled: true, ..Default::default() };
     let v = crate::live::snapshot(&g, &policy, now);
     assert_eq!(v["packs"].as_array().unwrap().len(), 16);
-    let (bytes, _) = assert_fits("live_state", &v);
+    let (bytes, numbers) = assert_fits("live_state", &v);
+    eprintln!("live_state worst case: {bytes} bytes, {numbers} numbers");
     assert!(bytes <= crate::live::MAX_RESPONSE);
 }

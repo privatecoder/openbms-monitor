@@ -150,13 +150,83 @@ fn telemetry_values(t: &Telemetry) -> Value {
         "spread_mv": out::mv_f((max - min).is_finite().then_some((max - min) * 1000.0)),
         "cells_v": t.cell_voltages.iter().map(|v| f(*v, 3)).collect::<Vec<_>>(), "temps_c": t.cell_temperatures.iter().map(|v| f(*v, 1)).collect::<Vec<_>>(),
         "ambient_c": f(t.ambient_temperature, 1), "mosfet_c": f(t.power_temperature, 1),
+        "port_voltage_v": f(t.port_voltage, 3), "reported_current_a": f(t.current, 2),
+        "idle_current_ma": t.idle_current_ma, "current_offset_ma": t.current_offset_ma,
+        "energy_charged_kwh": out::f(t.energy_charged_kwh, 1), "energy_charged_saturated": t.energy_charged_kwh.map(saturated),
+        "energy_discharged_kwh": out::f(t.energy_discharged_kwh, 1), "energy_discharged_saturated": t.energy_discharged_kwh.map(saturated),
+    })
+}
+
+/// The firmware sends 650.0 kWh once the counter reaches 6500 kWh (`telemetry.rs`): such a reading is ambiguous.
+fn saturated(kwh: f64) -> bool {
+    (kwh - 650.0).abs() < 0.05
+}
+
+/// The operating state of a status (0x44 system status & 0x33) or the master's state word: one known bit, else unknown.
+fn operating_state(bits: u16) -> &'static str {
+    match bits & 0x33 {
+        0x01 => "discharging",
+        0x02 => "charging",
+        0x10 => "standby",
+        0x20 => "off",
+        _ => "unknown",
+    }
+}
+
+/// What a fresh status adds: operating state, switches, limits that are not normal (unknown codes apart), the event
+/// bytes as sent and the alarms with severity and help id.
+fn status_values(s: &openbms_proto::Status) -> Value {
+    use openbms_proto::status::LimitState;
+    let (mut active, mut unknown) = (vec![], vec![]);
+    let mut add = |field: &str, index: Option<usize>, l: &LimitState| {
+        let mut v = json!({ "field": field });
+        if let Some(i) = index {
+            v["index"] = json!(i + 1);
+        }
+        match l {
+            LimitState::Normal => {}
+            LimitState::BelowLimit | LimitState::AboveLimit => {
+                v["state"] = json!(if *l == LimitState::BelowLimit { "below" } else { "above" });
+                active.push(v);
+            }
+            LimitState::Other(code) => {
+                v["code"] = json!(code);
+                unknown.push(v);
+            }
+        }
+    };
+    s.cell_limits.iter().enumerate().for_each(|(i, l)| add("cell", Some(i), l));
+    s.cell_temperature_limits.iter().enumerate().for_each(|(i, l)| add("cell_temperature", Some(i), l));
+    add("ambient", None, &s.ambient_temperature_limit);
+    add("power", None, &s.power_temperature_limit);
+    add("current", None, &s.current_limit);
+    add("pack_voltage", None, &s.pack_voltage_limit);
+    // by severity, each key once: a known key is its own help id (16 packs with every bit set still fit)
+    let mut alarms = serde_json::Map::new();
+    for a in &s.alarms {
+        let sev = serde_json::to_value(a.severity).ok().and_then(|v| v.as_str().map(|s| crate::catalog::known(Some(s), crate::catalog::SEVERITIES))).unwrap_or("unknown");
+        let list = alarms.entry(sev).or_insert_with(|| json!([]));
+        if let Value::Array(l) = list {
+            l.push(json!(crate::catalog::alarm_key(&a.id)));
+        }
+    }
+    json!({
+        "operating_state": operating_state(u16::from(s.system_status)),
+        // wire bit 0 is the discharge MOSFET, bit 1 the charge MOSFET (the accessors), then limiter and heater
+        "switches": { "discharge_mosfet": s.discharge_mosfet_on(), "charge_mosfet": s.charge_mosfet_on(), "current_limiter": s.current_limiter_on(), "heater": s.heater_on() },
+        "limits": { "not_normal": active, "unknown": unknown },
+        "event_bytes": s.events,
+        "alarms": alarms,
     })
 }
 
 fn system_values(s: &SystemValues) -> Value {
     json!({ "current_a": f(s.current, 2), "soc_pct": s.soc, "voltage_v": f(s.voltage, 3), "ccl_a": f(s.charge_current_limit, 2), "dcl_a": f(s.discharge_current_limit, 2),
         "cvl_v": f(s.charge_voltage_limit, 3), "dvl_v": f(s.discharge_voltage_limit, 3), "charge_allowed": s.charge_allowed, "discharge_allowed": s.discharge_allowed,
-        "cell_max_v": f(s.highest_cell_voltage, 3), "cell_min_v": f(s.lowest_cell_voltage, 3), "temp_max_c": f(s.highest_cell_temperature, 1), "temp_min_c": f(s.lowest_cell_temperature, 1) })
+        "cell_max_v": f(s.highest_cell_voltage, 3), "cell_min_v": f(s.lowest_cell_voltage, 3), "temp_max_c": f(s.highest_cell_temperature, 1), "temp_min_c": f(s.lowest_cell_temperature, 1),
+        "state": operating_state(s.state), "alarm_words": [s.alarm_word_current_voltage, s.alarm_word_temperature_misc], "pack_communication_fault": s.pack_communication_fault,
+        "total_capacity_ah": s.total_capacity_ah,
+        "extreme_packs": { "cell_max_v": s.highest_cell_voltage_pack, "cell_min_v": s.lowest_cell_voltage_pack, "temp_max_c": s.highest_cell_temperature_pack, "temp_min_c": s.lowest_cell_temperature_pack } })
 }
 
 /// The snapshot as the endpoint sends it: sanitized and scoped. Under a restricted scope nothing is shown for „Nur ansehen“, an installation out of scope, or a bank that is
@@ -207,14 +277,21 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
             "telemetry_fresh": tf, "telemetry_age_s": p.telemetry.age_s(now), "status_fresh": sf, "status_age_s": p.status.age_s(now),
             "interval_s": p.interval.map(|i| out::f(Some(i.as_secs_f64()), 1)), "values": p.telemetry.value.as_ref().map(telemetry_values),
             "protection_state_known": sf });
-        if sf {
-            let alarms: Vec<&str> = p.status.value.as_ref().map(|s| s.alarms.iter().map(|x| crate::catalog::alarm_key(&x.id)).collect()).unwrap_or_default();
-            v["alarms"] = json!(alarms);
-            v["alarm_coverage"] = json!("known");
-            v["balancing_cells"] = out::cells_of(p.status.value.as_ref().map(|s| s.balancing as i64));
-        } else {
-            v["alarms"] = Value::Null;
-            v["alarm_coverage"] = json!("unknown");
+        match p.status.value.as_ref().filter(|_| sf) {
+            Some(s) => {
+                if let (Value::Object(o), Value::Object(add)) = (&mut v, status_values(s)) {
+                    o.extend(add);
+                }
+                v["alarm_coverage"] = json!("known");
+                v["status_coverage"] = json!("known");
+                v["balancing_cells"] = out::cells_of(Some(s.balancing as i64));
+            }
+            None => {
+                // missing or stale: nothing of the status, not even an old value
+                v["alarms"] = Value::Null;
+                v["alarm_coverage"] = json!("unknown");
+                v["status_coverage"] = json!("unknown");
+            }
         }
         if g.source_kind == Some("mqtt") {
             v["source_time"] = out::t_opt(p.source_time);
@@ -577,6 +654,75 @@ mod tests {
         assert!(visible(&shown, &all) && !visible(&shown, &only_a), "view-only received under a wider policy");
         let foreign = snapshot(&gen_with(Some("a"), Bank::Foreign), &all, now);
         assert!(visible(&foreign, &all) && !visible(&foreign, &only_a));
+    }
+
+    fn status(limits: Vec<openbms_proto::status::LimitState>, switches: u8) -> Status {
+        use openbms_proto::status::LimitState;
+        let events = [0, 0x02, 0, 0, 0, 0, 0, 0];
+        Status {
+            address: 1, cell_limits: limits, cell_temperature_limits: vec![LimitState::Normal], ambient_temperature_limit: LimitState::Normal, power_temperature_limit: LimitState::AboveLimit,
+            current_limit: LimitState::Normal, pack_voltage_limit: LimitState::Normal, events, switch_state: switches, balancing: 0b10, system_status: 0x02,
+            alarms: openbms_proto::status::active_alarms(&events),
+        }
+    }
+
+    #[test]
+    fn a_stale_status_with_fresh_telemetry_shows_no_status_fields() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let mut p = PackState::default();
+        p.status.attempt(t0, Some(status(vec![], 0x03)));
+        p.telemetry.attempt(t0 + Duration::from_secs(40), Some(telemetry(1.0)));
+        g.packs.insert(1, p);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_secs(40));
+        let pack = &s["packs"][0];
+        assert_eq!((pack["telemetry_fresh"].as_bool(), pack["status_fresh"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(pack["status_coverage"], "unknown");
+        for k in ["operating_state", "switches", "limits", "event_bytes", "balancing_cells"] {
+            assert!(pack.get(k).is_none(), "{k}");
+        }
+        assert_eq!(pack["alarms"], Value::Null);
+    }
+
+    #[test]
+    fn limits_switches_and_alarms_of_a_fresh_status() {
+        use openbms_proto::status::LimitState;
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let mut p = PackState::default();
+        p.telemetry.attempt(now, Some(telemetry(1.0)));
+        // the charge MOSFET (wire bit 1) off, discharge on; cell 2 above, cell 3 an unknown code
+        p.status.attempt(now, Some(status(vec![LimitState::Normal, LimitState::AboveLimit, LimitState::Other(0x07)], 0x01)));
+        g.packs.insert(1, p);
+        let pack = &snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["packs"][0];
+        assert_eq!(pack["status_coverage"], "known");
+        assert_eq!(pack["operating_state"], "charging");
+        assert_eq!(pack["switches"], json!({ "discharge_mosfet": true, "charge_mosfet": false, "current_limiter": false, "heater": false }));
+        assert_eq!(pack["limits"]["not_normal"], json!([{ "field": "cell", "index": 2, "state": "above" }, { "field": "power", "state": "above" }]));
+        assert_eq!(pack["limits"]["unknown"], json!([{ "field": "cell", "index": 3, "code": 7 }]), "apart from normal and from not-normal");
+        assert_eq!(pack["event_bytes"], json!([0, 2, 0, 0, 0, 0, 0, 0]));
+        let keys: Vec<&str> = pack["alarms"].as_object().unwrap().values().flat_map(|l| l.as_array().unwrap().iter().map(|k| k.as_str().unwrap())).collect();
+        assert_eq!(keys, vec!["alarm.ev2.b1"], "grouped by severity");
+        assert_eq!(pack["balancing_cells"], json!([2]));
+    }
+
+    #[test]
+    fn a_saturated_energy_counter_is_marked() {
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let mut t = telemetry(0.0);
+        t.energy_charged_kwh = Some(650.0);
+        t.energy_discharged_kwh = Some(123.4);
+        t.idle_current_ma = Some(-12);
+        let mut p = PackState::default();
+        p.telemetry.attempt(now, Some(t));
+        g.packs.insert(1, p);
+        let v = &snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["packs"][0]["values"];
+        assert_eq!((v["energy_charged_saturated"].as_bool(), v["energy_discharged_saturated"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(v["idle_current_ma"], -12);
+        assert_eq!(v["current_a"], -0.01, "the effective current while idle");
+        assert_eq!(v["reported_current_a"], 0.0, "the raw one");
+        assert_eq!(v["port_voltage_v"], 53.2);
     }
 
     #[test]
