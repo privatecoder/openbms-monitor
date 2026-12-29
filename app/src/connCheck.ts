@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import type { Bus, Installation, MqttSettings, OtherBus } from "./api";
+import type { Bus, Installation, LinkState, MqttSettings, OtherBus } from "./api";
 import { preselect, storedPort } from "./maint";
 import { DIP_MAX } from "./access";
 import { decode, kindOf } from "./errors";
@@ -270,29 +270,69 @@ export function lastWay(installation: string): Way | null {
   } catch { return null; }
 }
 
+/** After a failed reconnect: whether the backend still holds the connection the UI opened (`opened`: its
+ *  `LinkState.connection`, the generation it was set up with). An add-on restart moves the link generation but keeps
+ *  the connection, so a running feed stays shown; another connection, or none, does not. */
+export const sameConnection = (now: LinkState | null, opened: number): boolean => !!now && opened !== 0 && now.connection === opened;
+
+/** A broker route without its secret: what decides which feed (and so which bank) a connect reaches. */
+export interface MqttRoute { host: string; port: number; tls: boolean; base: string; user: string }
+export const mqttRoute = (s: MqttSettings): MqttRoute => ({ host: s.host.trim(), port: s.port, tls: s.tls, base: s.base.trim(), user: s.user });
+
+const mqttKey = (installation: string) => `conn.lastMqtt.${installation}`;
+/** The broker route this installation last connected with successfully (with an installation only, like `saveLastConn`). */
+export function saveLastMqtt(installation: string, r: MqttRoute) {
+  try { localStorage.setItem(mqttKey(installation), JSON.stringify(r)); } catch { /* storage full or off */ }
+}
+export function lastMqtt(installation: string): MqttRoute | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(mqttKey(installation)) ?? "null");
+    if (v && typeof v.host === "string" && Number.isInteger(v.port) && typeof v.tls === "boolean" && typeof v.base === "string" && typeof v.user === "string") return v;
+  } catch { /* not JSON */ }
+  return null;
+}
+
 /** What the sidebar's „Verbinden“ would open now, for the post-flash check's „Wieder verbinden“: the installation, the
- *  way (RS485 port and bus, or the broker), the pack selection, and the facts of its own connect decision (`locks.ts`
- *  "connection.connect"), so both buttons offer and refuse the same and say the same why. */
+ *  way (RS485 port and bus, or the broker with every field but its password), the pack selection (over MQTT: the
+ *  feed's packs), and the facts of its own connect decision (`locks.ts` "connection.connect"), so both buttons offer
+ *  and refuse the same and say the same why. */
 export interface ConnectPlan {
   installation: string | null; name: string; way: "bus" | "mqtt";
-  kind: "tcp" | "serial"; target: string; bus: Bus; host: string; packs: string;
+  kind: "tcp" | "serial"; target: string; bus: Bus; mqtt: MqttRoute; packs: string;
   facts: UiFacts;
 }
+type Route = Pick<ConnectPlan, "way" | "kind" | "target" | "bus" | "mqtt">;
 
-/** The plan's route as one short text: „USB /dev/x · CAN-Buchse“ or „Home Assistant · host“. */
-export function planRoute(p: Pick<ConnectPlan, "way" | "kind" | "target" | "bus" | "host">, t: TFunction): string {
-  return p.way === "mqtt" ? `${t("conn.source.mqtt")} · ${p.host}` : `${t(`conn.${p.kind}`)} ${p.target.trim()} · ${t(p.bus === "can" ? "conn.busCan" : "conn.busPack")}`;
+/** The plan's route as one short text: „USB /dev/x · CAN-Buchse“ or „Home Assistant · user@host:1883 · TLS · seplos“. */
+export function planRoute(p: Route, t: TFunction): string {
+  if (p.way === "mqtt") {
+    const m = p.mqtt;
+    return [t("conn.source.mqtt"), `${m.user ? `${m.user}@` : ""}${m.host}:${m.port}`, m.tls ? "TLS" : "", m.base].filter(Boolean).join(" · ");
+  }
+  return `${t(`conn.${p.kind}`)} ${p.target.trim()} · ${t(p.bus === "can" ? "conn.busCan" : "conn.busPack")}`;
 }
 
-/** The plan's route when it differs from the one this installation last connected with (`last`, `way`): its text, so
- *  the change is named and confirmed before connecting; null when it is the same or nothing is known. */
-export function planChanged(p: Pick<ConnectPlan, "way" | "kind" | "target" | "bus" | "host">, last: LastConn | null, way: Way | null, t: TFunction): string | null {
+/** The whole plan as one key: route, installation and pack selection. A confirmation and the connect it sends belong to
+ *  exactly this key; any change asks again. */
+export const planKey = (p: Pick<ConnectPlan, "installation" | "packs"> & Route, t: TFunction) => JSON.stringify([p.installation, planRoute(p, t), p.packs]);
+
+/** The plan's route when it differs from the one this installation last connected with (`last`, `way`, the broker
+ *  `lastMq`): its text, so the change is named and confirmed before connecting; null when it is the same or nothing
+ *  is known. Every route field counts (a broker's port, TLS, user or topic base can reach another bank too). */
+export function planChanged(p: Route, last: LastConn | null, way: Way | null, t: TFunction, lastMq: MqttRoute | null = null): string | null {
   if (!way) return null;
-  if (p.way === "mqtt") return way === "mqtt" ? null : last ? planRoute({ ...last, way: "bus", host: "" }, t) : t(`conn.${way}`);
-  if (way === "mqtt") return t("conn.source.mqtt");
+  const busRoute = (l: LastConn) => planRoute({ ...l, way: "bus", mqtt: p.mqtt }, t);
+  if (p.way === "mqtt") {
+    if (way !== "mqtt") return last ? busRoute(last) : t(`conn.${way}`);
+    if (!lastMq) return null;
+    const a = mqttRoute({ ...lastMq, password: "" }), b = mqttRoute({ ...p.mqtt, password: "" });
+    const same = a.host === b.host && a.port === b.port && a.tls === b.tls && a.base === b.base && a.user === b.user;
+    return same ? null : planRoute({ ...p, mqtt: lastMq }, t);
+  }
+  if (way === "mqtt") return lastMq ? planRoute({ ...p, way: "mqtt", mqtt: lastMq }, t) : t("conn.source.mqtt");
   if (!last) return null;
   const same = last.kind === p.kind && last.target.trim() === p.target.trim() && last.bus === p.bus;
-  return same ? null : planRoute({ ...last, way: "bus", host: "" }, t);
+  return same ? null : busRoute(last);
 }
 
 /** The source tab to preselect for an installation: the way last used with it; without one Home Assistant only when a

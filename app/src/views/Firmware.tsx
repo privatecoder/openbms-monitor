@@ -2,9 +2,11 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CircleCheck, Cpu, FolderOpen, TriangleAlert } from "lucide-react";
 import { accessHint } from "../access";
-import { api, isDemo, type BenchScan, type Bus, type FirmwareDone, type FirmwareImage, type FlashComparison, type Pending, type SocStoreRead } from "../api";
-import { beginRun, clearResult, dropWait, getRun, postAlive, postEnd, postReread, postRows, runRefused, runStarted, seriesBegin, seriesStop, useRun, waitDone, type PostCheck, type PostState } from "../flashRun";
-import { lastConn, lastWay, planChanged, planRoute, type ConnectPlan } from "../connCheck";
+import { api, isDemo, linkGeneration, type BenchScan, type Bus, type FirmwareDone, type FirmwareImage, type FlashComparison, type Pending, type SocStoreRead } from "../api";
+import { beginRun, clearResult, getRun, postAlive, postEnd, postReread, postRows, readInTurn, runRefused, runStarted, seriesBegin, seriesStop, useRun, waitDone, type PostCheck, type PostState } from "../flashRun";
+import { lastConn, lastMqtt, lastWay, planChanged, planKey, planRoute, type ConnectPlan } from "../connCheck";
+import { recordingSince, systemCapability } from "../history/target";
+import { useFeed, useSource } from "../source";
 import { useHistoryStatus } from "./Recording";
 import { SocLines } from "../components/RemoteDiagnosis";
 import { Button } from "../components/ui/button";
@@ -36,8 +38,9 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
   onEditPorts: () => void;
   maint: Maint;
   onBack: () => void;
-  /** the post-flash check's „Wieder verbinden“: the sidebar connects with the installation's settings */
-  onReconnect: () => void;
+  /** the post-flash check's „Wieder verbinden“: the sidebar connects with the installation's settings, only for the
+   *  plan shown and confirmed (`key`: `planKey`) */
+  onReconnect: (key: string) => void;
   /** an action on the bus starts here or in the panel (the sidebar stops waiting for a busy port) */
   onUserAction: () => void;
 }) {
@@ -131,22 +134,26 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
 
   /** Start a flash (panel or board): refusals are thrown back as the backend sent them. `installation`: the panel's,
    *  null for „Platine flashen“ (`expected`: the String 2 the search showed). `series`: a pack of the confirmed series
-   *  (its list and the phrase typed for it). */
-  const startFlash = async (p: string, a: number, from: string | null, installation: string | null, expected: string | null, series?: { run: number; listed: number[]; phrase: string }) => {
+   *  (its list and the phrase typed for it, and `begun`: told this begin's token before the start is sent, so the
+   *  series waits for exactly this run's end). */
+  const startFlash = async (p: string, a: number, from: string | null, installation: string | null, expected: string | null, series?: { run: number; listed: number[]; phrase: string; begun: (token: number) => void }) => {
     if (!path || !image) { if (series) throw new Error("no image"); return; }
     // the backend stops the monitor when it must and says so (`monitor-stopped`): a refused start leaves it running
     onUserAction();
-    // what runs is set before the start is sent: an end event that comes before the start's answer finds it
-    setError(null); beginRun({ address: a, image, checked: from, bench: installation === null, installation, port: p });
+    // what runs is set before the start is sent: an end event that comes before the start's answer finds it; the
+    // answer and a refusal name this begin, so a late one never lands on a later run
+    setError(null);
+    const token = beginRun({ address: a, image, checked: from, bench: installation === null, installation, port: p });
+    series?.begun(token);
     try {
       const r = series
         ? await api.firmwareStart(p, a, path, allowCustom, image.sha256, series.phrase, lang, installation, expected, { run: series.run, listed: series.listed })
         : await api.firmwareStart(p, a, path, allowCustom, image.sha256, confirmationPhrase(a, image.custom), lang, installation, expected);
-      runStarted(r);
+      runStarted(token, r);
       // the pending record is written now
       void maint.loadLists();
     } catch (e) {
-      runRefused();
+      runRefused(token);
       throw e;
     }
   };
@@ -163,9 +170,8 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
     flash: (a: number, from: string | null, listed: number[], phrase: string) => new Promise<FirmwareDone>((resolve, reject) => {
       const id = seriesRun.current;
       if (id === null) { reject(new Error("no series")); return; }
-      // the end event is taken at app level (`flashRun.ts`), also if this view went away meanwhile
-      waitDone().then(resolve);
-      startFlash(port, a, from, inst.id, null, { run: id, listed, phrase }).catch((e) => { dropWait(); reject(e); });
+      // the end event of this begin's run is taken at app level (`flashRun.ts`), also if this view went away meanwhile
+      startFlash(port, a, from, inst.id, null, { run: id, listed, phrase, begun: (token) => { void waitDone(token).then(resolve); } }).catch(reject);
     }),
   } : null;
   // after the series in any case (done, stopped, cancelled, a refused begin); never during a flash
@@ -214,13 +220,14 @@ export function Firmware({ connected, bus, plan, answering, maint, onBack, onUse
     if (!path || !image || recProbe !== "ok" || !oneBoard) return;
     onUserAction();
     // no address: the bootloader has none (`pendingAfterText`)
-    setError(null); setOrphan(false); beginRun({ address: 0, image, checked: null, bench: true, recovery: true, installation: null, port: bPort });
+    setError(null); setOrphan(false);
+    const token = beginRun({ address: 0, image, checked: null, bench: true, recovery: true, installation: null, port: bPort });
     try {
       const attempt = await api.firmwareRecoveryStart(bPort, path, allowCustom, image.sha256, recoveryPhrase(image.custom), lang);
-      runStarted({ bank: "none", attempt });
+      runStarted(token, { bank: "none", attempt });
       recEvent({ kind: "started" });
     } catch (e) {
-      runRefused();
+      runRefused(token);
       const k = errorKey(e); setError(t(k.key, k.params)); setOrphan(seriesOpen(e));
     }
   };
@@ -415,7 +422,7 @@ const postTone: Record<PostState, string> = { verified: "text-ok", changed: "tex
  *  stops a monitor, and reads still running end with the check, a new connection or leaving the view. */
 function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUserAction, onReconnect, onParams }: {
   post: PostCheck; pending: Pending[]; connected: boolean; bus: Bus | null; plan: ConnectPlan | null; answering: number[];
-  onUserAction: () => void; onReconnect: () => void; onParams: () => void;
+  onUserAction: () => void; onReconnect: (key: string) => void; onParams: () => void;
 }) {
   const { t, i18n } = useTranslation();
   const [reading, setReading] = useState<number | null>(null);
@@ -423,49 +430,53 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
   const waitAt = (a: number) => pending.find((p) => p.endpoint === post.port && p.pack === a);
   const rows = postRows(post, (a) => !!waitAt(a));
   const pad = (a: number) => String(a).padStart(2, "0");
-  // reads stop once the view went away or the monitor connected
-  const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
-  const linked = useRef(connected); linked.current = connected;
+  // reads stop once the view went away: a fresh token on every setup, ended by its cleanup (StrictMode runs both once
+  // more, so a token set only at first render would stay ended)
+  const alive = useRef({ on: false });
+  useEffect(() => { const tok = { on: true }; alive.current = tok; return () => { tok.on = false; }; }, []);
+  // the read decision with the facts as they are now: „Alle lesen“ asks it before every address, like its button
+  const facts: UiFacts = { source: null, chosen: post.installation, busy: reading !== null, port: !!post.port, connected, bus };
+  const factsNow = useRef(facts); factsNow.current = facts;
+  const locked = decideUi("firmware.postRead", facts);
   const read = async (a: number, attempt: number | null) => {
-    const id = post.id;
+    const id = post.id, tok = alive.current;
     setReading(a);
     try {
       const r = await api.firmwareRecheck(post.installation, post.port, a, attempt);
-      // a failed listen is said as such, not as traffic
-      postReread(id, a, { ...r, version: r.info?.firmware_version ?? null, error: r.bus === "error" ? t("fw.post.busError", { err: r.error ?? "?" }) : r.error });
-    } catch (e) { const k = errorKey(e); postReread(id, a, { error: t(k.key, k.params) }); }
-    finally { if (alive.current) setReading(null); }
+      // a failed listen is said as such, not as traffic; the answer is for the attempt the read was sent for
+      postReread(id, a, attempt, { ...r, version: r.info?.firmware_version ?? null, error: r.bus === "error" ? t("fw.post.busError", { err: r.error ?? "?" }) : r.error });
+    } catch (e) { const k = errorKey(e); postReread(id, a, attempt, { error: t(k.key, k.params) }); }
+    finally { if (tok.on) setReading(null); }
   };
+  // stops when the view goes, the check ends, the reads are locked (as the button) or the connection changed since
   const readAll = async () => {
     onUserAction();
-    const id = post.id;
-    for (const r of rows) {
-      if (!alive.current || !postAlive(id) || linked.current) break;
-      await read(r.address, r.row?.flash?.attempt ?? null);
-    }
+    const id = post.id, tok = alive.current;
+    await readInTurn(rows.map((r) => ({ address: r.address, attempt: r.row?.flash?.attempt ?? null })), {
+      alive: () => tok.on && postAlive(id),
+      link: () => `${factsNow.current.connected}|${linkGeneration()}`,
+      locked: () => decideUi("firmware.postRead", { ...factsNow.current, busy: false }).locked,
+    }, read);
   };
-  const locked = decideUi("firmware.postRead", { source: null, chosen: post.installation, busy: reading !== null, port: !!post.port, connected, bus });
   // after reconnecting: the packs of this check that do not answer the monitor
   const missing = connected ? rows.map((r) => r.address).filter((a) => !answering.includes(a)) : [];
   // „Wieder verbinden“: what the sidebar would open, decided as its own button; another port than last time is
   // confirmed first
   const [confirmed, setConfirmed] = useState(false);
-  const changed = plan ? planChanged(plan, lastConn(post.installation), lastWay(post.installation), t) : null;
-  const planKey = plan ? planRoute(plan, t) : "";
-  useEffect(() => { setConfirmed(false); }, [planKey]);
+  const changed = plan ? planChanged(plan, lastConn(post.installation), lastWay(post.installation), t, lastMqtt(post.installation)) : null;
+  // the confirmation and the connect it sends belong to exactly this plan: any change asks again
+  const key = plan ? planKey(plan, t) : "";
+  useEffect(() => { setConfirmed(false); }, [key]);
   const again = plan ? decideUi("firmware.reconnect", { ...plan.facts, subject: post.installation, targetChanged: !!changed, confirmed }) : null;
-  // the recording: a row written since this view saw the connection come back
-  const rec = useHistoryStatus().status;
-  const [backAt, setBackAt] = useState<number | null>(null);
-  useEffect(() => { setBackAt(connected ? Date.now() : null); }, [connected]);
+  // the recording since this connection began, from the recorder itself (its first row stays when leaving the view)
+  const rec = recordingSince(useHistoryStatus().status, post.installation, connected, systemCapability(useSource(), bus ?? "pack", useFeed()?.bus));
   const end = () => { postEnd(); void api.firmwarePostEnd(post.installation, post.port).catch(() => {}); };
   return (
     <section className="space-y-3 rounded-md border border-line p-4 text-sm">
       <h2 className="flex items-center gap-1.5 font-display text-lg font-semibold">{t("fw.post.title")}<InfoIcon id="topic.firmware" /><GuideButton place="firmware" /></h2>
       <p className="text-muted">{t("fw.post.step1")}</p>
       <ul className="space-y-1.5">
-        {rows.map(({ address: a, state, why, row }) => {
+        {rows.map(({ address: a, state, why, custom, row }) => {
           const wait = waitAt(a);
           const rr = row?.reread;
           return (
@@ -484,6 +495,10 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
               </div>
               {/* what is still open, each fact on its own */}
               {state === "unconfirmed" && <p className="text-muted">{why.map((w) => t(`fw.post.why.${w}`)).join(" · ")}</p>}
+              {/* a read never stores a missing proof: the way that does */}
+              {why.includes("evidence") && row?.flash?.proof === "absent" && <p className="text-discharge">{t("fw.post.proofOpen")}</p>}
+              {/* an unknown custom image: any answer counts as its identity, its version is not checked */}
+              {custom && state === "verified" && <p className="text-muted">{t("fw.outcome.customChecked")}</p>}
               {row?.mismatch && <p className="text-alarm">{t("fw.reports", { v: row.mismatch })}</p>}
               {row?.flash?.evidenceError && <p className="text-alarm">{t("fw.evidenceError", { err: row.flash.evidenceError })}</p>}
               {/* a pending bootloader record first: the board is not operational until it is settled */}
@@ -508,17 +523,16 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        {!connected && again?.visible && <Button variant="primary" size="sm" {...lockProps(again, t)} onClick={onReconnect}>{t("fw.post.reconnect")}</Button>}
+        {!connected && again?.visible && <Button variant="primary" size="sm" {...lockProps(again, t)} onClick={() => onReconnect(key)}>{t("fw.post.reconnect")}</Button>}
         {connected && <p className={missing.length ? "text-discharge" : "text-ok"}>{missing.length ? t("fw.post.missing", { list: missing.map(pad).join(", ") }) : t("fw.post.allAnswer")}</p>}
       </div>
       {/* what this check does not read itself: named as not checked, with the way there */}
       <p className="text-muted">{t("fw.post.step3")}</p>
       <ul className="space-y-1 pl-4">
         <li className="flex flex-wrap items-center gap-2 text-muted">{t("fw.post.checkParams")}<Button variant="ghost" size="sm" onClick={onParams}>{t("fw.post.params")}</Button></li>
-        <li className={!rec?.settings.enabled ? "text-muted" : backAt !== null && (rec.last_row ?? 0) >= backAt ? "text-ok" : "text-discharge"}>
-          {!rec?.settings.enabled ? t("fw.post.recOff")
-            : backAt !== null && rec.last_row != null && rec.last_row >= backAt ? t("fw.post.recOk", { time: new Date(rec.last_row).toLocaleTimeString(i18n.language) })
-            : t("fw.post.recWait")}
+        <li className={typeof rec === "object" ? "text-ok" : rec === "loading" || rec === "off" ? "text-muted" : "text-discharge"}>
+          {typeof rec === "object" ? t("fw.post.recOk", { time: new Date(rec.first).toLocaleTimeString(i18n.language) })
+            : t(`fw.post.rec.${rec}`)}
         </li>
       </ul>
       <Button variant="ghost" size="sm" onClick={end}>{t("fw.post.end")}</Button>

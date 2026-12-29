@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HistorySettings, HistoryStatus } from "../api";
-import { matchesNone, modeOf, recordsNothing, savedHere, systemOf, targetOf, toggled, withTarget } from "./target";
+import { matchesNone, modeOf, recordingSince, recordsNothing, savedHere, systemCapability, systemOf, targetOf, toggled, withTarget } from "./target";
 
 const base: HistorySettings = { enabled: true, targets: {}, system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 };
 
@@ -58,7 +58,39 @@ describe("what this connection saved", () => {
     expect(savedHere(st({ last_site: "inst-a", saved_packs: [1] }), null, null, [1])).toBeNull();
   });
   it("names chosen and polled packs without a row", () => {
-    expect(savedHere(st({ last_site: "inst-a", saved_packs: [1] }), "inst-a", [1, 2, 5], [1, 2, 3])).toEqual({ saved: [1], waiting: [2], system: false });
-    expect(savedHere(st({ last_site: "inst-b", saved_packs: [] }), "inst-b", null, [0, 1])).toEqual({ saved: [], waiting: [0, 1], system: false });
+    expect(savedHere(st({ last_site: "inst-a", saved_packs: [1] }), "inst-a", [1, 2, 5], [1, 2, 3])).toMatchObject({ saved: [1], waiting: [2], system: false });
+    expect(savedHere(st({ last_site: "inst-b", saved_packs: [] }), "inst-b", null, [0, 1])).toMatchObject({ saved: [], waiting: [0, 1], system: false });
+  });
+  it("names a saved pack that is silent now apart, and a chosen master without a row", () => {
+    // 01 recorded earlier on this connection and has gone silent: not counted as recording on
+    expect(savedHere(st({ last_site: "inst-a", saved_packs: [0, 1] }), "inst-a", null, [0, 1], [0])).toMatchObject({ saved: [0], silent: [1], waiting: [] });
+    // only the master chosen, no pack: the missing master row is named, not an empty pack list
+    expect(savedHere(st({ last_site: "inst-a", saved_packs: [] }), "inst-a", [], [0, 1], [0, 1], true)).toMatchObject({ saved: [], waiting: [], system: false, systemWaiting: true });
+    expect(savedHere(st({ last_site: "inst-a", saved_packs: [], saved_system: true }), "inst-a", [], [0], [0], true)).toMatchObject({ system: true, systemWaiting: false });
+  });
+});
+
+describe("the master's values come from the active source", () => {
+  it("the bus used, or the bus the add-on's feed polls; unknown until the feed says", () => {
+    expect(systemCapability("bus", "can", null)).toBe(true);
+    expect(systemCapability("bus", "pack", "uart1")).toBe(false);
+    // the sidebar's bus selector says nothing about a feed
+    expect(systemCapability("mqtt", "can", "uart0")).toBe(false);
+    expect(systemCapability("mqtt", "pack", "uart1")).toBe(true);
+    expect(systemCapability("mqtt", "can", null)).toBeNull();
+    expect(systemCapability("mqtt", "can", undefined)).toBeNull();
+  });
+});
+
+describe("the post-flash check's recording line", () => {
+  const st = (x: Partial<HistoryStatus>): HistoryStatus => ({ settings: { ...base, enabled: true }, active: true, path: null, bytes: 0, rows: 0, error: null, last_site: "inst-a", ...x });
+  it("says loading, off, another installation, nothing here, waiting or the recorder's first row", () => {
+    expect(recordingSince(null, "inst-a", true, true)).toBe("loading");
+    expect(recordingSince(st({ settings: { ...base, enabled: false } }), "inst-a", true, true)).toBe("off");
+    expect(recordingSince(st({ last_site: "inst-b", first_row: 5 }), "inst-a", true, true)).toBe("other");
+    expect(recordingSince(st({ settings: { ...base, enabled: true, targets: { "inst-a": { packs: [], system: false } } } }), "inst-a", true, true)).toBe("nothing");
+    expect(recordingSince(st({}), "inst-a", true, true)).toBe("waiting");
+    // the first row of the connection, also when the view comes back later (the recorder keeps it)
+    expect(recordingSince(st({ first_row: 1000, last_row: 9000 }), "inst-a", true, true)).toEqual({ first: 1000 });
   });
 });

@@ -96,6 +96,8 @@ export function flashOutcome(done: DoneFacts, image: FirmwareImage | null): Flas
   if (done.comparison.verdict !== "same") return { kind: "unverified", why: "incomplete" };
   // an unknown custom image has no version to compare with
   if (image && image.kind !== "custom" && !fitsImage(done.after.firmware_version, image)) return { kind: "differs", why: "version" };
+  // a proof owed by the image and not stored (no confirmed identity, no serial read back): never green
+  if (done.evidence?.proof === "absent" || done.evidence?.proof === "failed") return { kind: "unverified", why: "evidence" };
   return { kind: "verified", unknownImage: image?.kind === "custom" };
 }
 

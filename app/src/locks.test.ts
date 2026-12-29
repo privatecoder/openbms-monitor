@@ -276,6 +276,9 @@ describe("the rest: BMS history, notifications, capture, recording export", () =
     expect(s("recording.systemOnly", { connected: true, available: false })).toBe("locked:rec.systemUnavailable");
     expect(s("recording.systemOnly", { connected: false, available: false })).toBe("open");
     expect(s("recording.systemOnly", { connected: true, available: true })).toBe("open");
+    // a feed whose bus is not known yet: „Nur Master“ waits, the master switch stays the installation's choice
+    expect(s("recording.systemOnly", { connected: true, available: false, availableUnknown: true })).toBe("locked:rec.systemUnknown");
+    expect(s("recording.system", { available: false, availableUnknown: true })).toBe("open");
   });
   it("the diagnosis steps name what is missing", () => {
     const d = { fresh: 2, atRest: true, loaded: 1, zeroed: true, outer: true, refs: true };

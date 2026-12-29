@@ -263,6 +263,8 @@ pub struct Status {
     /// connection's installation: never another installation's save
     pub last_row: Option<i64>,
     pub last_site: Option<String>,
+    /// the first row written on that connection (the post-flash check names it, also after leaving the view)
+    pub first_row: Option<i64>,
     /// the packs with a row written on that connection, and whether a master row was
     pub saved_packs: Vec<u8>,
     pub saved_system: bool,
@@ -301,6 +303,7 @@ pub struct History {
     last_maintain: i64,
     rows: u64,
     last_row: Option<i64>,
+    first_row: Option<i64>,
     /// what the current (or last) connection saved: its site, packs and whether master values
     saved: Option<(String, std::collections::BTreeSet<u8>, bool)>,
     error: Option<String>,
@@ -429,6 +432,7 @@ impl History {
             bytes,
             rows: self.rows,
             last_row: self.last_row,
+            first_row: self.first_row,
             last_site: self.saved.as_ref().map(|s| s.0.clone()),
             saved_packs: self.saved.as_ref().map_or(vec![], |s| s.1.iter().copied().collect()),
             saved_system: self.saved.as_ref().is_some_and(|s| s.2),
@@ -460,6 +464,7 @@ impl History {
         self.link = Some((site.to_string(), bus.to_string()));
         // the last save shown is this connection's (none yet)
         self.last_row = None;
+        self.first_row = None;
         self.saved = Some((site.to_string(), Default::default(), false));
         self.held = false;
         self.held_reason = None;
@@ -600,6 +605,7 @@ impl History {
             Ok(true) => {
                 self.rows += 1;
                 self.last_row = Some(self.last_row.map_or(t, |l| l.max(t)));
+                self.first_row.get_or_insert(t);
                 self.error = None;
             }
             Ok(false) => {}
@@ -2290,11 +2296,14 @@ mod tests {
         h.connected("inst-a", "can");
         h.pack(1000, 1, &pack_update(1, 1.0, &[3.3], &[]));
         assert_eq!((h.status().last_row, h.status().saved_packs), (Some(1000), vec![1]));
+        // the first row of the connection stays its first, whatever comes later
+        h.pack(13_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        assert_eq!((h.status().first_row, h.status().last_row), (Some(1000), Some(13_000)));
         h.disconnected();
         // B connected, no answer yet: nothing of A's is shown as B's
         h.connected("inst-b", "can");
         let s = h.status();
-        assert_eq!((s.last_row, s.last_site.as_deref(), s.saved_packs.len(), s.saved_system), (None, Some("inst-b"), 0, false));
+        assert_eq!((s.last_row, s.first_row, s.last_site.as_deref(), s.saved_packs.len(), s.saved_system), (None, None, Some("inst-b"), 0, false));
     }
 
     #[test]

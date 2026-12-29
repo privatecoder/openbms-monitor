@@ -824,16 +824,18 @@ impl Store {
     }
 
     /// A flash invalidates both kinds of evidence. An unambiguous board that answered with the
-    /// expected build can receive a new proof. The caller owns the surrounding transaction.
-    pub fn replace_image_evidence(&self, places: &[(String, u8)], proof: Option<(&str, &str)>, now: i64) -> Result<(), String> {
+    /// expected build can receive a new proof. The caller owns the surrounding transaction. Returns whether a proof was
+    /// stored (only for exactly one place).
+    pub fn replace_image_evidence(&self, places: &[(String, u8)], proof: Option<(&str, &str)>, now: i64) -> Result<bool, String> {
         for (inst, address) in places {
             self.clear_patch_proof(inst, *address)?;
             self.clear_hard_stop(inst, *address)?;
         }
         if let ([(inst, address)], Some((serial, release))) = (places, proof) {
             self.set_patch_proof(inst, *address, serial, release, "flash", now)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The hard-stop observations of the installation that hold for the board now current at their place (the same
@@ -909,13 +911,17 @@ impl Store {
 
     /// Settle the recovery record together with the returning board's proofs and matching
     /// pending records. A shared serial identifies candidates for invalidation only.
-    pub fn finish_recovery(&self, record: i64, key: &str, board: Option<(u8, &str, Option<&str>)>, how: &str, now: i64) -> Result<bool, String> {
+    /// Returns (several places share the serial, a proof was stored, the board has a place at all).
+    pub fn finish_recovery(&self, record: i64, key: &str, board: Option<(u8, &str, Option<&str>)>, how: &str, now: i64) -> Result<(bool, bool, bool), String> {
         self.atomic(|s| {
             let mut ambiguous = false;
+            let mut stored = false;
+            let mut placed = false;
             if let Some((address, serial, release)) = board {
                 let places = crate::bench::places_of(s, serial)?;
                 ambiguous = places.len() > 1;
-                s.replace_image_evidence(&places, release.map(|r| (serial, r)), now)?;
+                placed = !places.is_empty();
+                stored = s.replace_image_evidence(&places, release.map(|r| (serial, r)), now)?;
                 if !ambiguous {
                     for p in s.pending_on(key)?.iter().filter(|p| crate::maint::recovery_clears(p, key, address, Some(serial))) {
                         s.clear_pending(p.id, "recovered", now)?;
@@ -923,7 +929,7 @@ impl Store {
                 }
             }
             s.clear_pending(record, how, now)?;
-            Ok(ambiguous)
+            Ok((ambiguous, stored, placed))
         })
     }
 
@@ -2004,7 +2010,7 @@ mod tests {
         assert!(s.patch_proof(&a.id, 2).unwrap().is_some());
         assert_eq!(s.all_pending().unwrap().len(), 1);
         s.db.execute_batch("DROP TRIGGER fail_evidence").unwrap();
-        assert!(finish().unwrap(), "both places must be reported as ambiguous");
+        assert_eq!(finish().unwrap(), (true, false, true), "both places must be reported as ambiguous, no proof stored");
         for inst in [&a.id, &b.id] {
             assert!(s.patch_proof(inst, 2).unwrap().is_none());
             assert!(s.hard_stops(inst).unwrap().is_empty());
@@ -2024,7 +2030,7 @@ mod tests {
             s.note_hard_stop(&inst.id, 3, 1).unwrap();
             s.add_pending(key, 3, "old", Some(serial), 2).unwrap();
             let record = s.add_pending(key, crate::maint::RECOVERY_PACK, "new", None, 2).unwrap();
-            assert!(!s.finish_recovery(record, key, Some((3, serial, release)), "recovered", 3).unwrap());
+            assert_eq!(s.finish_recovery(record, key, Some((3, serial, release)), "recovered", 3).unwrap(), (false, release.is_some(), true));
             assert_eq!(s.patch_proof(&inst.id, 3).unwrap().map(|p| p.release), release.map(String::from));
             assert!(s.hard_stops(&inst.id).unwrap().is_empty());
             assert!(s.all_pending().unwrap().is_empty());

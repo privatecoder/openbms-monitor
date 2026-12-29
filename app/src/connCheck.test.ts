@@ -334,14 +334,39 @@ describe("the post-flash check's reconnect plan", () => {
   it("names a route other than the last connect, and nothing when it is the same or unknown", async () => {
     const { planChanged } = await import("./connCheck");
     const de = i18n.getFixedT("de");
-    const plan = { way: "bus" as const, kind: "serial" as const, target: "/dev/x", bus: "pack" as const, host: "" };
+    const mqtt = { host: "broker.local", port: 1883, tls: false, base: "seplos", user: "u" };
+    const plan = { way: "bus" as const, kind: "serial" as const, target: "/dev/x", bus: "pack" as const, mqtt };
     const last = { kind: "serial" as const, target: "/dev/x", bus: "pack" as const };
     expect(planChanged(plan, last, "serial", de)).toBeNull();
     expect(planChanged(plan, null, null, de)).toBeNull();
     expect(planChanged({ ...plan, target: "/dev/y" }, last, "serial", de)).toContain("/dev/x");
     expect(planChanged({ ...plan, bus: "can" }, last, "serial", de)).not.toBeNull();
-    expect(planChanged({ ...plan, way: "mqtt", host: "broker.local" }, last, "serial", de)).toContain("/dev/x");
+    expect(planChanged({ ...plan, way: "mqtt" }, last, "serial", de)).toContain("/dev/x");
     expect(planChanged(plan, last, "mqtt", de)).not.toBeNull();
+  });
+  it("over MQTT every route field counts: host, port, TLS, user and the topic base can reach another bank", async () => {
+    const { planChanged, planKey, planRoute } = await import("./connCheck");
+    const de = i18n.getFixedT("de");
+    const mqtt = { host: "broker.local", port: 1883, tls: false, base: "seplos", user: "u" };
+    const plan = { installation: "inst-a", packs: "x", way: "mqtt" as const, kind: "serial" as const, target: "", bus: "can" as const, mqtt };
+    expect(planChanged(plan, null, "mqtt", de, mqtt)).toBeNull();
+    for (const change of [{ host: "other.local" }, { port: 8883 }, { tls: true }, { base: "bank-b" }, { user: "v" }]) {
+      const moved = { ...plan, mqtt: { ...mqtt, ...change } };
+      expect(planChanged(moved, null, "mqtt", de, mqtt), JSON.stringify(change)).toBe(planRoute(plan, de));
+      // the confirmation's key moves with it: a confirmed plan never sends another route
+      expect(planKey(moved, de)).not.toBe(planKey(plan, de));
+    }
+    expect(planRoute({ ...plan, mqtt: { ...mqtt, tls: true } }, de)).toContain("u@broker.local:1883 · TLS · seplos");
+  });
+});
+
+describe("after a failed reconnect", () => {
+  it("keeps the connection the UI opened, also after an add-on restart moved its generation", async () => {
+    const { sameConnection } = await import("./connCheck");
+    expect(sameConnection({ gen: 9, source: "mqtt", connection: 4, installation: "inst-a" }, 4)).toBe(true);
+    expect(sameConnection({ gen: 9, source: "bus", connection: 9, installation: "inst-a" }, 4)).toBe(false);
+    expect(sameConnection({ gen: 9, source: "mqtt", connection: 0, installation: null }, 0)).toBe(false);
+    expect(sameConnection(null, 4)).toBe(false);
   });
 });
 

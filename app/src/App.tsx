@@ -71,7 +71,7 @@ export default function App() {
   const flashing = held(run);
   useEffect(() => { if (run.last) void maint.loadLists(); }, [run.last?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   // „Wieder verbinden“ of the post-flash check: the sidebar connects once per request
-  const [connectRequest, setConnectRequest] = useState(0);
+  const [connectRequest, setConnectRequest] = useState<{ n: number; key: string } | null>(null);
   // what the sidebar would connect now, for the post-flash check to show and decide alike
   const [plan, setPlan] = useState<ConnectPlan | null>(null);
   const [boards, setBoards] = useState<BoardNotice[]>([]);
@@ -151,7 +151,7 @@ export default function App() {
           {view === "firmware" && maintenance && !decideUi("view.busTools", { source, chosen: scope }).visible ? (
             noBms
           ) : view === "firmware" && maintenance ? (
-            <Firmware connected={connected} bus={bus} plan={plan} answering={answering} onParams={() => navigate("params")} maint={maint} onBack={() => navigate("dashboard")} onEditPorts={() => navigate("installations")} onUserAction={userAction} onReconnect={() => setConnectRequest((n) => n + 1)} />
+            <Firmware connected={connected} bus={bus} plan={plan} answering={answering} onParams={() => navigate("params")} maint={maint} onBack={() => navigate("dashboard")} onEditPorts={() => navigate("installations")} onUserAction={userAction} onReconnect={(key) => setConnectRequest((r) => ({ n: (r?.n ?? 0) + 1, key }))} />
           ) : view === "installations" ? (
             <Installations maint={maint} connected={connected}
               onParameters={(id) => { if (!mayNavigate()) return; showStoredParameters(); void maint.switchTo(id).then(() => { enableMaintenance(); navigate("params"); }); }} />
