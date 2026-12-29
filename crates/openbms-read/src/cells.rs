@@ -33,33 +33,71 @@ pub fn type_label(id: &str, bundled: &[String], user: &[Value]) -> String {
     }
 }
 
-/// Only numbers, booleans and the schema's enums (`C`, `P`, `linear`); every other string is dropped.
-pub fn numeric_only(v: &Value) -> Option<Value> {
-    match v {
-        Value::Number(_) | Value::Bool(_) => Some(v.clone()),
-        Value::String(s) if ["C", "P", "linear"].contains(&s.as_str()) => Some(v.clone()),
-        Value::Array(a) => Some(Value::Array(a.iter().filter_map(numeric_only).collect())),
-        Value::Object(o) => {
-            let m: Map<String, Value> = o.iter().filter_map(|(k, v)| numeric_only(v).map(|v| (k.clone(), v))).collect();
-            Some(Value::Object(m))
-        }
-        _ => None,
-    }
+/// The schema's numeric fields per section (`data/schema/cells.schema.json`); nothing else is ever returned.
+const NUMBERS: &[(&str, &[&str])] = &[
+    ("capacity", &["nominal_ah", "minimum_ah", "nominal_energy_wh"]),
+    ("voltage", &["nominal_v", "charge_cutoff_v", "discharge_cutoff_v", "discharge_cutoff_low_temp_v", "operating_min_v", "operating_max_v", "storage_v"]),
+    ("current", &["max_continuous_charge_a", "max_continuous_discharge_a"]),
+    ("temperature", &["charge_min_c", "charge_max_c", "discharge_min_c", "discharge_max_c", "storage_min_c", "storage_max_c"]),
+];
+/// The rates (`{value, basis}`) of the current section.
+const RATES: &[&str] = &["standard_charge", "standard_discharge", "pulse_charge", "pulse_discharge"];
+const POINT: &[&str] = &["temp_c", "temp_min_c", "temp_max_c", "soc_min_pct", "soc_max_pct", "value"];
+const MAX_POINTS: usize = 64;
+
+fn num(v: Option<&Value>) -> Option<Value> {
+    v.filter(|x| x.is_number() && x.as_f64().is_some_and(f64::is_finite)).cloned()
 }
 
-/// The datasheet values of a model: capacity, voltage, current (rates with basis), temperature, the charge derating
-/// table, and which values are verified (flags only).
+fn basis(v: Option<&Value>) -> Option<Value> {
+    v.and_then(Value::as_str).filter(|b| *b == "C" || *b == "P").map(|b| Value::String(b.into()))
+}
+
+/// Every verification path the schema defines (`section.field`, `charge_derating`).
+fn verified_paths() -> Vec<String> {
+    let mut out: Vec<String> = NUMBERS.iter().flat_map(|(s, fs)| fs.iter().map(move |f| format!("{s}.{f}"))).collect();
+    out.extend(RATES.iter().map(|r| format!("current.{r}")));
+    out.push("charge_derating".into());
+    out
+}
+
+/// The datasheet values of a model, projected onto the schema's fields only: capacity, voltage, current (with rates
+/// and their basis), temperature, the charge derating table, and which values are verified (flags only). Unknown keys,
+/// strings and wrong shapes are left out at every level.
 pub fn sheet(c: &Value) -> Value {
     let mut out = Map::new();
-    for k in ["capacity", "voltage", "current", "temperature", "charge_derating"] {
-        if let Some(v) = c.get(k).and_then(numeric_only) {
-            out.insert(k.into(), v);
+    for (section, fields) in NUMBERS {
+        let src = &c[*section];
+        let mut m: Map<String, Value> = fields.iter().filter_map(|f| num(src.get(*f)).map(|v| (f.to_string(), v))).collect();
+        if *section == "current" {
+            for r in RATES {
+                if let (Some(v), Some(b)) = (num(src[*r].get("value")), basis(src[*r].get("basis"))) {
+                    m.insert(r.to_string(), serde_json::json!({ "value": v, "basis": b }));
+                }
+            }
+        }
+        if !m.is_empty() {
+            out.insert(section.to_string(), Value::Object(m));
         }
     }
+    let d = &c["charge_derating"];
+    if let (Some(b), Some(points)) = (basis(d.get("basis")), d.get("points").and_then(Value::as_array)) {
+        let pts: Vec<Value> = points
+            .iter()
+            .take(MAX_POINTS)
+            .map(|p| Value::Object(POINT.iter().filter_map(|k| num(p.get(*k)).map(|v| (k.to_string(), v))).collect()))
+            .collect();
+        let mut m = Map::new();
+        m.insert("basis".into(), b);
+        if d.get("interpolation").and_then(Value::as_str) == Some("linear") {
+            m.insert("interpolation".into(), Value::String("linear".into()));
+        }
+        m.insert("points".into(), Value::Array(pts));
+        out.insert("charge_derating".into(), Value::Object(m));
+    }
     if let Some(p) = c.get("provenance").and_then(Value::as_object) {
-        // keys are the schema's dotted value paths; anything else is left out
-        let known = |k: &str| k.split('.').all(|p| p.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')) && k.len() <= 64;
-        let flags: Map<String, Value> = p.iter().filter(|(k, _)| known(k)).filter_map(|(k, v)| v.get("verified").and_then(Value::as_bool).map(|b| (k.clone(), Value::Bool(b)))).collect();
+        let flags: Map<String, Value> =
+            verified_paths().into_iter().filter_map(|k| p.get(&k).and_then(|v| v.get("verified")).and_then(Value::as_bool).map(|b| (k, Value::Bool(b)))).collect();
         out.insert("verified".into(), Value::Object(flags));
     }
     Value::Object(out)
@@ -76,6 +114,12 @@ mod tests {
             "provenance": { "capacity.nominal_ah": { "verified": true, "note": "secret note" }, "Weird Key!": { "verified": true } }, "notes": "free text" });
         let s = sheet(&c);
         assert_eq!(s, json!({ "capacity": { "nominal_ah": 100 }, "current": { "standard_charge": { "value": 0.5, "basis": "C" } }, "verified": { "capacity.nominal_ah": true } }));
+        // a private label as a key with a number, unknown paths and odd shapes all disappear
+        let c2 = json!({ "capacity": { "nominal_ah": 50, "Private label": 3 }, "Private section": { "x": 1 }, "voltage": { "nominal_v": "3.2" },
+            "charge_derating": { "basis": "C", "points": [{ "temp_c": 25, "value": 1, "Private": 2 }], "Private": 1 },
+            "provenance": { "lowercase private note": { "verified": true }, "capacity.nominal_ah": { "verified": false } } });
+        let s = sheet(&c2);
+        assert_eq!(s, json!({ "capacity": { "nominal_ah": 50 }, "charge_derating": { "basis": "C", "points": [{ "temp_c": 25, "value": 1 }] }, "verified": { "capacity.nominal_ah": false } }));
         assert_eq!(type_label("my", &bundled_ids(), &[c]), "User model 1");
         assert_eq!(type_label("nope", &[], &[]), "unknown");
         assert!(bundled_ids().len() > 3);

@@ -191,7 +191,7 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
          INSERT INTO master_serial VALUES('inst-a', 'MASTERSERIAL12', 1);
          INSERT INTO boards(id, installation, address, bms_serial, battery_serial, first_seen, last_seen, current_at) VALUES
            (1, 'inst-a', 0, 'SYN123456789', 'BATT98765432', 1, {now}, 1), (2, 'inst-a', 1, 'SYN4', NULL, 1, {now}, 1), (3, 'inst-a', 2, 'S03', NULL, 1, {now}, 1);
-         INSERT INTO place VALUES('inst-a', 0, 'eve-lf280k-rev-b-2021'), ('inst-a', 1, 'user-private-model');
+         INSERT INTO place VALUES('inst-a', 0, '{{\"cell\":\"eve-lf280k-rev-b-2021\",\"parallel\":1}}'), ('inst-a', 1, '{{\"cell\":\"user-private-model\",\"parallel\":2}}');
          INSERT INTO layout VALUES('inst-a', '[{{\"name\":\"Private Group Name\",\"packs\":[0,1]}}]', '[{{\"plus\":0,\"minus\":1}}]');
          INSERT INTO diagnosis VALUES('inst-a', '{{\"note\":\"Private diagnosis text\"}}');
          INSERT INTO notifications VALUES('inst-a', '{{\"text\":\"Private notification text\"}}');

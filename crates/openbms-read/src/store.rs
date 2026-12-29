@@ -107,10 +107,18 @@ pub fn board_of(serial: Option<&str>, current: Option<&Board>) -> &'static str {
     }
 }
 
+/// The cell model id of each place: the app stores an assignment (`{"cell": <id>, "parallel": n}`, `packCheck.ts`);
+/// an unreadable one is left out.
 pub fn cell_types(c: &Connection, inst: &str) -> Res<Vec<(u8, String)>> {
     let mut st = c.prepare_cached(Q_CELL_TYPES).or_fail()?;
-    let rows = st.query_map([inst], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
-    Ok(rows)
+    let rows: Vec<(u8, String)> = st.query_map([inst], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    Ok(rows.into_iter().filter_map(|(a, t)| cell_of(&t).map(|id| (a, id))).collect())
+}
+
+fn cell_of(stored: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(stored).ok()?;
+    let ok = v["parallel"].as_u64().is_some_and(|p| p >= 1);
+    v["cell"].as_str().filter(|_| ok).filter(|id| !id.is_empty() && id.len() <= 200).map(str::to_string)
 }
 
 /// Groups (pack membership only, names dropped) and pairs, read leniently like `groups.ts` / `pairs.ts`.
@@ -360,6 +368,13 @@ mod tests {
         db.execute("INSERT INTO param_snapshots(id, installation, address, at, kind, block) VALUES(7, 'i-a', 0, 1, 'read', x'00')", []).unwrap();
         assert!(snapshot(&db, "i-a", 7).unwrap().is_some());
         assert!(snapshot(&db, "i-b", 7).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_cell_type_is_the_apps_assignment() {
+        assert_eq!(cell_of("{\"cell\":\"model-a\",\"parallel\":2}"), Some("model-a".into()));
+        assert_eq!(cell_of("model-a"), None);
+        assert_eq!(cell_of("{\"cell\":\"model-a\",\"parallel\":0}"), None);
     }
 
     #[test]

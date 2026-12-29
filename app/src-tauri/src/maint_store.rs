@@ -1986,6 +1986,15 @@ mod tests {
         assert_eq!(openbms_read::schema::MAINT_USER_VERSION, MIGRATIONS.len() as i64);
     }
 
+    /// The reader reads the cell model of a place as the app stores it (an assignment as JSON, `installations.rs`).
+    #[test]
+    fn the_reader_reads_the_stored_cell_assignment() {
+        let s = Store::open(&temp("reader-cells")).unwrap();
+        let i = s.create_installation("A", None, vec![]).unwrap();
+        s.set_cell_type(&i.id, 1, Some(&serde_json::json!({ "cell": "model-a", "parallel": 2 }).to_string())).unwrap();
+        assert_eq!(openbms_read::store::cell_types(&s.db, &i.id).unwrap(), vec![(1, "model-a".to_string())]);
+    }
+
     /// Every table of the reader crate's fixture exists here with the same columns, so its tests read the real layout.
     #[test]
     fn the_reader_fixture_matches_the_writer() {
