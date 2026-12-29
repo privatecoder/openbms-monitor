@@ -1301,7 +1301,7 @@ const resources = {
       dash: {
         empty: "Wähle links Gateway oder Adapter und verbinde dich mit der Batterie.",
         head: { charging: "Lädt mit {{p}}", discharging: "Entlädt mit {{p}}", standby: "Im Leerlauf", off: "Ausgeschaltet", unknown: "Wartet auf Daten" },
-        sub_one: "{{v}} und {{a}} über {{count}} Pack", sub_other: "{{v}} und {{a}} über {{count}} Packs", srcMaster: "Master · gesamte Bank", srcMasterPart_one: "nur der Master selbst ({{of}} Packs gefunden)", srcMasterPart_other: "Master · {{count}} von {{of}} Packs", srcMasterUnknown: "Master", srcSum: "Summe der Packs", srcPartial: "Summe · {{a}} von {{b}} aktuell",
+        sub_one: "{{v}} und {{a}} über {{count}} Pack", sub_other: "{{v}} und {{a}} über {{count}} Packs", srcMaster: "Master · gesamte Bank", srcMasterPart_one: "nur der Master selbst ({{of}} Packs gefunden)", srcMasterPart_other: "Master · {{count}} von {{of}} Packs", srcMasterUnknown: "Master", srcMasterOnly: "Master · nur sein eigenes Pack (Marker an)", subNoCount: "{{v}} und {{a}}", srcSum: "Summe der Packs", srcPartial: "Summe · {{a}} von {{b}} aktuell",
         tank: "{{remain}} von {{total}} Ah",
         valuesOld: "Werte alt: keine aktuelle Antwort seit {{s}} s", statusOldFor: "Status alt (vor {{s}} s): Schalter und Meldungen sind nicht aktuell",
         statusMissing_one: "1 Pack ohne aktuellen Status (unbekannt oder alt): Meldungen unvollständig", statusMissing_other: "{{count}} Packs ohne aktuellen Status (unbekannt oder alt): Meldungen unvollständig", statusUnknown: "Status unbekannt",
@@ -2927,7 +2927,7 @@ const resources = {
       dash: {
         empty: "Choose a gateway or adapter on the left and connect to the battery.",
         head: { charging: "Charging at {{p}}", discharging: "Discharging at {{p}}", standby: "Idle", off: "Switched off", unknown: "Waiting for data" },
-        sub_one: "{{v}} and {{a}} across {{count}} pack", sub_other: "{{v}} and {{a}} across {{count}} packs", srcMaster: "Master · whole bank", srcMasterPart_one: "the master only ({{of}} packs found)", srcMasterPart_other: "master · {{count}} of {{of}} packs", srcMasterUnknown: "master", srcSum: "sum of the packs", srcPartial: "sum · {{a}} of {{b}} current",
+        sub_one: "{{v}} and {{a}} across {{count}} pack", sub_other: "{{v}} and {{a}} across {{count}} packs", srcMaster: "Master · whole bank", srcMasterPart_one: "the master only ({{of}} packs found)", srcMasterPart_other: "master · {{count}} of {{of}} packs", srcMasterUnknown: "master", srcMasterOnly: "master · its own pack only (marker on)", subNoCount: "{{v}} and {{a}}", srcSum: "sum of the packs", srcPartial: "sum · {{a}} of {{b}} current",
         tank: "{{remain}} of {{total}} Ah",
         valuesOld: "Values old: no current answer for {{s}} s", statusOldFor: "Status old ({{s}} s ago): switches and messages are not current",
         statusMissing_one: "1 pack without a current status (unknown or old): messages incomplete", statusMissing_other: "{{count}} packs without a current status (unknown or old): messages incomplete", statusUnknown: "status unknown",
