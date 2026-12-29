@@ -59,6 +59,24 @@ describe("parameter routes by bus, operation and address (finding 7)", () => {
   });
 });
 
+describe("a master polling its slaves on RS485-1/2: search and poll rounds", () => {
+  it("the search finds only the slaves; a poll of 00 times out; with DIP 5–8 OFF all four answer", async () => {
+    const { w, call } = await boot("bank4-oem", RS485);
+    expect(await call("connect", { endpoint: RS485, installation: "sim-b", addresses: null })).toMatchObject({ answered: 1 });
+    const found = await call("scan", { addresses: null, gen: w.link!.gen }) as [number, unknown][];
+    expect(found.map(([a]) => a)).toEqual([1, 2, 3]);
+    await expect(call("serial_numbers", { address: 0 })).rejects.toMatch(/timeout/i);
+    w.bank.get(0)!.dip_slaves = 0; w.bank.get(0)!.slaves = 0;
+    const all = await call("scan", { addresses: null, gen: w.link!.gen }) as [number, unknown][];
+    expect(all.map(([a]) => a)).toEqual([0, 1, 2, 3]);
+  });
+  it("the CAN socket: the polling master answers there", async () => {
+    const { w, call } = await boot("bank4-full167", CAN);
+    const found = await call("scan", { addresses: null, gen: w.link!.gen }) as [number, unknown][];
+    expect(found.map(([a]) => a)).toEqual([0, 1, 2, 3]);
+  });
+});
+
 describe("board swaps refuse with the backend's codes (finding 10)", () => {
   it("a parameter write over the CAN socket: the column's board is gone → changed", async () => {
     const { w, call, installation } = await boot("one-full168-can", CAN);

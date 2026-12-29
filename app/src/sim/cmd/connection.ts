@@ -137,7 +137,7 @@ export const connection: Handlers = {
     const address = a.address as number;
     const p = w.packsOn(l.key).get(address);
     await w.clock.sleep(w.delay(p, 80));
-    if (!w.answers(p) || (l.bus === "pack" && w.only9600(p))) throw w.pick("keine Antwort (Timeout)", "timeout");
+    if (!w.answers(p) || (l.bus === "pack" && (w.only9600(p) || w.pollingMaster(l.key, p)))) throw w.pick("keine Antwort (Timeout)", "timeout");
     // the CAN socket: String 2 only over the binary service of a patched board
     const can = l.bus === "can";
     const uart1 = can ? !!p.build : undefined;

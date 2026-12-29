@@ -41,7 +41,10 @@ test("P1 read: columns, differences, stored state; a silent pack says why", asyn
   await sim.call("silent", 2, true);
   await readAll(page, sim);
   await shot("read-pack02-silent");
-  expect((await sim.state()).calls.filter((c) => c === "parameters").length).toBeGreaterThanOrEqual(7);
+  // the master polls its slaves: on RS485-1/2 only 01–03 are found and read, twice
+  const s = await sim.state();
+  expect(s.link?.polled).toEqual([1, 2, 3]);
+  expect(s.calls.filter((c) => c === "parameters").length).toBeGreaterThanOrEqual(6);
 });
 
 test("P1 board notices: blank and duplicate String 2", async ({ page, sim, shot }) => {

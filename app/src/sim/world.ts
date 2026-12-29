@@ -130,7 +130,7 @@ export class World {
     return p && (p.answers === "slow" || this.faults.has("pack:slow", p.address)) ? 1400 : base;
   }
   /** a master polling its slaves never answers on RS485-1/2 (`topic.buses`, the catalog's „reliable only without a
-   *  polling master“): parameter requests to it there go unanswered */
+   *  polling master“): the search, the poll rounds and every request to it there go unanswered; only its slaves answer */
   pollingMaster(key: string, p: SimPack): boolean {
     return this.port(key)?.bus === "pack" && p.address === 0 && this.masterPolls(this.packsOn(key)).length > 0;
   }
@@ -245,7 +245,7 @@ export class World {
     if (l.bus === "can" && this.answers(m)) send("system", { values: this.masterReport(packs, amps, bus), error: null });
     for (const a of this.polled) {
       const p = packs.get(a);
-      if (l.bus === "pack" && p && this.only9600(p)) { send("pack", { address: a, telemetry: null, status: null, error: "timeout", read_at: null }); continue; }
+      if (l.bus === "pack" && p && (this.only9600(p) || this.pollingMaster(l.key, p))) { send("pack", { address: a, telemetry: null, status: null, error: "timeout", read_at: null }); continue; }
       if (!this.answers(p)) { send("pack", { address: a, telemetry: null, status: null, error: this.pick("keine Antwort (Timeout)", "timeout"), read_at: null }); continue; }
       send("answer", null);
       const i = amps.get(a) ?? 0;
@@ -277,7 +277,7 @@ export class World {
   device51(key: string, a: number) {
     const p = this.packsOn(key).get(a);
     if (!this.answers(p)) return null;
-    if (this.port(key)?.bus === "pack" && this.only9600(p)) return null;
+    if (this.port(key)?.bus === "pack" && (this.only9600(p) || this.pollingMaster(key, p))) return null;
     return p.device();
   }
 
