@@ -2,7 +2,8 @@
 //! the whole result, against the caps a client gets (80 KiB and 20 000 numbers per result, 256 KiB per live transport
 //! response). Every task that adds fields extends the worst case here.
 
-use crate::live::{Bank, Generation, PackState};
+use crate::catalog::ExtSeen;
+use crate::live::{Bank, BoardRev, Firmware, Generation, Obs, ObsSource, PackMeta, PackState, Ticket};
 use crate::mcp::out;
 use openbms_proto::status::LimitState;
 use openbms_proto::{Status, SystemValues, Telemetry};
@@ -98,6 +99,18 @@ pub fn worst_generation(now: Instant) -> Generation {
         p.status.attempt(now, Some(worst_status(a)));
         p.interval = Some(std::time::Duration::from_millis(1234));
         g.packs.insert(a, p);
+        // every firmware observation, each of an unlisted build (the longest view, with its own reference)
+        let t = Ticket { link: 1, poll: None, address: a, board_rev: 7, seq: 1 };
+        let mut id = [0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x63, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0x00, 0x7F];
+        id[10] = a;
+        let info = openbms_proto::ExtInfo::parse(&id).unwrap();
+        let mut m = PackMeta { board: BoardRev { rev: 7, bound: Some(7) }, ..Default::default() };
+        m.firmware = Firmware {
+            oem: Some(Obs::new((255, 99), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
+            can: Some(Obs::new(Some(1), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
+            ext: Some(Obs::new(ExtSeen::Proven(info), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
+        };
+        g.meta.insert(a, m);
     }
     g.system.attempt(now, Some(worst_system()));
     g
@@ -117,7 +130,7 @@ fn the_worst_live_snapshot_fits_the_result_and_the_transport() {
     let g = worst_generation(now);
     let policy = crate::policy::Policy { enabled: true, ..Default::default() };
     let v = crate::live::snapshot(&g, &policy, now);
-    assert_eq!(v["packs"].as_array().unwrap().len(), 16);
+    assert_eq!((v["packs"].as_array().unwrap().len(), v["firmware"].as_array().unwrap().len()), (16, 16));
     let (bytes, numbers) = assert_fits("live_state", &v);
     eprintln!("live_state worst case: {bytes} bytes, {numbers} numbers");
     assert!(bytes <= crate::live::MAX_RESPONSE);

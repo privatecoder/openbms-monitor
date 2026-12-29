@@ -434,6 +434,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         packs.push(v);
     }
     head["packs"] = json!(packs);
+    head["firmware"] = firmware(g, now);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
         Some(s) => {
@@ -443,6 +444,43 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         None => Value::Null,
     };
     head
+}
+
+/// What was observed of each address's firmware on this link (D4): the OEM version, the CAN protocol by catalog code
+/// and label, the EXT identity with the catalog's expectation apart; `board_checked` only while every observation shown
+/// was made on the board this link's serial read bound.
+fn firmware(g: &Generation, now: Instant) -> Value {
+    let mut refs = crate::catalog::BuildRefs::default();
+    let mut out = vec![];
+    for (a, m) in &g.meta {
+        let fw = &m.firmware;
+        if fw.oem.is_none() && fw.can.is_none() && fw.ext.is_none() {
+            continue;
+        }
+        let oem = fw.oem.as_ref().and_then(|o| {
+            let (major, minor) = o.value.as_ref().ok()?;
+            Some(json!({ "version": crate::catalog::oem_text(*major, *minor), "age_s": o.age_s(now), "t_ms": o.at_ms, "source": o.source.as_str() }))
+        });
+        let can = fw.can.as_ref().and_then(|o| {
+            let code = o.value.as_ref().ok()?;
+            Some(match code.and_then(|c| crate::catalog::can_label(c).map(|l| (c, l))) {
+                Some((c, l)) => json!({ "code": c, "label": l, "age_s": o.age_s(now) }),
+                None => json!({ "code": null, "label": "unknown", "age_s": o.age_s(now) }),
+            })
+        });
+        let ext = fw.ext.as_ref().and_then(|o| {
+            let seen = o.value.as_ref().ok()?;
+            let mut v = crate::catalog::ext_view(seen, &mut refs);
+            v["age_s"] = json!(o.age_s(now));
+            v["t_ms"] = json!(o.at_ms);
+            v["source"] = json!(o.source.as_str());
+            Some(v)
+        });
+        let tickets = [fw.oem.as_ref().map(|o| o.ticket), fw.can.as_ref().map(|o| o.ticket), fw.ext.as_ref().map(|o| o.ticket)];
+        let checked = tickets.iter().flatten().all(|t| m.board.checked(t));
+        out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked }));
+    }
+    json!(out)
 }
 
 /// The endpoint's directory: per user and private (macOS: the per-user temp folder from `confstr`).
@@ -857,6 +895,48 @@ mod tests {
         assert_eq!(v["current_a"], -0.01, "the effective current while idle");
         assert_eq!(v["reported_current_a"], 0.0, "the raw one");
         assert_eq!(v["port_voltage_v"], 53.2);
+    }
+
+    fn info(hex: &str) -> openbms_proto::ExtInfo {
+        let b: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        openbms_proto::ExtInfo::parse(&b).unwrap()
+    }
+
+    /// A bank with every kind of finding: listed, unlisted, negative with numbers, negative without, and OEM only.
+    #[test]
+    fn the_firmware_list_of_a_mixed_bank() {
+        use crate::catalog::ExtSeen;
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let t = |address, board_rev| Ticket { link: 7, poll: None, address, board_rev, seq: 1 };
+        let ext = |address, seen| {
+            let mut m = PackMeta::default();
+            m.firmware.ext = Some(Obs::new(seen, t(address, 0), ObsSource::PackProbe, now, 5));
+            m
+        };
+        g.meta.insert(0, ext(0, ExtSeen::Proven(info("4558540510060D010608DFEC541BB319D039FE007F"))));
+        // an unlisted build: its ID never leaves
+        g.meta.insert(1, ext(1, ExtSeen::Proven(info("4558540510060D0106091122334455667788FE007F"))));
+        g.meta.insert(2, ext(2, ExtSeen::Negative(Some(info("4558540510060D0104091122334455667788FE000F")))));
+        g.meta.insert(3, ext(3, ExtSeen::Negative(None)));
+        let mut m = PackMeta { board: BoardRev { rev: 1, bound: Some(1) }, ..Default::default() };
+        m.firmware.oem = Some(Obs::new((16, 6), t(4, 1), ObsSource::Scan, now, 9));
+        m.firmware.can = Some(Obs::new(None, t(4, 1), ObsSource::Scan, now, 9));
+        g.meta.insert(4, m);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let fw = s["firmware"].as_array().unwrap();
+        assert_eq!(fw.len(), 5);
+        assert_eq!((fw[0]["ext"]["release"].as_str(), fw[0]["ext"]["state"].as_str(), fw[0]["board_checked"].as_bool()), (Some("EMU1101-EXT Full 1.6.8"), Some("proven"), Some(false)));
+        assert_eq!((fw[1]["ext"]["build_id"].is_null(), fw[1]["ext"]["build_ref"].as_str()), (true, Some("unlisted-1")));
+        assert_eq!((fw[2]["ext"]["state"].as_str(), fw[2]["ext"]["patch_minor"].as_u64(), fw[2]["ext"]["build_ref"].as_str()), (Some("negative"), Some(4), Some("unlisted-2")));
+        assert_eq!(fw[3]["ext"], json!({ "state": "negative", "age_s": 0, "t_ms": 5, "source": "pack_probe" }));
+        assert_eq!(fw[4]["oem"], json!({ "version": "16.06", "age_s": 0, "t_ms": 9, "source": "scan" }));
+        assert_eq!(fw[4]["can_protocol"], json!({ "code": null, "label": "unknown", "age_s": 0 }));
+        assert_eq!((fw[4]["ext"].is_null(), fw[4]["board_checked"].as_bool()), (true, Some(true)));
+        let text = s.to_string();
+        assert!(!text.contains("1122334455667788") && !text.contains("CAN:"), "{text}");
+        // metadata adds no answering pack
+        assert_eq!(s["packs"].as_array().unwrap().len(), 2);
     }
 
     #[test]
