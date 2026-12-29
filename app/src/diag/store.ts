@@ -84,6 +84,13 @@ export function olderBaselines(offsets: Record<number, Offset>, zeroAt: number |
 export const freshOnly = <T>(values: Record<number, T>, fresh: number[]): Record<number, T> =>
   Object.fromEntries(Object.entries(values).filter(([a]) => fresh.includes(Number(a)))) as Record<number, T>;
 
+/** A pack's line in the table, its two kinds of evidence apart: `live` from its current values (none: „no current
+ *  values“, never hidden behind a stored finding), `outer` the finding of the last outer measurement, a stored one
+ *  shown with its time. */
+export function rating(o: { live: boolean; innerHigh: boolean; outerHigh: boolean; zeroed: boolean }): { live: "noFresh" | "inner" | "ok" | null; outer: boolean } {
+  return { live: !o.live ? "noFresh" : o.innerHigh ? "inner" : o.zeroed ? "ok" : null, outer: o.outerHigh };
+}
+
 /** Reference voltage that applies to a pack. */
 export function refFor(addr: number, point: RefPoint, refs: Refs, pairs: Pair[]): number | undefined {
   if (point === "bus") return refs.bus;

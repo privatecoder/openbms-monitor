@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PackEntry } from "../store";
-import { FRESH_MS, freshOnly, isFresh, measureRows, olderBaselines, zeroOffsets } from "./store";
+import { FRESH_MS, freshOnly, isFresh, measureRows, olderBaselines, rating, zeroOffsets } from "./store";
 
 const NOW = 1_000_000;
 const pack = (address: number, current: number, age: number, ok = true): PackEntry => ({
@@ -44,5 +44,11 @@ describe("diagnosis freshness", () => {
 
   it("a silent pack's retained estimate is left out of what is compared", () => {
     expect(freshOnly({ 1: 2.5, 2: 9.9 }, [1])).toEqual({ 1: 2.5 });
+  });
+
+  it("a stored outer finding never hides that a pack has no current values", () => {
+    expect(rating({ live: false, innerHigh: false, outerHigh: true, zeroed: true })).toEqual({ live: "noFresh", outer: true });
+    expect(rating({ live: true, innerHigh: true, outerHigh: true, zeroed: true })).toEqual({ live: "inner", outer: true });
+    expect(rating({ live: true, innerHigh: false, outerHigh: false, zeroed: false })).toEqual({ live: null, outer: false });
   });
 });

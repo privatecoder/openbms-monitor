@@ -1,11 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { checkPairs, equalizes, gapTrend, neighbourPairs, offsetMaxMilliohm, pairedMeans, validPairs } from "./pairs";
+import { checkPairs, equalizes, gapTrend, neighbourPairs, offsetMaxMilliohm, pairedMeans, rosterPairs, validPairs } from "./pairs";
 import vectors from "./equalize.vectors.json";
 
 describe("pairs", () => {
   it("builds neighbour pairs and drops invalid ones", () => {
     expect(neighbourPairs([0, 1, 2, 3, 4])).toEqual([{ plus: 0, minus: 1 }, { plus: 2, minus: 3 }]);
     expect(validPairs([{ plus: 0, minus: 1 }, { plus: 1, minus: 2 }, { plus: 5, minus: 6 }], [0, 1, 2, 3])).toEqual([{ plus: 0, minus: 1 }]);
+  });
+  it("a configured pair with a polled member that never answered is named as left out, not dropped", () => {
+    // 00 and 01 polled, 01 never sent telemetry: the pair is kept against the roster and named
+    const r = rosterPairs([{ plus: 0, minus: 1 }, { plus: 2, minus: 3 }], [0, 1, 2, 3], [0, 2, 3]);
+    expect(r.pairs).toEqual([{ plus: 0, minus: 1 }, { plus: 2, minus: 3 }]);
+    expect(r.out).toEqual([{ plus: 0, minus: 1 }]);
+    // a pair with a pack that is not polled at all is not one of this bank's
+    expect(rosterPairs([{ plus: 0, minus: 5 }], [0, 1], [0, 1])).toEqual({ pairs: [], out: [] });
   });
   it("does not judge at 16 A per pack: equalizing currents dominate", () => {
     const I: Record<number, number> = { 0: 16.65, 1: 6.53, 2: 15.49, 3: 16.0, 4: 9.5, 5: 12.96, 6: 13.08, 7: 15.37, 8: 15.68, 9: 16.18, 10: 16.2, 11: 15.93 };
