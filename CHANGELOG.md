@@ -2,6 +2,14 @@
 
 All notable changes of OpenBMS Monitor. Newest first; the app shows this file in its About view.
 
+## Unreleased
+
+**New**
+
+- MCP: `firmware_state` tells per pack which firmware the app saw on its current board, with the version proof, the patch of its last parameter read, an open bootloader record and the last flash, kept apart from earlier boards and never taken from a flash log alone. The app now keeps the firmware it sees per board (a database migration with a backup copy); a pending bootloader record is shown only to the installation whose flash wrote it.
+- MCP: `live_state` adds, while a pack's status is fresh, its operating state, MOSFET and heater switches, limits, event bytes and alarms by severity; also port voltage, raw and idle current, the energy counters (650 kWh marked as ambiguous), the master's state words, the firmware seen on this connection and whether the recorder records this installation now.
+- MCP: new tools `system_rows` (the master's stored rows) and `recording_sessions` (sessions with bus and live or imported); `history_series` adds remaining capacity, ambient and power stage temperature, cycles and the master's cell extremes; the installation overview tells what is recorded for it and the span held; stored parameter states name the patch they were read under.
+
 ## 0.4.7-beta — 2026-12-29
 
 **New**
