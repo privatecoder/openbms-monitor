@@ -265,7 +265,7 @@ pub async fn installation_merge(state: State<'_, AppState>, source: String, targ
         return Err(maint::refused("merge-devices-differ"));
     }
     // the source's AI access grant goes first (under the policy lock until the merge is done), never to the target
-    let _policy = crate::ai_access::hold();
+    let _policy = crate::ai_access::hold(state.app.get())?;
     crate::ai_access::revoke_in(&_policy, state.app.get(), &source)?;
     let merged = {
         let mut h = state.history.lock().map_err(text)?;
@@ -304,7 +304,7 @@ pub async fn installation_delete(state: State<'_, AppState>, installation: Strin
     with_store(&state, |s| s.may_delete(&installation)).map_err(maint::store_refusal)?;
     // its AI access grant goes before its rows (a failed write refuses the delete); the lock is held until the end, so a
     // save validated before the delete cannot bring the grant back
-    let _policy = crate::ai_access::hold();
+    let _policy = crate::ai_access::hold(state.app.get())?;
     crate::ai_access::revoke_in(&_policy, state.app.get(), &installation)?;
     // the recording first: an installation without its store rows but with its recording would come back at the next
     // start as moved-in old data
@@ -425,9 +425,11 @@ pub async fn installation_import_apply(app: AppHandle, state: State<'_, AppState
     let applied = tauri::async_runtime::spawn_blocking(move || {
         let _held = held;
         // an import may create an installation under an id that existed before: no old AI access grant for it
-        let policy = crate::ai_access::hold();
+        let policy = crate::ai_access::hold(Some(&app2)).map_err(|_| "ai-access-unsaved".to_string())?;
+        // the bundle's id, as the import would create it; a bundle that cannot be read fails in `apply` below. An id not
+        // known here (or not checkable) gets no grant left from before (fail closed)
         if let Ok(id) = crate::installation_bundle::bundle_installation(&imports, &export_id) {
-            let exists = crate::maint::with_store_arc(&store, |s| Ok(s.installation(&id).is_ok())).unwrap_or(true);
+            let exists = crate::maint::with_store_arc(&store, |s| Ok(s.installation(&id).is_ok())).unwrap_or(false);
             if !exists {
                 crate::ai_access::revoke_in(&policy, Some(&app2), &id).map_err(|_| "ai-access-unsaved".to_string())?;
             }

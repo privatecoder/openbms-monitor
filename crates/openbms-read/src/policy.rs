@@ -128,6 +128,22 @@ pub fn current(root: Option<&DataRoot>) -> Policy {
     root.and_then(|r| r.read_small(schema::POLICY_FILE, MAX_BYTES)).and_then(|b| parse(&b).ok().flatten()).unwrap_or_default()
 }
 
+/// The policy file for a change (app side): the default when there is none, an error when it exists but cannot be read
+/// or is of an unknown or newer layout, so a change never treats an unreadable grant as absent.
+pub fn for_change(dir: &std::path::Path) -> Result<Policy, ()> {
+    let path = dir.join(schema::POLICY_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Policy::default()),
+        Err(_) => return Err(()),
+        Ok(_) => {}
+    }
+    let bytes = DataRoot::at(dir).and_then(|r| r.read_small(schema::POLICY_FILE, MAX_BYTES)).ok_or(())?;
+    match parse(&bytes) {
+        Ok(Some(p)) => Ok(p),
+        _ => Err(()),
+    }
+}
+
 /// Whether the policy a call was admitted under (`before`) still holds under `now` for its result: the scope must cover
 /// the admitted one (a result may depend on more than the installations it names, e.g. user datasheets or live data of
 /// „Nur ansehen“), and the expert switch must still be on for an expert result. Returns the code to answer with instead.

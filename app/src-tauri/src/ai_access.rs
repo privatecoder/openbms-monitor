@@ -23,12 +23,27 @@ pub fn current(dir: &Path) -> Policy {
 }
 
 static LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const LOCK_FILE: &str = "ai-access.lock";
 
-/// The policy lock, held across a save (check + write) and across an installation's delete, merge or import.
-pub struct Held(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+/// The policy lock, held across a save (check + write) and across an installation's delete, merge or import: the
+/// thread lock of this app and an exclusive lock on `ai-access.lock` in the data folder, so a second app running at
+/// the same time waits as well.
+pub struct Held {
+    _thread: std::sync::MutexGuard<'static, ()>,
+    _file: std::fs::File,
+}
 
-pub fn hold() -> Held {
-    Held(LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()))
+pub fn hold_dir(dir: &Path) -> Result<Held, String> {
+    let thread = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).map_err(|e| e.to_string())?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(Held { _thread: thread, _file: file })
+}
+
+/// `hold_dir` for a command: no lock, no change (fail closed).
+pub fn hold(app: Option<&AppHandle>) -> Result<Held, maint::MaintError> {
+    let dir = app.ok_or_else(|| maint::refused("ai-access-unsaved")).and_then(|a| data_dir(a).map_err(|_| maint::refused("ai-access-unsaved")))?;
+    hold_dir(&dir).map_err(|_| maint::refused("ai-access-unsaved"))
 }
 
 /// Write the policy atomically (under the lock); the folder must exist (the app created it at start).
@@ -59,7 +74,8 @@ pub fn normalized(mut p: Policy, existing: &[String]) -> Policy {
 /// The installation goes (deleted, merged into another) or comes back by import: no grant for its id. Read and written
 /// under the lock; a file that cannot be read stays off (nothing to remove).
 pub fn revoke(held: &Held, dir: &Path, installation: &str) -> Result<(), String> {
-    let p = current(dir);
+    // an existing file that cannot be read is no proof that there is no grant: refuse
+    let p = policy::for_change(dir).map_err(|_| "policy unreadable".to_string())?;
     let without = p.without(installation);
     if without != p {
         write(held, dir, &without)?;
@@ -131,11 +147,11 @@ pub async fn set_ai_access(app: AppHandle, state: State<'_, AppState>, policy: P
     let dir = data_dir(&app).map_err(maint::store_err)?;
     {
         // the check of the existing installations and the write without a delete or import in between
-        let held = hold();
+        let held = hold_dir(&dir).map_err(maint::store_err)?;
         let next = match maint::with_store(&state, |s| s.installations()) {
             Ok(list) => normalized(policy, &list.into_iter().map(|i| i.id).collect::<Vec<_>>()),
             // without the store: switching off and narrowing only (never a grant that might name a deleted id)
-            Err(_) if narrows(&policy, &current(&dir)) => Policy { version: openbms_read::policy::VERSION, ..policy },
+            Err(_) if !policy.enabled || policy::for_change(&dir).is_ok_and(|old| narrows(&policy, &old)) => Policy { version: openbms_read::policy::VERSION, ..policy },
             Err(e) => return Err(e),
         };
         write(&held, &dir, &next).map_err(maint::store_err)?;
@@ -199,16 +215,16 @@ mod tests {
         let d = dir("write");
         assert_eq!(current(&d), Policy::default(), "missing = off");
         let p = Policy { enabled: true, ..Policy::default() };
-        write(&hold(), &d, &p).unwrap();
+        write(&hold_dir(&d).unwrap(), &d, &p).unwrap();
         assert_eq!(current(&d), p);
-        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n != LOCK_FILE).collect();
         assert_eq!(names, vec!["ai-access.json".to_string()], "no temp file left");
     }
 
     #[test]
     fn a_deleted_installation_loses_its_grant_and_is_not_granted_again() {
         let d = dir("revoke");
-        let h = hold();
+        let h = hold_dir(&d).unwrap();
         write(&h, &d, &Policy { enabled: true, scope: only(&["a", "b"]), ..Policy::default() }).unwrap();
         revoke(&h, &d, "a").unwrap();
         assert_eq!(current(&d).scope, only(&["b"]));
@@ -245,13 +261,44 @@ mod tests {
     fn a_revoke_that_cannot_be_written_fails() {
         use std::os::unix::fs::PermissionsExt;
         let d = dir("revoke-fails");
-        let h = hold();
+        let h = hold_dir(&d).unwrap();
         write(&h, &d, &Policy { enabled: true, scope: only(&["a"]), ..Policy::default() }).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
         let r = revoke(&h, &d, "a");
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(r.is_err());
         assert!(current(&d).scope.allows("a"), "unchanged, and the delete is refused");
+    }
+
+    /// An existing policy that cannot be read is never taken for "no grant": the revoke (and so the delete) is refused.
+    #[test]
+    fn an_unreadable_policy_refuses_the_revoke() {
+        let d = dir("revoke-unreadable");
+        std::fs::write(d.join("ai-access.json"), "{\"version\":2}").unwrap();
+        let h = hold_dir(&d).unwrap();
+        assert!(revoke(&h, &d, "a").is_err(), "a newer layout");
+        std::fs::write(d.join("ai-access.json"), "{ broken").unwrap();
+        assert!(revoke(&h, &d, "a").is_err(), "unparsable");
+        std::fs::remove_file(d.join("ai-access.json")).unwrap();
+        assert!(revoke(&h, &d, "a").is_ok(), "no file: nothing to remove");
+    }
+
+    /// Two apps on the same data folder: the second waits for the first's lock (a file lock, not only a thread lock).
+    #[test]
+    fn a_second_writer_waits_for_the_lock_file() {
+        let d = dir("two-writers");
+        let other = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(d.join(LOCK_FILE)).unwrap();
+        other.lock().unwrap();
+        let d2 = d.clone();
+        let t = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let h = hold_dir(&d2).unwrap();
+            drop(h);
+            started.elapsed()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.unlock().unwrap();
+        assert!(t.join().unwrap() >= std::time::Duration::from_millis(250));
     }
 
     #[test]
