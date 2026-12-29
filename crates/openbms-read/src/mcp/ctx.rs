@@ -18,7 +18,12 @@ pub struct Ctx {
     pub shown: RefCell<Vec<String>>,
     /// the live endpoint (tests point it elsewhere)
     pub live: Option<PathBuf>,
+    /// every connection this call opened, with its own deadline: the watchdog interrupts it on cancellation or expiry
+    pub interrupts: Interrupts,
 }
+
+/// The interrupt handles of a call's open connections and their deadlines.
+pub type Interrupts = std::sync::Arc<std::sync::Mutex<Vec<(rusqlite::InterruptHandle, std::time::Instant)>>>;
 
 impl Ctx {
     /// A serial as this call may show it; full ones are remembered for re-masking.
@@ -31,11 +36,19 @@ impl Ctx {
 
     /// `maintenance.sqlite` for this call: never longer than the maintenance budget.
     pub fn maint(&self) -> Res<ReadTxn> {
-        db::open(self.root.as_ref(), DbFile::Maintenance, &self.deadline.within(db::MAINT_BUDGET), |_| Ok(()))
+        self.watched(db::open(self.root.as_ref(), DbFile::Maintenance, &self.deadline.within(db::MAINT_BUDGET), |_| Ok(()))?)
     }
 
     pub fn history(&self) -> Res<ReadTxn> {
-        db::open(self.root.as_ref(), DbFile::History, &self.deadline, |_| Ok(()))
+        self.watched(db::open(self.root.as_ref(), DbFile::History, &self.deadline, |_| Ok(()))?)
+    }
+
+    /// A connection opened elsewhere (the SQL tool's), watched like the others.
+    pub fn watched(&self, t: ReadTxn) -> Res<ReadTxn> {
+        if let Ok(mut v) = self.interrupts.lock() {
+            v.push((t.interrupt_handle(), t.deadline.at));
+        }
+        Ok(t)
     }
 
     /// The installations in scope (archived ones too), each with its label number.

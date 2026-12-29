@@ -69,7 +69,7 @@ impl Code {
             Code::RestartRequired => "OpenBMS Monitor was updated: restart the MCP client.",
             Code::Deadline => "The request took too long: ask for a shorter range or fewer packs.",
             Code::Cancelled => "The request was cancelled.",
-            Code::RangeTooLarge => "The answer would be too large even for one item: ask for a shorter range.",
+            Code::RangeTooLarge => "The answer would be too large: ask for a shorter range, or fewer packs or metrics.",
             Code::SqlRejected => "The query was rejected: only one numeric SELECT on the documented views is allowed.",
             Code::Internal => "An internal error occurred.",
         }

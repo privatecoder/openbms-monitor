@@ -8,7 +8,7 @@ use crate::query::health::Pair;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Every SQL text of this module, for the column allow-list test.
-pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIASES, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
+pub const QUERIES: &[&str] = &[Q_INSTALLATIONS, Q_BOARDS, Q_ALIASES, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_OLDER, Q_SNAPSHOT_PLACES, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid";
 const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone FROM boards WHERE installation = ?1
@@ -18,10 +18,13 @@ const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installat
 const Q_LAYOUT: &str = "SELECT groups, pairs FROM layout WHERE installation = ?1";
 const Q_DEVICES: &str = "SELECT data FROM devices WHERE installation = ?1";
 const Q_SNAPSHOTS: &str = "SELECT id, address, bms_serial, at, kind FROM param_snapshots WHERE installation = ?1 AND (?2 IS NULL OR address = ?2)
-  AND id < ?3 AND id <= ?4 ORDER BY id DESC LIMIT ?5";
+  AND (at < ?3 OR (at = ?3 AND id < ?4)) AND id <= ?5 ORDER BY at DESC, id DESC LIMIT ?6";
 const Q_SNAPSHOT: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE id = ?1 AND installation = ?2";
 const Q_SNAPSHOT_PLACE: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
-  ORDER BY at DESC, id DESC LIMIT 200";
+  ORDER BY at DESC, id DESC LIMIT 5000";
+const Q_SNAPSHOT_OLDER: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
+  AND (at < ?3 OR (at = ?3 AND id < ?4)) ORDER BY at DESC, id DESC LIMIT 5000";
+const Q_SNAPSHOT_PLACES: &str = "SELECT DISTINCT address FROM param_snapshots WHERE installation = ?1 ORDER BY address";
 const Q_ARCHIVE: &str = "SELECT id, record, read_at FROM bms_records WHERE installation = ?1 AND address = ?2 AND id > ?3 AND id <= ?4 ORDER BY id LIMIT ?5";
 const Q_ARCHIVE_STATS: &str = "SELECT COUNT(*), MAX(read_at), MAX(id) FROM bms_records WHERE installation = ?1 AND address = ?2";
 const Q_LOGS: &str = "SELECT id, address, at, kind, release, result FROM logs WHERE installation = ?1 AND (at < ?2 OR (at = ?2 AND id < ?3)) AND id <= ?4
@@ -162,11 +165,12 @@ pub struct Snap {
     pub block: Vec<u8>,
 }
 
-/// Snapshots newest first (by id), below `before` and at or below the high-water mark `hwm`.
-pub fn snapshots(c: &Connection, inst: &str, address: Option<u8>, before: i64, hwm: i64, limit: usize) -> Res<Vec<Snap>> {
+/// Snapshots newest first (by time, then id, as the app orders them), before (`at`, `id`) and at or below the
+/// high-water mark `hwm` (an id).
+pub fn snapshots(c: &Connection, inst: &str, address: Option<u8>, before: (i64, i64), hwm: i64, limit: usize) -> Res<Vec<Snap>> {
     let mut st = c.prepare_cached(Q_SNAPSHOTS).or_fail()?;
     let rows = st
-        .query_map(params![inst, address, before, hwm, limit as i64], |r| {
+        .query_map(params![inst, address, before.0, before.1, hwm, limit as i64], |r| {
             Ok(Snap { id: r.get(0)?, address: r.get(1)?, bms_serial: r.get(2)?, at: r.get(3)?, kind: r.get(4)?, block: vec![] })
         })
         .or_fail()?
@@ -184,6 +188,30 @@ pub fn place_snapshots(c: &Connection, inst: &str, address: u8) -> Res<Vec<Snap>
     let mut st = c.prepare_cached(Q_SNAPSHOT_PLACE).or_fail()?;
     let rows = st.query_map(params![inst, address], snap_row).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
     Ok(rows)
+}
+
+/// The blocks of a place older than (`at`, `id`), newest first: the history the unconfirmed-switch rule looks at.
+pub fn older_snapshots(c: &Connection, inst: &str, address: u8, at: i64, id: i64) -> Res<Vec<Snap>> {
+    let mut st = c.prepare_cached(Q_SNAPSHOT_OLDER).or_fail()?;
+    let rows = st.query_map(params![inst, address, at, id], snap_row).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    Ok(rows)
+}
+
+/// The block the app shows for each place (`maint_store::latest_snapshots`): the newest read or written block of the
+/// current board, else the newest at all, with the unconfirmed-switch flag.
+pub fn latest_per_place(c: &Connection, inst: &str, boards: &[Board]) -> Res<Vec<(Snap, bool)>> {
+    let mut st = c.prepare_cached(Q_SNAPSHOT_PLACES).or_fail()?;
+    let addresses: Vec<u8> = st.query_map([inst], |r| r.get(0)).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    let mut out = vec![];
+    for a in addresses {
+        let all = place_snapshots(c, inst, a)?;
+        let current = boards.iter().find(|b| b.address == a && b.current);
+        let shown = |x: &Snap| x.kind == "read" || x.kind == "written";
+        let Some(i) = all.iter().position(|x| shown(x) && board_of(x.bms_serial.as_deref(), current) == "current").or(all.iter().position(shown)) else { continue };
+        let flag = switches_unconfirmed(&all[i], &all[i + 1..]);
+        out.push((all[i].clone(), flag));
+    }
+    Ok(out)
 }
 
 fn snap_row(r: &rusqlite::Row) -> rusqlite::Result<Snap> {

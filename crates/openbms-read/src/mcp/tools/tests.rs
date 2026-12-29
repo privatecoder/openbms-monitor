@@ -12,8 +12,15 @@ use std::time::{Duration, Instant};
 
 const POLICY: &str = "{\"version\":1,\"enabled\":true,\"scope\":\"all\",\"full_serials\":false,\"sql\":true}";
 
+/// The heap-limit test lowers SQLite's process-wide limit: the other tests here wait while it runs.
+static HEAP: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    HEAP.read().unwrap_or_else(|e| e.into_inner())
+}
+
 fn ctx(dir: &std::path::Path, secs: u64) -> Ctx {
-    Ctx { root: DataRoot::at(dir), policy: Policy { enabled: true, sql: true, ..Policy::default() }, deadline: Deadline::after(Duration::from_secs(secs)), shown: Default::default(), live: None }
+    Ctx { root: DataRoot::at(dir), policy: Policy { enabled: true, sql: true, ..Policy::default() }, deadline: Deadline::after(Duration::from_secs(secs)), shown: Default::default(), live: None, interrupts: Default::default() }
 }
 
 fn t(ms: i64) -> String {
@@ -22,6 +29,7 @@ fn t(ms: i64) -> String {
 
 #[test]
 fn events_with_tied_start_times_page_without_loss_or_repeat() {
+    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-tied");
     let base = crate::fixture::rich(&dir, POLICY);
     {
@@ -54,6 +62,7 @@ fn events_with_tied_start_times_page_without_loss_or_repeat() {
 
 #[test]
 fn a_growing_archive_ends_at_the_first_pages_high_water_mark() {
+    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-archive");
     crate::fixture::rich(&dir, POLICY);
     let c = ctx(&dir, 10);
@@ -72,6 +81,7 @@ fn a_growing_archive_ends_at_the_first_pages_high_water_mark() {
 
 #[test]
 fn a_cursor_after_the_scope_narrowed_is_refused() {
+    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-narrow");
     crate::fixture::rich(&dir, POLICY);
     let c = ctx(&dir, 10);
@@ -85,12 +95,15 @@ fn a_cursor_after_the_scope_narrowed_is_refused() {
 /// One pack with rows 10 s apart: a gap (not integrated), a session boundary (not bridged), and a local day.
 #[test]
 fn the_daily_integration_skips_gaps_and_session_boundaries() {
+    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-daily");
     let base = crate::fixture::rich(&dir, POLICY);
     let day0 = base - 3 * 86_400_000;
     {
         let h = Connection::open(dir.join("history.sqlite")).unwrap();
         h.execute("INSERT INTO sessions(id, site, bus, source, first, last) VALUES(3, 'inst-a', 'can', '', ?1, ?2)", [day0, day0 + 100_000_000]).unwrap();
+        // the rows lie inside their sessions
+        h.execute("UPDATE sessions SET first = ?1 WHERE id = 1", [day0]).unwrap();
         let row = |t: i64, session: i64| {
             h.execute(
                 "INSERT INTO pack(site, pack, t, session, n, current, spread_lo, spread_hi, i_lo, i_hi) VALUES(1, 5, ?1, ?2, 1, 36000, 1, 1, 36000, 36000)",
@@ -119,6 +132,7 @@ fn the_daily_integration_skips_gaps_and_session_boundaries() {
 /// A maintenance read never holds its SHARED lock beyond the 2 s budget, so the app's next commit waits at most that.
 #[test]
 fn the_maintenance_budget_bounds_a_waiting_commit() {
+    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-lock");
     crate::fixture::rich(&dir, POLICY);
     let path = dir.join("maintenance.sqlite");
@@ -144,6 +158,7 @@ fn the_maintenance_budget_bounds_a_waiting_commit() {
 /// Compaction-like writes of the app while a long report runs: the report reads one snapshot (WAL), never a mix.
 #[test]
 fn a_report_reads_one_snapshot_while_the_app_writes() {
+    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-snapshot");
     let base = crate::fixture::rich(&dir, POLICY);
     let c = ctx(&dir, 60);
@@ -166,6 +181,7 @@ fn a_report_reads_one_snapshot_while_the_app_writes() {
 /// The hard heap limit holds against a large GROUP BY: the call fails with a code, the process stays.
 #[test]
 fn a_query_over_the_memory_limit_answers_with_a_code() {
+    let _heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     let dir = crate::fixture::temp_dir("tools-heap");
     crate::fixture::rich(&dir, POLICY);
     // a small limit for this test process only, restored afterwards
@@ -183,6 +199,7 @@ fn a_query_over_the_memory_limit_answers_with_a_code() {
 
 #[test]
 fn a_whole_year_of_one_pack_pages_in_health_report_and_daily_summary() {
+    let _heap = shared();
     let dir = crate::fixture::temp_dir("tools-year");
     let base = crate::fixture::rich(&dir, POLICY);
     // the recording spans the year (the report is clamped to it)
@@ -203,4 +220,119 @@ fn a_whole_year_of_one_pack_pages_in_health_report_and_daily_summary() {
         }
         assert!(pages >= 6, "a year in pages of at most 60 (report) or 31 (daily) days");
     }
+}
+
+#[test]
+fn forged_cursors_are_field_errors_never_panics() {
+    let _heap = shared();
+    use crate::mcp::cursor::Cursor;
+    let dir = crate::fixture::temp_dir("tools-forged");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 10);
+    let scope = c.policy.scope_tag();
+    let forge = |tool: &str, args: &Value, keys: &[&str], key: Vec<i64>| {
+        Cursor { tool: tool.into(), inst: "inst-a".into(), scope, filter: crate::mcp::cursor::filter_hash(args, keys), key, hwm: 5 }.encode()
+    };
+    let range = json!({ "installation": "inst-a", "from": t(base - 86_400_000), "to": t(base + 3_600_000) });
+    type Case<'a> = (super::Run, &'a str, Value, Vec<&'a str>, Vec<i64>);
+    let cases: Vec<Case> = vec![
+        (inst::firmware_logs, "firmware_logs", json!({ "installation": "inst-a" }), vec![], vec![]),
+        (inst::parameter_snapshots, "parameter_snapshots", json!({ "installation": "inst-a" }), vec!["address"], vec![1, -4]),
+        (analysis::health_report, "health_report", range.clone(), vec!["from", "to", "packs", "pairs"], vec![-1, 0, 0, 0]),
+        (rec::daily_summary, "daily_summary", range.clone(), vec!["from", "to", "packs"], vec![base, base + 1000, 7, 99, 0]),
+        (rec::events, "events", range.clone(), vec!["from", "to", "packs", "severity"], vec![1]),
+    ];
+    for (run, tool, mut args, keys, key) in cases {
+        let filter_args = args.clone();
+        args["cursor"] = json!(forge(tool, &filter_args, &keys, key));
+        let e = run(&c, &args).err().unwrap_or_else(|| panic!("{tool} accepted a forged cursor"));
+        assert_eq!((e.code, e.field), (Code::InvalidArgument, Some("cursor")), "{tool}");
+    }
+    // a history key before `from` does not widen the range
+    let args = json!({ "installation": "inst-a", "pack": 1, "from": t(base + 1_800_000), "to": t(base + 3_600_000) });
+    let mut a = args.clone();
+    a["cursor"] = json!(forge("history_rows", &args, &["pack", "from", "to"], vec![0]));
+    assert_eq!(rec::history_rows(&c, &a).err().unwrap().field, Some("cursor"));
+}
+
+#[test]
+fn a_chart_of_sixteen_packs_and_every_metric_fits_on_a_coarser_grid() {
+    let _heap = shared();
+    let dir = crate::fixture::temp_dir("tools-series16");
+    let base = crate::fixture::rich(&dir, POLICY);
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        let tx = h.unchecked_transaction().unwrap();
+        for pack in 2..16i64 {
+            for i in 0..600i64 {
+                tx.execute(
+                    "INSERT INTO pack(site, pack, t, session, n, current, soc, voltage, cell_max, cell_min, temp_max, temp_min) VALUES(1, ?1, ?2, 1, 1, 12345, 512, 5321, 3312, 3301, 215, 199)",
+                    params![pack, base + i * 10_000 + pack],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let c = ctx(&dir, 10);
+    let all = ["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct", "voltage_v", "temp_max_c", "temp_min_c"];
+    let v = rec::history_series(&c, &json!({ "installation": "inst-a", "packs": (0..16).collect::<Vec<_>>(), "metrics": all, "from": t(base), "to": t(base + 6_000_000), "max_points": 2000 }))
+        .unwrap()
+        .value;
+    assert!(crate::mcp::out::cost(&v).0 <= crate::mcp::out::MAX_BYTES);
+    assert!(v["points"].as_u64().unwrap() >= 4);
+    let dup = rec::history_series(&c, &json!({ "installation": "inst-a", "metrics": ["soc_pct", "soc_pct"], "from": t(base), "to": t(base + 1000) }));
+    assert_eq!(dup.err().unwrap().field, Some("metrics"));
+}
+
+/// The pages of a period add up to one integration over all of it: an interval across a page boundary counts once.
+#[test]
+fn daily_pages_add_up_across_their_boundaries() {
+    let _heap = shared();
+    let dir = crate::fixture::temp_dir("tools-daily-pages");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let day0 = base - 40 * 86_400_000;
+    let n = 40 * 1440i64;
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute("INSERT INTO sessions(id, site, bus, source, first, last) VALUES(4, 'inst-a', 'can', '', ?1, ?2)", [day0, base]).unwrap();
+        let tx = h.unchecked_transaction().unwrap();
+        // 10 A every minute for 40 days on pack 6
+        for i in 0..n {
+            tx.execute("INSERT INTO pack(site, pack, t, session, n, current, spread_lo, spread_hi, i_lo, i_hi) VALUES(1, 6, ?1, 4, 1, 10000, 1, 1, 10000, 10000)", [day0 + 30_000 + i * 60_000]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let c = ctx(&dir, 60);
+    let mut a = json!({ "installation": "inst-a", "packs": [6], "from": t(day0), "to": t(day0 + n * 60_000) });
+    let (mut total, mut pages) = (0.0, 0);
+    loop {
+        let v = rec::daily_summary(&c, &a).unwrap().value;
+        total += v["days"].as_array().unwrap().iter().filter_map(|d| d["ah_charged"].as_f64()).sum::<f64>();
+        pages += 1;
+        match v["cursor"].as_str() {
+            Some(cur) => a["cursor"] = json!(cur),
+            None => break,
+        }
+    }
+    assert!(pages >= 2);
+    // from the first row (30 s in) to the last: 10 A over the span, each day rounded to 0.01 Ah
+    let span_h = ((n - 1) * 60_000) as f64 / 3_600_000.0;
+    assert!((total - 10.0 * span_h).abs() < 0.3, "{total} vs {}", 10.0 * span_h);
+}
+
+/// An imported older block gets a new id but keeps its time: the newest by time is shown, as in the app.
+#[test]
+fn the_newest_block_is_the_newest_by_time() {
+    let _heap = shared();
+    let dir = crate::fixture::temp_dir("tools-snaporder");
+    crate::fixture::rich(&dir, POLICY);
+    {
+        let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+        m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 1, 'SYN4', 1, 'read', ?1)", [crate::fixture::param_block(1, [0; 8])]).unwrap();
+    }
+    let c = ctx(&dir, 10);
+    let o = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let p1 = o["places"].as_array().unwrap().iter().find(|p| p["address"] == 1).unwrap();
+    assert_eq!(p1["newest_parameter_snapshot"]["id"], 4, "not the imported old one (id 5)");
 }

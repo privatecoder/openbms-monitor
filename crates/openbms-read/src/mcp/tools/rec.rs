@@ -6,7 +6,7 @@ use crate::catalog;
 use crate::db::ReadTxn;
 use crate::error::{Code, Fail, OrFail, Res};
 use crate::mcp::ctx::{opt_bool, opt_pack, opt_str, opt_u64, pack_arg, packs_arg, range, str_arg, Ctx};
-use crate::mcp::cursor::{filter_hash, Cursor};
+use crate::mcp::cursor::{filter_hash, Cursor, DayPage};
 use crate::mcp::out::{self, Budget};
 use crate::query::cell_analysis::RAW_SQL;
 use crate::query::series::{unblob_i16, unblob_u16};
@@ -99,25 +99,32 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
     let asked = packs_arg(args, "packs")?;
     let metrics: Vec<&str> = match args.get("metrics") {
         None | Some(Value::Null) => DEFAULT_METRICS.to_vec(),
-        Some(Value::Array(a)) => a.iter().map(|m| m.as_str().and_then(|m| METRICS.iter().find(|x| **x == m).copied()).ok_or(Fail::arg("metrics"))).collect::<Res<_>>()?,
+        Some(Value::Array(a)) if !a.is_empty() && a.len() <= METRICS.len() => {
+            let m: Vec<&str> = a.iter().map(|m| m.as_str().and_then(|m| METRICS.iter().find(|x| **x == m).copied()).ok_or(Fail::arg("metrics"))).collect::<Res<_>>()?;
+            // each metric once
+            if (1..m.len()).any(|k| m[..k].contains(&m[k])) {
+                return Err(Fail::arg("metrics"));
+            }
+            m
+        }
         _ => return Err(Fail::arg("metrics")),
     };
     let system = opt_bool(args, "system", false)?;
     let cells_pack = opt_pack(args, "cells_pack")?;
-    let max_points = opt_u64(args, "max_points", 120, 2000)? as usize;
+    let asked_points = opt_u64(args, "max_points", 120, 2000)? as usize;
     let h = ctx.history()?;
     let packs = packs_of(&h, &inst.id, asked)?;
-    // points × series within the value cap: the grid gets coarser, never the series fewer
     let cell_count: usize = match cells_pack {
         Some(p) => h
             .conn
             .query_row("SELECT IFNULL(MAX(length(cells)), 0) / 2 FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) AND pack = ?2 AND t >= ?3 AND t <= ?4", params![inst.id, p, from, to], |r| r.get::<_, i64>(0))
-            .or_fail()? as usize,
+            .or_fail()?
+            .clamp(0, 64) as usize,
         None => 0,
     };
-    let n_series = (packs.len() * metrics.len() + if system { 6 } else { 0 } + cell_count).max(1);
-    let max_points = max_points.min(out::MAX_NUMBERS / n_series - 1).max(1);
-    let s = crate::query::series::series(&h.conn, &inst.id, from, to, &packs, cells_pack, max_points, false).map_err(|e| h.fail_of(&e))?;
+    // the series and the time axis; the grid gets coarser until both caps hold, never the series fewer
+    let n_series = packs.len() * metrics.len() + if system { 6 } else { 0 } + cell_count + 1;
+    let mut points = asked_points.min((out::MAX_NUMBERS / n_series).saturating_sub(1)).max(1);
     let raw_from: Option<i64> = h
         .conn
         .query_row(
@@ -126,10 +133,27 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
             |r| r.get(0),
         )
         .or_fail()?;
+    loop {
+        ctx.deadline.check()?;
+        let value = series_value(&h, &inst.id, from, to, &packs, &metrics, system, cells_pack, points, raw_from)?;
+        let (bytes, numbers) = out::cost(&value);
+        if bytes <= out::MAX_BYTES && numbers <= out::MAX_NUMBERS {
+            return Ok(Out { value, insts: vec![inst.id] });
+        }
+        if points <= 4 {
+            return Err(Fail::new(Code::RangeTooLarge, 80));
+        }
+        points /= 2;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metrics: &[&str], system: bool, cells_pack: Option<u8>, points: usize, raw_from: Option<i64>) -> Res<Value> {
+    let s = crate::query::series::series(&h.conn, site, from, to, packs, cells_pack, points, false).map_err(|e| h.fail_of(&e))?;
     let mut by_pack = Map::new();
     for (p, c) in &s.packs {
         let mut m = Map::new();
-        for metric in &metrics {
+        for metric in metrics {
             let col: Vec<Value> = match *metric {
                 "cell_range_mv" => c.cell_max.iter().zip(&c.cell_min).map(|(a, b)| out::mv_f(a.zip(*b).map(|(a, b)| (a - b) * 1000.0))).collect(),
                 "cell_min_v" => c.cell_min.iter().map(|v| out::f(*v, 3)).collect(),
@@ -154,16 +178,12 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
         None
     };
     let cells: Vec<Value> = s.cells.iter().map(|c| Value::Array(c.iter().map(|v| out::f(*v, 3)).collect())).collect();
-    let value = json!({
-        "from_t": out::t(s.from), "to_t": out::t(s.to), "step_s": out::f(Some(s.step / 1000.0), 1), "x_t_ms": s.x, "packs": by_pack, "system": sys,
+    Ok(json!({
+        "from_t": out::t(s.from), "to_t": out::t(s.to), "step_s": out::f(Some(s.step / 1000.0), 1), "points": s.x.len(), "x_t_ms": s.x, "packs": by_pack, "system": sys,
         "cells_pack": cells_pack, "cells_v": cells, "raw_from_t": out::t_opt(raw_from), "time_zone": out::time_zone(),
         "reductions": { "cell_range_mv": "bucket max of cell maxima minus min of cell minima (not simultaneous)", "cell_min_v": "min", "cell_max_v": "max", "current_a": "mean", "soc_pct": "mean", "voltage_v": "mean", "temp_max_c": "max", "temp_min_c": "min" },
         "gaps": "empty buckets are null; nothing is carried forward",
-    });
-    if out::cost(&value).0 > out::MAX_BYTES {
-        return Err(Fail::new(Code::RangeTooLarge, 80));
-    }
-    Ok(Out { value, insts: vec![inst.id] })
+    }))
 }
 
 pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -175,23 +195,28 @@ pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
     }
     let limit = opt_u64(args, "limit", 100, 300)? as usize;
     let filter = filter_hash(args, &["pack", "from", "to"]);
-    let resume = Cursor::resume(super::cursor_arg(args)?, "history_rows", &inst.id, ctx.policy.scope_tag(), filter)?;
+    let resume = Cursor::resume(super::cursor_arg(args)?, "history_rows", &inst.id, ctx.policy.scope_tag(), filter, 1..=1)?;
     let h = ctx.history()?;
     let Some(sid) = site_id(&h, &inst.id)? else { return Ok(Out { value: json!({ "rows": [], "cursor": null }), insts: vec![inst.id] }) };
     let hwm = match &resume {
         Some(c) => c.hwm,
         None => h.conn.query_row("SELECT IFNULL(MAX(t), 0) FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4", params![sid, pack, from, to], |r| r.get(0)).or_fail()?,
     };
-    let after = resume.as_ref().map_or(from - 1, |c| c.key[0]);
+    // a continuation stays inside the requested range whatever its key says
+    let after = match &resume {
+        Some(c) if (from - 1..=to).contains(&c.key[0]) => c.key[0],
+        Some(_) => return Err(Fail::arg("cursor")),
+        None => from - 1,
+    };
     let mut st = h
         .conn
         .prepare(&format!(
             "SELECT t, n, current, soc, voltage, remaining, cycles, cell_min, cell_max, spread_lo, spread_hi, i_lo, i_hi, temp_min, temp_max, ambient, mosfet,
                     cells, temps, balancing, bal_rows, bal_n, {RAW_SQL}
-             FROM pack WHERE site = ?1 AND pack = ?2 AND t > ?3 AND t <= ?4 AND t <= ?5 ORDER BY t LIMIT ?6"
+             FROM pack WHERE site = ?1 AND pack = ?2 AND t > ?3 AND t >= ?7 AND t <= ?4 AND t <= ?5 ORDER BY t LIMIT ?6"
         ))
         .or_fail()?;
-    let mut rows = st.query(params![sid, pack, after, to, hwm, limit as i64 + 1]).or_fail()?;
+    let mut rows = st.query(params![sid, pack, after, to, hwm, limit as i64 + 1, from]).or_fail()?;
     let mut budget = Budget::new(1024);
     let (mut items, mut next, mut last) = (vec![], None, after);
     while let Some(r) = rows.next().or_fail()? {
@@ -232,14 +257,29 @@ pub fn events(ctx: &Ctx, args: &Value) -> Res<Out> {
     let lang = catalog::lang(opt_str(args, "lang")?);
     let limit = opt_u64(args, "limit", 200, 1000)? as usize;
     let filter = filter_hash(args, &["from", "to", "packs", "severity"]);
-    let resume = Cursor::resume(super::cursor_arg(args)?, "events", &inst.id, ctx.policy.scope_tag(), filter)?;
+    let resume = Cursor::resume(super::cursor_arg(args)?, "events", &inst.id, ctx.policy.scope_tag(), filter, 2..=2)?;
     let h = ctx.history()?;
     let in_packs = packs.as_ref().map_or(String::new(), |p| format!("AND pack IN ({})", crate::query::series::pack_list(p)));
+    // the high-water mark of this very query (site, period, packs, severity): nothing about other installations
     let hwm = match &resume {
         Some(c) => c.hwm,
-        None => h.conn.query_row("SELECT IFNULL(MAX(id), 0) FROM events", [], |r| r.get(0)).or_fail()?,
+        None => h
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT IFNULL(MAX(id), 0) FROM events WHERE session IN (SELECT id FROM sessions WHERE site = ?1) AND start <= ?3 AND COALESCE(end, ?3) >= ?2 {in_packs}
+                       AND (?4 IS NULL OR severity = ?4)"
+                ),
+                params![inst.id, from, to, severity],
+                |r| r.get(0),
+            )
+            .or_fail()?,
     };
-    let (after_start, after_id) = resume.as_ref().map_or((i64::MIN, i64::MIN), |c| (c.key[0], c.key[1]));
+    let (after_start, after_id) = match &resume {
+        Some(c) if c.key[0] <= to && c.key[1] >= 0 => (c.key[0], c.key[1]),
+        Some(_) => return Err(Fail::arg("cursor")),
+        None => (i64::MIN, i64::MIN),
+    };
     let sql = format!(
         "SELECT id, pack, key, severity, start, end FROM events WHERE session IN (SELECT id FROM sessions WHERE site = ?1)
            AND start <= ?3 AND COALESCE(end, ?3) >= ?2 AND id <= ?4 AND (start > ?5 OR (start = ?5 AND id > ?6)) {in_packs}
@@ -315,36 +355,32 @@ fn median(v: &mut [i64]) -> Option<i64> {
     Some(v[v.len() / 2])
 }
 
-/// Daily throughput of one pack over local days `days` (boundaries), within [from, to].
+/// Each session's median interval between raw rows, from its first answers (at most 10 000): the same threshold
+/// whichever page asks.
+fn session_median(h: &ReadTxn, sid: i64, pack: u8, session: i64) -> Res<Option<i64>> {
+    let first: Option<i64> = h.conn.query_row("SELECT first FROM sessions WHERE id = ?1", [session], |r| r.get(0)).optional().or_fail()?.flatten();
+    let mut st = h
+        .conn
+        .prepare_cached(&format!("SELECT t FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND session = ?4 AND {RAW_SQL} ORDER BY t LIMIT 10001"))
+        .or_fail()?;
+    let ts: Vec<i64> = st.query_map(params![sid, pack, first.unwrap_or(i64::MIN), session], |r| r.get(0)).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    let mut gaps: Vec<i64> = ts.windows(2).map(|w| w[1] - w[0]).collect();
+    Ok(median(&mut gaps))
+}
+
+/// Daily throughput of one pack over local days `days` (boundaries), within [from, to]. The row before the page and
+/// the row after it are read too, so an interval across a page boundary is counted once, on its own side.
 fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) -> Res<Vec<DayFlow>> {
     let (lo, hi) = (days[0].max(from), days[days.len() - 1].min(to));
     let mut flows: Vec<DayFlow> = (0..days.len() - 1).map(|_| DayFlow::default()).collect();
-    let sql = format!("SELECT t, session, current, soc, remaining, cycles, {RAW_SQL} FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t < ?4 ORDER BY t");
-    // first pass: each session's median interval between raw rows
-    let mut gaps: std::collections::HashMap<i64, Vec<i64>> = Default::default();
-    {
-        let mut st = h.conn.prepare_cached(&sql).or_fail()?;
-        let mut rows = st.query(params![sid, pack, lo, hi]).or_fail()?;
-        let mut prev: Option<(i64, i64)> = None;
-        while let Some(r) = rows.next().or_fail()? {
-            let (t, session, raw): (i64, i64, bool) = (r.get(0).or_fail()?, r.get(1).or_fail()?, r.get(6).or_fail()?);
-            if !raw {
-                prev = None;
-                continue;
-            }
-            if let Some((pt, ps)) = prev {
-                if ps == session {
-                    gaps.entry(session).or_default().push(t - pt);
-                }
-            }
-            prev = Some((t, session));
-        }
-    }
-    let medians: std::collections::HashMap<i64, i64> = gaps.into_iter().filter_map(|(s, mut g)| median(&mut g).map(|m| (s, m))).collect();
+    let before: Option<i64> = h.conn.query_row("SELECT MAX(t) FROM pack WHERE site = ?1 AND pack = ?2 AND t < ?3", params![sid, pack, lo], |r| r.get(0)).or_fail()?;
+    let after: Option<i64> = h.conn.query_row("SELECT MIN(t) FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3", params![sid, pack, hi], |r| r.get(0)).or_fail()?;
+    let sql = format!("SELECT t, session, current, soc, remaining, cycles, {RAW_SQL} FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4 ORDER BY t");
+    let mut medians: std::collections::HashMap<i64, Option<i64>> = Default::default();
     let mut st = h.conn.prepare_cached(&sql).or_fail()?;
-    let mut rows = st.query(params![sid, pack, lo, hi]).or_fail()?;
+    let mut rows = st.query(params![sid, pack, before.unwrap_or(lo), after.unwrap_or(hi)]).or_fail()?;
     let mut prev: Option<(i64, i64, f64)> = None;
-    let day_of = |t: i64| days.windows(2).position(|w| t >= w[0] && t < w[1]);
+    let day_of = |t: i64| days.windows(2).position(|w| t >= w[0] && t < w[1] && t >= from && t < to);
     while let Some(r) = rows.next().or_fail()? {
         h.deadline.check()?;
         let t: i64 = r.get(0).or_fail()?;
@@ -352,22 +388,25 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
         let current: Option<i64> = r.get(2).or_fail()?;
         let (soc, remaining, cycles): (Option<i64>, Option<i64>, Option<i64>) = (r.get(3).or_fail()?, r.get(4).or_fail()?, r.get(5).or_fail()?);
         let raw: bool = r.get(6).or_fail()?;
-        let Some(d) = day_of(t) else { continue };
-        let f = &mut flows[d];
-        f.remaining_max = f.remaining_max.max(remaining);
-        if let Some(s) = soc {
-            f.soc_max = Some(f.soc_max.map_or(s, |m| m.max(s)));
-            f.soc_min = Some(f.soc_min.map_or(s, |m| m.min(s)));
-            f.soc_from_minutes |= !raw;
-        }
-        if cycles.is_some() {
-            f.cycles_end = cycles;
+        if let Some(d) = day_of(t) {
+            let f = &mut flows[d];
+            f.remaining_max = f.remaining_max.max(remaining);
+            if let Some(s) = soc {
+                f.soc_max = Some(f.soc_max.map_or(s, |m| m.max(s)));
+                f.soc_min = Some(f.soc_min.map_or(s, |m| m.min(s)));
+                f.soc_from_minutes |= !raw;
+            }
+            if cycles.is_some() {
+                f.cycles_end = cycles;
+            }
+            if !raw {
+                if let Some(c) = current {
+                    f.minute_net_mas += c as f64 * 60_000.0;
+                    f.minute_ms += 60_000;
+                }
+            }
         }
         if !raw {
-            if let Some(c) = current {
-                f.minute_net_mas += c as f64 * 60_000.0;
-                f.minute_ms += 60_000;
-            }
             prev = None;
             continue;
         }
@@ -376,17 +415,26 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
             continue;
         };
         if let Some((t0, s0, i0)) = prev {
-            let limit = medians.get(&session).map_or(0, |m| 3 * m);
-            if s0 == session && t - t0 <= limit {
-                // an interval crossing midnight is split at the boundary
-                for (k, w) in days.windows(2).enumerate() {
-                    if w[1] <= t0 || w[0] >= t {
-                        continue;
+            if s0 == session {
+                let median = match medians.get(&session) {
+                    Some(m) => *m,
+                    None => {
+                        let m = session_median(h, sid, pack, session)?;
+                        medians.insert(session, m);
+                        m
                     }
-                    let (pos, neg, ms) = integrate(t0, i0, t, i1, w[0].max(from), w[1].min(to));
-                    flows[k].charged_mas += pos;
-                    flows[k].discharged_mas += neg;
-                    flows[k].raw_ms += ms;
+                };
+                if median.is_some_and(|m| t - t0 <= 3 * m) {
+                    // split at the day boundaries and clipped to the page and the requested range
+                    for (k, w) in days.windows(2).enumerate() {
+                        if w[1] <= t0 || w[0] >= t {
+                            continue;
+                        }
+                        let (pos, neg, ms) = integrate(t0, i0, t, i1, w[0].max(from), w[1].min(to));
+                        flows[k].charged_mas += pos;
+                        flows[k].discharged_mas += neg;
+                        flows[k].raw_ms += ms;
+                    }
                 }
             }
         }
@@ -395,53 +443,72 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
     Ok(flows)
 }
 
+/// The day windows a page tries, largest first: a page that would not fit gets fewer days.
+const DAILY_WINDOWS: &[usize] = &[31, 15, 7, 3, 1];
+const MAX_DAILY_SPAN: i64 = 400 * DAY_MS;
+
 pub fn daily_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
     let inst = installation(ctx, args)?;
     let (from, to) = range(args, None)?;
-    if to - from > 400 * DAY_MS {
+    if to - from > MAX_DAILY_SPAN {
         return Err(Fail::arg("to"));
     }
     let asked = packs_arg(args, "packs")?;
     let filter = filter_hash(args, &["from", "to", "packs"]);
-    let resume = Cursor::resume(super::cursor_arg(args)?, "daily_summary", &inst.id, ctx.policy.scope_tag(), filter)?;
+    let resume = Cursor::resume(super::cursor_arg(args)?, "daily_summary", &inst.id, ctx.policy.scope_tag(), filter, 4..=20)?;
     let h = ctx.history()?;
-    let packs = packs_of(&h, &inst.id, asked)?;
+    let page = match &resume {
+        Some(c) => DayPage::of(c, crate::query::health::local_days, MAX_DAILY_SPAN)?,
+        None => {
+            let days = crate::query::health::local_days(from, to);
+            DayPage { from, to, day: days.first().copied().unwrap_or(from), pack_off: 0, packs: packs_of(&h, &inst.id, asked)? }
+        }
+    };
+    let (from, to) = (page.from, page.to);
     let all_days = crate::query::health::local_days(from, to);
-    let (day0, pack0) = resume.as_ref().map_or((0usize, 0usize), |c| (c.key[0] as usize, c.key[1] as usize));
-    let Some(sid) = site_id(&h, &inst.id)? else { return Ok(Out { value: json!({ "days": [], "cursor": null }), insts: vec![inst.id] }) };
-    if all_days.len() < 2 || day0 + 1 >= all_days.len() {
-        return Ok(Out { value: json!({ "days": [], "cursor": null }), insts: vec![inst.id] });
-    }
-    // one page: ≤ 31 days × ≤ 4 packs
-    let day_end = (day0 + 31).min(all_days.len() - 1);
-    let days = &all_days[day0..=day_end];
-    let page_packs: Vec<u8> = packs.iter().skip(pack0).take(4).copied().collect();
-    let mut items = vec![];
-    for p in &page_packs {
-        let flows = pack_days(&h, sid, *p, days, from, to)?;
-        for (k, f) in flows.iter().enumerate() {
-            let (d0, d1) = (days[k], days[k + 1]);
-            let span = (d1.min(to) - d0.max(from)).max(1) as f64;
-            let ah = |mas: f64| out::f(Some(mas / 3_600_000.0 / 1000.0), 2);
-            let has_raw = f.raw_ms > 0;
-            items.push(json!({
-                "pack": p, "day_t": out::t(d0), "day_start_t_ms": d0, "day_end_t_ms": d1, "day_hours": out::f(Some((d1 - d0) as f64 / 3_600_000.0), 1),
-                "ah_charged": if has_raw { ah(f.charged_mas) } else { Value::Null }, "ah_discharged": if has_raw { ah(f.discharged_mas) } else { Value::Null },
-                "ah_net_minute_est": if f.minute_ms > 0 { ah(f.minute_net_mas) } else { Value::Null },
-                "coverage_raw_pct": out::f(Some(100.0 * f.raw_ms as f64 / span), 1), "coverage_minute_pct": out::f(Some((100.0 * f.minute_ms as f64 / span).min(100.0)), 1),
-                "remaining_ah_max": out::ah_10mah(f.remaining_max), "soc_max_pct": out::pct_permille(f.soc_max), "soc_min_pct": out::pct_permille(f.soc_min),
-                "soc_of_minute_means": f.soc_from_minutes, "cycles_end": f.cycles_end,
-            }));
+    let empty = || Ok(Out { value: json!({ "days": [], "cursor": null }), insts: vec![inst.id.clone()] });
+    let Some(sid) = site_id(&h, &inst.id)? else { return empty() };
+    let Some(day0) = all_days.iter().position(|d| *d == page.day).filter(|d| d + 1 < all_days.len()) else { return empty() };
+    let page_packs: Vec<u8> = page.packs.iter().skip(page.pack_off).take(4).copied().collect();
+    for window in DAILY_WINDOWS {
+        let day_end = (day0 + window).min(all_days.len() - 1);
+        let days = &all_days[day0..=day_end];
+        let mut items = vec![];
+        for p in &page_packs {
+            let flows = pack_days(&h, sid, *p, days, from, to)?;
+            for (k, f) in flows.iter().enumerate() {
+                let (d0, d1) = (days[k], days[k + 1]);
+                let span = (d1.min(to) - d0.max(from)).max(1) as f64;
+                let ah = |mas: f64| out::f(Some(mas / 3_600_000.0 / 1000.0), 2);
+                let has_raw = f.raw_ms > 0;
+                items.push(json!({
+                    "pack": p, "day_t": out::t(d0), "day_start_t_ms": d0, "day_end_t_ms": d1, "day_hours": out::f(Some((d1 - d0) as f64 / 3_600_000.0), 1),
+                    "ah_charged": if has_raw { ah(f.charged_mas) } else { Value::Null }, "ah_discharged": if has_raw { ah(f.discharged_mas) } else { Value::Null },
+                    "ah_net_minute_est": if f.minute_ms > 0 { ah(f.minute_net_mas) } else { Value::Null },
+                    "coverage_raw_pct": out::f(Some(100.0 * f.raw_ms as f64 / span), 1), "coverage_minute_pct": out::f(Some((100.0 * f.minute_ms as f64 / span).min(100.0)), 1),
+                    "remaining_ah_max": out::ah_10mah(f.remaining_max), "soc_max_pct": out::pct_permille(f.soc_max), "soc_min_pct": out::pct_permille(f.soc_min),
+                    "soc_of_minute_means": f.soc_from_minutes, "cycles_end": f.cycles_end,
+                }));
+            }
+        }
+        // the next page: the next days of these packs, then the next packs from the first day (a page's day window
+        // may shrink to fit, so days run inside a pack group)
+        let next = if day_end + 1 < all_days.len() {
+            Some(DayPage { day: all_days[day_end], ..page.clone() })
+        } else if page.pack_off + 4 < page.packs.len() {
+            Some(DayPage { day: all_days[0], pack_off: page.pack_off + 4, ..page.clone() })
+        } else {
+            None
+        };
+        let next = next.map(|n| Cursor { tool: "daily_summary".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: n.key(), hwm: 0 }.encode());
+        let value = json!({ "days": items, "cursor": next, "time_zone": out::time_zone(),
+            "method": "ah_charged/ah_discharged: signed current of consecutive raw rows of one session integrated linearly (split at zero crossings and day boundaries); intervals longer than 3x the session's median interval are not counted. ah_net_minute_est: minute rows, mean current x 60 s, net only (estimate)." });
+        let (bytes, numbers) = out::cost(&value);
+        if bytes <= out::MAX_BYTES && numbers <= out::MAX_NUMBERS {
+            return Ok(Out { value, insts: vec![inst.id] });
         }
     }
-    let next_key = if pack0 + 4 < packs.len() { Some((day0, pack0 + 4)) } else if day_end + 1 < all_days.len() { Some((day_end, 0)) } else { None };
-    let next = next_key.map(|(d, p)| Cursor { tool: "daily_summary".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![d as i64, p as i64], hwm: 0 }.encode());
-    let value = json!({ "days": items, "cursor": next, "time_zone": out::time_zone(),
-        "method": "ah_charged/ah_discharged: signed current of consecutive raw rows of one session integrated linearly (split at zero crossings and day boundaries); intervals longer than 3x the session's median interval are not counted. ah_net_minute_est: minute rows, mean current x 60 s, net only (estimate)." });
-    if out::cost(&value).0 > out::MAX_BYTES {
-        return Err(Fail::new(Code::RangeTooLarge, 83));
-    }
-    Ok(Out { value, insts: vec![inst.id] })
+    Err(Fail::new(Code::RangeTooLarge, 83))
 }
 
 #[cfg(test)]

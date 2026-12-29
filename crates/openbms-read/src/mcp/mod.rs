@@ -74,6 +74,8 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     limit_heap();
+    // a panic prints a code only (its message could carry a value): stderr stays codes and numbers
+    std::panic::set_hook(Box::new(|_| eprintln!("openbms-mcp: internal 9")));
     let root = match &a.data_dir {
         Some(d) => DataRoot::at(d),
         None => DataRoot::resolve(),

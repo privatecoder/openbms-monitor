@@ -64,7 +64,8 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
         gate.queued.fetch_sub(1, Ordering::SeqCst);
         return Err(Fail::new(if cancel.is_cancelled() { Code::Cancelled } else { Code::Busy }, 132));
     };
-    let ctx = Ctx { root: env.root.clone(), policy: policy.clone(), deadline: deadline.clone(), shown: Default::default(), live: env.live.clone() };
+    let interrupts: crate::mcp::ctx::Interrupts = Default::default();
+    let ctx = Ctx { root: env.root.clone(), policy: policy.clone(), deadline: deadline.clone(), shown: Default::default(), live: env.live.clone(), interrupts: interrupts.clone() };
     let flag = deadline.cancelled.clone();
     let run = tool.run;
     let worker = tokio::task::spawn_blocking(move || {
@@ -73,13 +74,25 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
         let r = run(&ctx, &args);
         (r, ctx.shown.into_inner())
     });
-    // a cancellation interrupts the worker's SQLite work; the answer is then `cancelled`
+    // the watchdog: a cancellation or the call's deadline interrupts every open connection, a connection's own deadline
+    // (the maintenance budget) interrupts it alone
     let watcher = {
-        let flag = flag.clone();
-        let cancel = cancel.clone();
+        let (flag, cancel, interrupts, at) = (flag.clone(), cancel.clone(), interrupts.clone(), deadline.at);
         tokio::spawn(async move {
-            cancel.cancelled().await;
-            flag.store(true, Ordering::Relaxed);
+            loop {
+                let stop = cancel.is_cancelled() || std::time::Instant::now() >= at;
+                if stop {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                if let Ok(v) = interrupts.lock() {
+                    for (h, own) in v.iter() {
+                        if stop || std::time::Instant::now() >= *own {
+                            h.interrupt();
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
         })
     };
     let joined = worker.await;
@@ -87,6 +100,11 @@ pub async fn call(gate: &Gate, env: &Env, tool: Tool, args: Value, cancel: Cance
     gate.queued.fetch_sub(1, Ordering::SeqCst);
     let (result, shown) = joined.map_err(|_| Fail::new(Code::Internal, 133))?;
     let out: Out = result?;
+    // finished after the deadline or a cancellation: no result, whatever the tool computed
+    if cancel.is_cancelled() {
+        return Err(Fail::new(Code::Cancelled, 135));
+    }
+    deadline.check()?;
     publish(env, &policy, out, &shown, tool.expert)
 }
 
@@ -100,6 +118,11 @@ fn publish(env: &Env, before: &Policy, out: Out, shown: &[String], expert: bool)
     let mut v = out.value;
     if before.full_serials && !now.full_serials {
         remask(&mut v, shown);
+    }
+    // both caps, whatever the tool did
+    let (bytes, numbers) = crate::mcp::out::cost(&v);
+    if bytes > crate::mcp::out::MAX_BYTES || numbers > crate::mcp::out::MAX_NUMBERS {
+        return Err(Fail::new(Code::RangeTooLarge, 136));
     }
     Ok(v)
 }
@@ -250,6 +273,23 @@ mod tests {
         assert_eq!(call(&gate, &e, tool(narrow_unnamed), Value::Null, CancelFlag::default()).await.unwrap_err().code, Code::UnknownInstallation);
         let e = env("run-mask", &Policy { full_serials: true, ..on() });
         assert_eq!(call(&gate, &e, tool(unmask), Value::Null, CancelFlag::default()).await.unwrap(), serde_json::json!({ "s": "…6789" }));
+    }
+
+    /// A tool that does its work in Rust and ignores the flag still publishes nothing after a cancellation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_result_finished_after_a_cancellation_is_not_published() {
+        fn busy(_: &Ctx, _: &Value) -> Res<Out> {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(Out::new(Value::Bool(true)))
+        }
+        let e = env("run-late", &on());
+        let gate = Gate::default();
+        let f = CancelFlag::default();
+        let (r, _) = tokio::join!(call(&gate, &e, tool(busy), Value::Null, f.clone()), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            f.cancel();
+        });
+        assert_eq!(r.unwrap_err().code, Code::Cancelled);
     }
 
     #[tokio::test]

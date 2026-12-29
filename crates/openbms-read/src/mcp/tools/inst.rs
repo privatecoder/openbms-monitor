@@ -78,7 +78,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
         let types = store::cell_types(&m.conn, &inst.id)?;
-        let latest = store::snapshots(&m.conn, &inst.id, None, i64::MAX, i64::MAX, 1000)?;
+        let latest: Vec<store::Snap> = store::latest_per_place(&m.conn, &inst.id, &boards)?.into_iter().map(|x| x.0).collect();
         let mut addresses: BTreeSet<u8> = boards.iter().map(|b| b.address).chain(types.iter().map(|t| t.0)).chain(latest.iter().map(|s| s.address)).collect();
         let c = store::counts(&m.conn, &inst.id)?;
         let mut places = vec![];
@@ -118,33 +118,29 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
     let m = ctx.maint()?;
     let inst = ctx.resolve(&m, id)?;
     let filter = filter_hash(args, &["address"]);
-    let resume = Cursor::resume(super::cursor_arg(args)?, "parameter_snapshots", &inst.id, ctx.policy.scope_tag(), filter)?;
+    let resume = Cursor::resume(super::cursor_arg(args)?, "parameter_snapshots", &inst.id, ctx.policy.scope_tag(), filter, 2..=2)?;
     let hwm = match &resume {
         Some(c) => c.hwm,
         None => store::counts(&m.conn, &inst.id)?.max_snapshot.unwrap_or(0),
     };
-    let before = resume.as_ref().and_then(|c| c.key.first().copied()).unwrap_or(i64::MAX);
+    let before = match &resume {
+        Some(c) if c.key[1] >= 0 => (c.key[0], c.key[1]),
+        Some(_) => return Err(Fail::arg("cursor")),
+        None => (i64::MAX, i64::MAX),
+    };
     let rows = store::snapshots(&m.conn, &inst.id, address, before, hwm, limit + 1)?;
     let boards = store::boards(&m.conn, &inst.id)?;
-    // the newest of each place carries the unconfirmed-switch flag (the app shows it there)
-    let newest: Vec<i64> = {
-        let mut seen = BTreeSet::new();
-        store::snapshots(&m.conn, &inst.id, address, i64::MAX, i64::MAX, 1000)?.into_iter().filter(|s| seen.insert(s.address)).map(|s| s.id).collect()
-    };
+    // the block the app shows for each place carries the unconfirmed-switch flag
+    let shown: Vec<(i64, bool)> = store::latest_per_place(&m.conn, &inst.id, &boards)?.into_iter().map(|(s, f)| (s.id, f)).collect();
     let mut items = vec![];
     let mut next = None;
     for (i, s) in rows.iter().enumerate() {
         if i == limit {
-            next = Some(Cursor { tool: "parameter_snapshots".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![rows[i - 1].id], hwm }.encode());
+            next = Some(Cursor { tool: "parameter_snapshots".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![rows[i - 1].at, rows[i - 1].id], hwm }.encode());
             break;
         }
         let current = boards.iter().find(|b| b.address == s.address && b.current);
-        let unconfirmed = if newest.contains(&s.id) {
-            let place = store::place_snapshots(&m.conn, &inst.id, s.address)?;
-            place.iter().position(|x| x.id == s.id).map(|p| store::switches_unconfirmed(&place[p], &place[p + 1..]))
-        } else {
-            None
-        };
+        let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
         items.push(json!({ "id": s.id, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
             "board": store::board_of(s.bms_serial.as_deref(), current), "switches_unconfirmed": unconfirmed }));
     }
@@ -173,10 +169,8 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
         }
         _ => None,
     };
-    let unconfirmed = {
-        let place = store::place_snapshots(&m.conn, &inst.id, snap.address)?;
-        place.iter().position(|x| x.id == snap.id).is_some_and(|p| store::switches_unconfirmed(&place[p], &place[p + 1..]))
-    };
+    // the rule on the requested block's own predecessors at its place
+    let unconfirmed = store::switches_unconfirmed(&snap, &store::older_snapshots(&m.conn, &inst.id, snap.address, snap.at, snap.id)?);
     drop(m);
     let p = openbms_proto::Parameters::parse(&snap.block).map_err(|_| Fail::new(Code::LayoutUnknown, 73))?;
     let q = match &other {
@@ -234,7 +228,7 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
     let m = ctx.maint()?;
     let inst = ctx.resolve(&m, id)?;
     let filter = filter_hash(args, &["pack"]);
-    let resume = Cursor::resume(super::cursor_arg(args)?, "bms_history", &inst.id, ctx.policy.scope_tag(), filter)?;
+    let resume = Cursor::resume(super::cursor_arg(args)?, "bms_history", &inst.id, ctx.policy.scope_tag(), filter, 1..=1)?;
     let (count, newest, max_id) = store::archive_stats(&m.conn, &inst.id, pack)?;
     let hwm = resume.as_ref().map_or(max_id.unwrap_or(0), |c| c.hwm);
     let after = resume.as_ref().and_then(|c| c.key.first().copied()).unwrap_or(0);
@@ -279,7 +273,7 @@ pub fn firmware_logs(ctx: &Ctx, args: &Value) -> Res<Out> {
     let limit = opt_u64(args, "limit", 20, 100)? as usize;
     let m = ctx.maint()?;
     let inst: Inst = ctx.resolve(&m, id)?;
-    let resume = Cursor::resume(super::cursor_arg(args)?, "firmware_logs", &inst.id, ctx.policy.scope_tag(), 0)?;
+    let resume = Cursor::resume(super::cursor_arg(args)?, "firmware_logs", &inst.id, ctx.policy.scope_tag(), 0, 2..=2)?;
     let hwm = match &resume {
         Some(c) => c.hwm,
         None => store::counts(&m.conn, &inst.id)?.max_log.unwrap_or(0),

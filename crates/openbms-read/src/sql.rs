@@ -371,7 +371,7 @@ pub fn query_tool(ctx: &Ctx, args: &Value) -> Res<Out> {
         ctx.resolve(&m, id)?
     };
     let n = nonce();
-    let h = db::open(ctx.root.as_ref(), DbFile::History, &ctx.deadline, |c| setup(c, &n))?;
+    let h = ctx.watched(db::open(ctx.root.as_ref(), DbFile::History, &ctx.deadline, |c| setup(c, &n))?)?;
     let site: i64 = rusqlite::OptionalExtension::optional(h.conn.query_row("SELECT id FROM sites WHERE site = ?1", [&inst.id], |r| r.get(0))).or_fail()?.unwrap_or(-1);
     let v = run(&h.conn, &n, sql, site, &params, max_rows)?;
     Ok(Out { value: v, insts: vec![inst.id] })
