@@ -84,6 +84,26 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Full detection: no answer, a refused or an unknown identity and a missing capability are told apart; a missing answer is no longer presented as proof of a polling master.
 - Full detection: a save's outcome (also a refused or open one) stays visible through the parameter reads that follow, a draft survives unrelated writes, a parameter read and a save no longer run at the same time, and a confirmation names the pack only when the reply and the read after it come from the same board, build and connection; read errors no longer claim that nothing was written.
 - Full detection (live): switching packs or reconnecting never shows the previous pack's values, a pack that no longer reports the snapshot drops them, statements about the values now are left out of an outdated sample, and the validity counter reads "low byte, raw".
+- Post-flash check: a pack is confirmed only when its flash stored the firmware proof the image owes. A re-read never stores a missing proof, and the row names how to store it.
+- Post-flash check: a re-read that gets only part of the answer no longer clears a difference found before, and an answer for an earlier flash of the address is ignored.
+- Post-flash check: with an unknown custom image, a confirmed pack says that only the restart, the board and the values were checked, not the version.
+- Post-flash check: „Read all“ also works while the monitor is connected through another adapter, and stops when the connection changes.
+- Post-flash check: „Connect again“ over Home Assistant shows the whole broker route and the feed's packs, asks again after any change, and connects only with the route confirmed.
+- Post-flash check: the recording line shows the first row since connecting, also after leaving the view, and says when it is loading, records nothing here, or runs for another installation.
+- Post-flash check: a check whose installation now uses another RS485-1/2 port says so.
+- Firmware: a late start answer of one series pack can no longer block the next pack's result or the app-wide lock.
+- Connection: a failed reconnect no longer hides a running Home Assistant feed after the add-on restarted.
+- Connection: a cancelled wait for a busy port keeps the bus search and „Poll them too“ working on the running connection.
+- Connection: a search or poll begun for one connection never sends to the connection that replaced it.
+- Recording: „Master only“ and the master values follow the active source, including a Home Assistant feed's bus. Saved packs that have gone silent and a master without a row yet are named separately.
+- A parameter write without read-back is confirmed only by a read of the same board. Over the CAN socket that means the same BMS serial number; a read without it confirms nothing and keeps the pack held.
+- An open parameter edit, and a multi-pack confirmation with its capacity check, are discarded when a read shows another board at that address. Their writes go only to the board they were made for.
+- A multi-pack retry stops a pack, writing nothing, when its fresh read shows another board or cannot name the board.
+- An unconfirmed write to a replaced board stays noted beside a new write at the same address. A write's open state is also kept when the view changed before its answer came.
+- After a serial number write, a later read confirms the value on the pack. The warning that the installation's stored master serial (or the board's battery serial) was not updated stays until the installation holds the new value.
+- Diagnosis names pairs whose pack never answered, shows no current for packs without current values, and shows a stored outer finding with its measurement time next to the live status.
+- The dashboard compares the bank's cell limits only when the listed packs are exactly the ones the master polls.
+- Recording: the earlier pack filter moves to the installations that recorded by a database migration with a backup copy. The notice now says that installations that have not recorded yet record every pack.
 
 ## 0.4.6-beta — 2026-11-28
 
