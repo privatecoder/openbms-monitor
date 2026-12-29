@@ -39,6 +39,12 @@ export type UiAction =
   | "firmware.recover"
   /** a read of the target before a flash (state of charge store, release bits) */
   | "firmware.readTarget"
+  /** the post-flash check's read of an address: never while the monitor polls the RS485-1/2 bus (`connected`, `bus`
+   *  "pack": the read would have to stop it) */
+  | "firmware.postRead"
+  /** the post-flash check's „Wieder verbinden“: the sidebar's own connect decision, for the check's installation
+   *  (`subject`), and a port other than at the last connect only once confirmed (`targetChanged`, `confirmed`) */
+  | "firmware.reconnect"
   // Maintenance (pack bus panel, banner)
   /** a pack row's „Prüfen & flashen“ (`flashBlocked`) */
   | "maintenance.flash"
@@ -157,7 +163,8 @@ export type UiAction =
   /** after a connect where nothing answered: one click connects on the other bus that answered (`available`) */
   | "connection.otherBus"
   /** while connected over RS485: search all addresses 0–15 again; what answers beyond the polled packs joins only on
-   *  this click (`busy`: a search runs) */
+   *  this click (`busy`: a search runs). Offered only where the poll may miss packs (`mayMiss`: a fixed selection, a
+   *  single pack, a silent one, or a search note to show) */
   | "connection.searchBus"
   /** packs found outside the chosen selection: poll them too, only on this click (`available`: there are some) */
   | "connection.addFound"
@@ -170,6 +177,9 @@ export type UiAction =
   /** About: look for an update (not while one is looked for or installed: `busy`); install one found (`available`) */
   | "update.check"
   | "update.install"
+  /** the clock's „Alle Packs stellen“: shown with more than one pack and at least one the catalog lets set the clock
+   *  over this channel (`available`); held like the section's other actions */
+  | "clock.setAll"
   /** a single-pack section of Parameters: shown with a chosen pack on the direct connection, where the firmware offers
    *  it (`offered`, from the catalog or the image flags; decided there) */
   | "pack.section"
@@ -283,6 +293,12 @@ export interface UiFacts {
   same?: boolean;
   /** the CCL step: the master's write release (Group0 bit 0) is known off */
   writeLocked?: boolean;
+  /** the sidebar: the running poll may miss packs (a fixed selection, a single pack, a silent one, a search note) */
+  mayMiss?: boolean;
+  /** the post-flash check's reconnect: the sidebar would connect another port than at the last connect, and whether
+   *  the user confirmed that */
+  targetChanged?: boolean;
+  confirmed?: boolean;
 }
 
 export interface UiReason { key: string; params?: Record<string, unknown> }
@@ -361,6 +377,18 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       if (f.portHeld) return lock("lock.portHeld");
       if (f.busy) return lock("lock.busy");
       return f.port ? show() : lock("lock.noPort");
+    case "firmware.postRead":
+      if (f.flashRunning) return lock("lock.flashRunning");
+      if (f.connected && f.bus === "pack") return lock("lock.monitorHolds");
+      if (f.busy) return lock("lock.busy");
+      return f.port ? show() : lock("lock.noPort");
+    case "firmware.reconnect": {
+      if (f.linkPhase === "open") return hide;
+      if (f.subject !== f.chosen) return lock("lock.otherInstallation");
+      const c = decideUi("connection.connect", f);
+      if (c.locked) return c;
+      return f.targetChanged && !f.confirmed ? lock("lock.confirmTarget") : show();
+    }
     case "maintenance.flash": {
       if (!f.flash) return lock("lock.loading");
       const why = flashBlocked(f.flash);
@@ -526,6 +554,9 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     // the Firmware view also works without a connection (bench, recovery): only the add-on's feed keeps it away
     case "view.busTools":
       return f.source === "mqtt" ? hide : show();
+    case "clock.setAll":
+      if (!f.available) return hide;
+      return decideUi("section.act", f);
     case "section.act":
       if (f.busy) return lock("lock.busy");
       return f.held ? lock("lock.writeRunning") : show();
@@ -551,6 +582,7 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "connection.addFound":
       if (f.linkPhase !== "open" || f.way !== "bus" || f.demo) return hide;
       if (action === "connection.addFound" && !f.available) return hide;
+      if (action === "connection.searchBus" && !f.mayMiss) return hide;
       if (f.portHeld) return lock("lock.portHeld");
       return f.busy ? lock("lock.busy") : show();
     case "params.loadStored":

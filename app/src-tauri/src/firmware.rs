@@ -41,6 +41,8 @@ pub struct ImageInfo {
 
 #[derive(Serialize, Clone)]
 pub struct ProgressEvent {
+    /// the run it belongs to (`FlashStarted::attempt`)
+    attempt: u64,
     stage: &'static str,
     block: Option<usize>,
     total: Option<usize>,
@@ -48,6 +50,8 @@ pub struct ProgressEvent {
 
 #[derive(Serialize, Clone)]
 struct FirmwareDone {
+    /// the run it ends (`FlashStarted::attempt`): the UI takes each end once, for the run it started
+    attempt: u64,
     ok: bool,
     error: Option<String>,
     stage: Option<&'static str>,
@@ -70,7 +74,26 @@ struct FirmwareDone {
     /// the board reported another identity than the image written (the version it reports, or "?" for a format the app
     /// does not decode): the transfer finished, but it does not run what was chosen
     mismatch: Option<String>,
+    /// the identity check of the image flashed on its own: "match" (identity and version fit), "mismatch", "unchecked"
+    /// (no identity where one was expected, or no finished flash)
+    identity: &'static str,
     evidence: ImageEvidence,
+}
+
+/// Every flash and recovery gets its own number: its progress and end events carry it.
+static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn next_attempt() -> u64 {
+    ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+impl ImageResult {
+    fn key(&self) -> &'static str {
+        match self {
+            ImageResult::Match => "match",
+            ImageResult::Unchecked => "unchecked",
+            ImageResult::Mismatch(_) => "mismatch",
+        }
+    }
 }
 
 #[derive(Default, Serialize, Clone, Debug)]
@@ -90,6 +113,8 @@ fn store_error(error: maint::MaintError) -> String {
 /// "none" without an installation).
 #[derive(Serialize, Clone)]
 pub struct FlashStarted {
+    /// this run's number, carried by its progress and end events
+    attempt: u64,
     bank: &'static str,
     /// address 0: "checked" (a fresh control channel read decided C'), "unchecked" (no fresh read; the marker last seen
     /// was not on, the flash goes on with that hint), "latent" (the current image has no 0x64 and the marker was last
@@ -542,12 +567,12 @@ fn stage_name(p: Progress) -> &'static str {
     }
 }
 
-pub fn progress_event(p: Progress) -> ProgressEvent {
+pub fn progress_event(attempt: u64, p: Progress) -> ProgressEvent {
     let (block, total) = match p {
         Progress::Block { index, total } => (Some(index), Some(total)),
         _ => (None, None),
     };
-    ProgressEvent { stage: stage_name(p), block, total }
+    ProgressEvent { attempt, stage: stage_name(p), block, total }
 }
 
 /// Whether the flash had already reached W F E (from then on the old application is gone).
@@ -685,60 +710,113 @@ pub async fn firmware_group0(app: AppHandle, state: State<'_, AppState>, port: S
 
 const FLASHING_TEXT: &str = "a firmware update is running";
 
-/// The state each finished flash of an installation started from (its side and the raw values before), for the
-/// post-flash check: a later read compares against exactly this, not against whatever was stored since. Kept for this
-/// app run only, one entry per installation, port and address.
-type Pinned = (String, String, u8, flash_check::Side, session::PackState);
+/// The state each finished flash of an installation started from (its side and the raw values before) and the image
+/// it wrote, for the post-flash check: a later read compares against exactly this attempt, not against whatever was
+/// stored since or an earlier attempt at the same address. Kept for this app run only; a new flash at the address
+/// drops the old one before it starts, the end of the check drops all of its port.
+#[derive(Clone)]
+struct Pinned {
+    installation: String,
+    key: String,
+    address: u8,
+    attempt: u64,
+    side: flash_check::Side,
+    state: session::PackState,
+    image: ImageInfo,
+}
 static PINNED: std::sync::Mutex<Vec<Pinned>> = std::sync::Mutex::new(Vec::new());
 
-fn pin(installation: &str, key: &str, address: u8, side: flash_check::Side, state: session::PackState) {
-    if let Ok(mut p) = PINNED.lock() {
-        p.retain(|(i, k, a, _, _)| !(i == installation && k == key && *a == address));
-        p.push((installation.into(), key.into(), address, side, state));
+fn pin(p: Pinned) {
+    if let Ok(mut all) = PINNED.lock() {
+        all.retain(|x| !(x.installation == p.installation && x.key == p.key && x.address == p.address));
+        all.push(p);
     }
 }
 
-fn pinned(installation: &str, key: &str, address: u8) -> Option<(flash_check::Side, session::PackState)> {
-    PINNED.lock().ok()?.iter().find(|(i, k, a, _, _)| i == installation && k == key && *a == address).map(|(_, _, _, s, st)| (s.clone(), st.clone()))
+fn unpin(installation: &str, key: &str, address: Option<u8>) {
+    if let Ok(mut all) = PINNED.lock() {
+        all.retain(|x| !(x.installation == installation && x.key == key && address.is_none_or(|a| a == x.address)));
+    }
 }
 
-/// What the post-flash check read at one address: its 0x51 answer and device name, and the comparison against the
-/// state its flash started from (None: no flash pinned there in this app run). `quiet` false: the bus was not quiet,
-/// nothing was asked.
+fn pinned(installation: &str, key: &str, address: u8, attempt: u64) -> Option<Pinned> {
+    PINNED.lock().ok()?.iter().find(|x| x.installation == installation && x.key == key && x.address == address && x.attempt == attempt).cloned()
+}
+
+/// What the post-flash check read at one address. `bus`: "quiet" (read), "traffic" (not quiet: nothing asked),
+/// "monitor" (the monitor holds this adapter or polls the pack bus: nothing opened, nothing stopped), "error" (the
+/// listen failed, `error`). With a pinned `attempt`: the comparison of the stored data against the state that flash
+/// started from, and the identity check of the image it wrote run again (`identity`, `mismatch` as in the flash's own
+/// result); both None without one.
 #[derive(Serialize)]
 pub struct Recheck {
-    quiet: bool,
+    bus: &'static str,
+    error: Option<String>,
     info: Option<DeviceInfo>,
     name: Option<String>,
     comparison: Option<flash_check::Comparison>,
+    identity: Option<&'static str>,
+    mismatch: Option<String>,
+}
+
+impl Recheck {
+    fn nothing(bus: &'static str, error: Option<String>) -> Self {
+        Self { bus, error, info: None, name: None, comparison: None, identity: None, mismatch: None }
+    }
 }
 
 /// The post-flash check's read of one pack over the installation's RS485-1/2 port, only while the bus is quiet: the
 /// same reads as a flash's before and after (0x51, String 2, the identity 64/03 where the build shows it, 0x47, 0x42),
-/// compared with the pinned state before its flash. Reads only; stops a monitor on that port like the other pack bus
-/// steps.
+/// compared with the state pinned for `attempt`. Reads only. Under the bus reservation: the port must still be the
+/// installation's, and a monitor that holds it is never stopped (the check comes before reconnecting).
 #[tauri::command]
-pub async fn firmware_recheck(app: AppHandle, state: State<'_, AppState>, installation: String, port: String, address: u8) -> Result<Recheck, String> {
+pub async fn firmware_recheck(app: AppHandle, state: State<'_, AppState>, installation: String, port: String, address: u8, attempt: Option<u64>) -> Result<Recheck, String> {
     if state.flashing.load(Ordering::SeqCst) {
         return Err(FLASHING_TEXT.into());
     }
     let to_text = |e: maint::MaintError| serde_json::to_string(&e).unwrap_or_default();
     let _port_slot = crate::control::reserve_bus_wait(&state).ok_or("the port is busy with another operation")?;
     let key = maint::pack_key(&port).map_err(to_text)?;
+    let inst = maint::installation(&state, &installation).map_err(to_text)?;
+    if crate::maint_store::pack_port(&inst).and_then(|p| maint::pack_key(p).ok()).as_deref() != Some(key.as_str()) {
+        return Err(to_text(maint::refused("no-port")));
+    }
+    let main = state.main.lock().map_err(|e| e.to_string())?.clone();
+    if maint::must_stop_monitor(main.as_ref(), &key) {
+        return Ok(Recheck::nothing("monitor", None));
+    }
     let mut link = maint::open_pack_for(&state, &app, &key).map_err(to_text)?;
-    let quiet = bus::listen(&mut link, &SystemClock::new(), maint::LISTEN).map(|t| t.quiet()).unwrap_or(false);
-    if !quiet {
-        return Ok(Recheck { quiet, info: None, name: None, comparison: None });
+    match bus::listen(&mut link, &SystemClock::new(), maint::LISTEN) {
+        Ok(t) if t.quiet() => {}
+        Ok(_) => return Ok(Recheck::nothing("traffic", None)),
+        Err(e) => return Ok(Recheck::nothing("error", Some(e.to_string()))),
     }
     let info = link.device_info(address).ok();
     let serial = maint::string2(&mut link, address);
     let found = crate::bench::rs485_marker(&mut link, address);
     let now = session::PackState { parameters: link.parameters(address).ok(), telemetry: link.telemetry(address).ok() };
     let name = now.parameters.as_ref().map(|p| p.device_name.clone());
+    let was = attempt.and_then(|a| pinned(&installation, &key, address, a));
+    let checked = was.as_ref().map(|w| match &info {
+        Some(i) => image_result(&w.image, &i.firmware_version, &found),
+        None => ImageResult::Unchecked,
+    });
     let after = flash_check::Side::new(serial, Some(&found), None, &now);
-    let comparison = pinned(&installation, &key, address).map(|(before, was)| flash_check::compare(before, after, &was, &now));
-    maint::event(&state, Some(&installation), &format!("post-flash check address={address} compare={}", comparison.as_ref().map_or("-", |c| c.verdict)));
-    Ok(Recheck { quiet, info, name, comparison })
+    let comparison = was.map(|w| flash_check::compare(w.side, after, &w.state, &now));
+    maint::event(&state, Some(&installation), &format!("post-flash check address={address} compare={} identity={}", comparison.as_ref().map_or("-", |c| c.verdict), checked.as_ref().map_or("-", ImageResult::key)));
+    let mismatch = match &checked {
+        Some(ImageResult::Mismatch(m)) => Some(m.clone()),
+        _ => None,
+    };
+    Ok(Recheck { bus: "quiet", error: None, info, name, comparison, identity: checked.as_ref().map(ImageResult::key), mismatch })
+}
+
+/// „Nachkontrolle beenden“: the states pinned for that installation's port go; a later read compares with nothing.
+#[tauri::command]
+pub async fn firmware_post_end(installation: String, port: String) -> Result<(), String> {
+    let key = maint::pack_key(&port).map_err(|e| serde_json::to_string(&e).unwrap_or_default())?;
+    unpin(&installation, &key, None);
+    Ok(())
 }
 
 /// Validates everything again, then the kept checks before the restart (design: simple flash flow): no other pack
@@ -915,6 +993,11 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         .map(|b| openbms_proto::access::positive_build(openbms_proto::access::Patch::Version(b.patch), Some(b.flags)));
     let store = state.maint.clone();
     let stored = target.clone();
+    let attempt = next_attempt();
+    // a state pinned by an earlier attempt at this address never stands for this one (also when this one breaks off)
+    if let Some(i) = installation.as_deref() {
+        unpin(i, &key, Some(address));
+    }
     // a series pack: its end decides whether the next one may start
     let in_series = series.as_ref().map(|sr| (sr.run, info.clone()));
     // started: from here the flash's own end decides
@@ -924,7 +1007,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session::flash_with_progress(&mut link, address, &image, &mut log, session::Options::default(), &mut |p| {
                 last = Some(p);
-                let _ = app.emit("firmware-progress", progress_event(p));
+                let _ = app.emit("firmware-progress", progress_event(attempt, p));
             })
         }));
         // a panic inside the flash counts as a failure at the last reported stage
@@ -936,6 +1019,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         // the identity it reports afterwards is the image flashed (a listed build by its build ID, an original none)
         let mut answered = false;
         let mut mismatch: Option<String> = None;
+        let mut identity = "unchecked";
         let mut evidence = ImageEvidence { ambiguous: places.len() > 1, error: None };
         let mut board = None;
         if let Ok(Ok(r)) = &result {
@@ -943,6 +1027,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             let found_after = crate::bench::rs485_marker(&mut link, address);
             let checked = image_result(&info, &r.after.firmware_version, &found_after);
             answered = checked == ImageResult::Match;
+            identity = checked.key();
             if let ImageResult::Mismatch(reported) = checked {
                 mismatch = Some(reported);
             }
@@ -951,7 +1036,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             let before = flash_check::Side::new(stored.clone(), Some(&found_before), None, &r.state_before);
             // the post-flash check compares later reads against this state (`firmware_recheck`)
             if let Some(i) = installation.as_deref() {
-                pin(i, &key, address, before.clone(), r.state_before.clone());
+                pin(Pinned { installation: i.into(), key: key.clone(), address, attempt, side: before.clone(), state: r.state_before.clone(), image: info.clone() });
             }
             let after = flash_check::Side::new(serial_after, Some(&found_after), positive_after, &r.state_after);
             let mut c = flash_check::compare(before, after, &r.state_before, &r.state_after);
@@ -985,9 +1070,9 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         drop(link);
         let log = log_path.display().to_string();
         let done = match result {
-            Ok(Ok(r)) => FirmwareDone { ok: true, error: None, stage: None, written: true, before: Some(r.before), after: Some(r.after), log, pending, log_error: r.log_error, comparison, recovered_at: None, recovery: false, mismatch, evidence },
-            Ok(Err(e)) => FirmwareDone { ok: false, error: Some(e.text(l)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, evidence },
-            Err(_) => FirmwareDone { ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, evidence },
+            Ok(Ok(r)) => FirmwareDone { attempt, ok: true, error: None, stage: None, written: true, before: Some(r.before), after: Some(r.after), log, pending, log_error: r.log_error, comparison, recovered_at: None, recovery: false, mismatch, identity, evidence },
+            Ok(Err(e)) => FirmwareDone { attempt, ok: false, error: Some(e.text(l)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, identity, evidence },
+            Err(_) => FirmwareDone { attempt, ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, identity, evidence },
         };
         let state = app.state::<AppState>();
         maint::event(&state, installation.as_deref(), &format!("flash done address={address} ok={} stage={:?} error={:?} log_error={:?} compare={} mismatch={:?} evidence={:?}", done.ok, done.stage, done.error, done.log_error, done.comparison.as_ref().map_or("-", |c| c.verdict), done.mismatch, done.evidence));
@@ -1005,7 +1090,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         drop(port_slot);
         let _ = app.emit("firmware-done", done);
     });
-    Ok(FlashStarted { bank, marker })
+    Ok(FlashStarted { attempt, bank, marker })
 }
 
 /// The phrase a recovery is confirmed with (no pack address: the bootloader has none).
@@ -1039,7 +1124,7 @@ pub async fn firmware_recovery_probe(app: AppHandle, state: State<'_, AppState>,
 /// every DIP address, and a pending record of that board at that address is cleared.
 #[allow(clippy::too_many_arguments)] // each argument is one value from the UI
 #[tauri::command]
-pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>, port: String, path: String, allow_custom: bool, expected_sha256: String, confirmation: String, lang: String) -> Result<(), String> {
+pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>, port: String, path: String, allow_custom: bool, expected_sha256: String, confirmation: String, lang: String) -> Result<u64, String> {
     let l = self::lang(&lang);
     let (image, info) = read_image(&path, allow_custom, l)?;
     confirmed_image(&info, &expected_sha256, l)?;
@@ -1066,21 +1151,25 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
     let record = maint::with_store(&state, |s| s.add_pending(&key, maint::RECOVERY_PACK, &info.release, None, crate::history::now_ms())).map_err(to_text)?;
     maint::event(&state, None, &format!("recovery start release={} custom={} log={}", info.release, info.custom, log_path.display()));
     let store = state.maint.clone();
+    let attempt = next_attempt();
     std::thread::spawn(move || {
         let mut last = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session::recover_with_progress(&mut link, &image, &mut log, session::Options::default(), &mut |p| {
                 last = Some(p);
-                let _ = app.emit("firmware-progress", progress_event(p));
+                let _ = app.emit("firmware-progress", progress_event(attempt, p));
             })
         }));
         let mut rec_mismatch = None;
+        let mut identity = "unchecked";
         let mut board = None;
         if let Ok(Ok(r)) = &result {
             if let Some((address, app_info)) = &r.found {
                 let serial = maint::string2(&mut link, *address);
                 let found = crate::bench::rs485_marker(&mut link, *address);
-                let release = match image_result(&info, &app_info.firmware_version, &found) {
+                let checked = image_result(&info, &app_info.firmware_version, &found);
+                identity = checked.key();
+                let release = match checked {
                     ImageResult::Match => known::patch_image(&info.sha256),
                     ImageResult::Unchecked => None,
                     ImageResult::Mismatch(reported) => {
@@ -1107,9 +1196,9 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
         drop(link);
         let log = log_path.display().to_string();
         let done = match result {
-            Ok(Ok(r)) => FirmwareDone { ok: true, error: None, stage: None, written: true, before: None, after: r.found.as_ref().map(|(_, i)| i.clone()), log, pending: kept, log_error: r.log_error, comparison: None, recovered_at: r.found.map(|(a, _)| a), recovery: true, mismatch: rec_mismatch, evidence },
-            Ok(Err(e)) => FirmwareDone { ok: false, error: Some(e.text(l)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, evidence },
-            Err(_) => FirmwareDone { ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, evidence },
+            Ok(Ok(r)) => FirmwareDone { attempt, ok: true, error: None, stage: None, written: true, before: None, after: r.found.as_ref().map(|(_, i)| i.clone()), log, pending: kept, log_error: r.log_error, comparison: None, recovered_at: r.found.map(|(a, _)| a), recovery: true, mismatch: rec_mismatch, identity, evidence },
+            Ok(Err(e)) => FirmwareDone { attempt, ok: false, error: Some(e.text(l)), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, identity, evidence },
+            Err(_) => FirmwareDone { attempt, ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, identity, evidence },
         };
         let state = app.state::<AppState>();
         maint::event(&state, None, &format!("recovery done ok={} found={:?} stage={:?} error={:?} mismatch={:?} evidence={:?}", done.ok, done.recovered_at, done.stage, done.error, done.mismatch, done.evidence));
@@ -1121,7 +1210,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
         drop(port_slot);
         let _ = app.emit("firmware-done", done);
     });
-    Ok(())
+    Ok(attempt)
 }
 
 /// The String 2 a version proof after a finished patched flash is bound to: the one read back, and only if it is the
@@ -1522,15 +1611,24 @@ mod tests {
 
     #[test]
     fn the_post_flash_check_compares_with_the_state_of_its_own_flash() {
-        let side = |s: &str| flash_check::Side { serial: Some(s.into()), ..Default::default() };
-        pin("inst-pin", "serial:/dev/pin", 3, side("SYN-1"), Default::default());
-        pin("inst-pin", "serial:/dev/pin", 3, side("SYN-2"), Default::default());
-        // the latest flash at that place replaces the earlier one
-        assert_eq!(pinned("inst-pin", "serial:/dev/pin", 3).map(|(s, _)| s.serial), Some(Some("SYN-2".into())));
+        let image = ImageInfo { release: "16.06.13".into(), device: "EMU1101".into(), bytes: 0, blocks: 0, sha256: String::new(), kind: "original", custom: false, power_rtc: false, pack_cutoff: false, positive: false, base: None };
+        let p = |attempt: u64, s: &str| Pinned { installation: "inst-pin".into(), key: "serial:/dev/pin".into(), address: 3, attempt, side: flash_check::Side { serial: Some(s.into()), ..Default::default() }, state: Default::default(), image: image.clone() };
+        pin(p(1, "SYN-1"));
+        pin(p(2, "SYN-2"));
+        // the latest flash at that place replaces the earlier one; a read for the earlier attempt compares with nothing
+        assert_eq!(pinned("inst-pin", "serial:/dev/pin", 3, 2).map(|w| w.side.serial), Some(Some("SYN-2".into())));
+        assert!(pinned("inst-pin", "serial:/dev/pin", 3, 1).is_none());
         // another installation, port or address has none
-        assert!(pinned("inst-other", "serial:/dev/pin", 3).is_none());
-        assert!(pinned("inst-pin", "serial:/dev/other", 3).is_none());
-        assert!(pinned("inst-pin", "serial:/dev/pin", 4).is_none());
+        assert!(pinned("inst-other", "serial:/dev/pin", 3, 2).is_none());
+        assert!(pinned("inst-pin", "serial:/dev/other", 3, 2).is_none());
+        assert!(pinned("inst-pin", "serial:/dev/pin", 4, 2).is_none());
+        // a new flash there drops it before it starts (a failed one leaves no older baseline behind), the end of the
+        // check drops every one of its port
+        unpin("inst-pin", "serial:/dev/pin", Some(3));
+        assert!(pinned("inst-pin", "serial:/dev/pin", 3, 2).is_none());
+        pin(Pinned { address: 5, ..p(3, "SYN-3") });
+        unpin("inst-pin", "serial:/dev/pin", None);
+        assert!(pinned("inst-pin", "serial:/dev/pin", 5, 3).is_none());
     }
 
     #[test]
@@ -1538,8 +1636,8 @@ mod tests {
         let orig = ImageInfo { release: "16.06.13".into(), device: "EMU1101".into(), bytes: 0, blocks: 0, sha256: String::new(), kind: "original", custom: false, power_rtc: false, pack_cutoff: false, positive: false, base: None };
         let dev = |v: &str| DeviceInfo { device_name: "SYN".into(), firmware_version: v.into(), can_protocol: String::new() };
         let cmp = |verdict: &'static str| flash_check::Comparison { before: Default::default(), after: Default::default(), identity: "same", params: Some(vec![]), switches: Some(vec![]), charge: Some(false), verdict };
-        let done = |verdict: Option<&'static str>, after: &str| FirmwareDone { ok: true, error: None, stage: None, written: true, before: None, after: Some(dev(after)), log: String::new(), pending: false, log_error: None,
-            comparison: verdict.map(cmp), recovered_at: None, recovery: false, mismatch: None, evidence: ImageEvidence::default() };
+        let done = |verdict: Option<&'static str>, after: &str| FirmwareDone { attempt: 1, ok: true, error: None, stage: None, written: true, before: None, after: Some(dev(after)), log: String::new(), pending: false, log_error: None,
+            comparison: verdict.map(cmp), recovered_at: None, recovery: false, mismatch: None, identity: "match", evidence: ImageEvidence::default() };
         assert_eq!(log_result(&done(Some("same"), "16.06"), &orig), "ok");
         assert_eq!(log_result(&done(Some("incomplete"), "16.06"), &orig), "unverified");
         assert_eq!(log_result(&done(None, "16.06"), &orig), "unverified");
@@ -1562,9 +1660,9 @@ mod tests {
 
     #[test]
         fn progress_events_name_the_stage() {
-        let e = progress_event(Progress::Block { index: 4, total: 209 });
-        assert_eq!((e.stage, e.block, e.total), ("block", Some(4), Some(209)));
-        assert_eq!(progress_event(Progress::AppRestart).stage, "app_restart");
+        let e = progress_event(7, Progress::Block { index: 4, total: 209 });
+        assert_eq!((e.attempt, e.stage, e.block, e.total), (7, "block", Some(4), Some(209)));
+        assert_eq!(progress_event(7, Progress::AppRestart).stage, "app_restart");
         assert!(written(Some(Progress::Erase)));
         assert!(!written(Some(Progress::Bootloader)));
         assert!(!written(None));

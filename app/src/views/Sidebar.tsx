@@ -5,7 +5,7 @@ import { api, isDemo, linkNow, type Bus, type Connected, type DeviceInfo, type E
 import { feedText, getSource, useFeed } from "../source";
 import { loadedSettings, useSettings, useSettingsRevision } from "../installData";
 import { decideUi, lockProps, type UiFacts } from "../locks";
-import { patched, profileLine, recheckable, setProfile, useProfile } from "../profile";
+import { getProfile, patched, profileLine, recheckable, setProfile, useProfile } from "../profile";
 import { bankLine, clearUnchecked, noSerialPacks, packList, withIdentity } from "../bank";
 import type { Maint } from "../maintStore";
 import { Button } from "../components/ui/button";
@@ -20,7 +20,7 @@ import { readMark } from "../bmsMemory";
 import { pollsBus, refusalOf, useWiring } from "../wiring";
 import { DIP_MAX } from "../access";
 import { useUpdate } from "../update";
-import { BAUD, connectCancelled, connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, editBroker, extraFound, fixedFallback, gatewayAnswer, polledLine, profileLoadNeeded, targetsForInstallation, tcpPortMissing, gapLine, initialWay, lastWay, mergeAfterSearch, mqttKeep, pruneGap, remembersFields, lastConn, noAnswer, otherBus, packsLine, packsOf, padAddress, parseSel, saveLastConn, saveLastWay, selAddresses, selText, type Gap, type PackSel } from "../connCheck";
+import { BAUD, connectCancelled, connectedForOther, endBeforeSwitch, explain, fillFields, firstLine, editBroker, extraFound, fixedFallback, fixedOutside, gatewayAnswer, type ConnectPlan, polledLine, profileLoadNeeded, targetsForInstallation, tcpPortMissing, gapLine, initialWay, lastWay, mergeAfterSearch, mqttKeep, pruneGap, remembersFields, lastConn, noAnswer, otherBus, packsLine, packsOf, padAddress, parseSel, saveLastConn, saveLastWay, selAddresses, selText, type Gap, type PackSel } from "../connCheck";
 
 /** a wait for a busy port that was ended (cancel, new settings, a user action, a flash, the firmware view) */
 class Cancelled extends Error {}
@@ -42,10 +42,15 @@ interface SaveAsk { inst: string; name: string; bus: Bus; kind: PortKind; target
 
 const MQTT_EMPTY: MqttSettings = { host: "", port: 1883, user: "", password: "", tls: false, base: "seplos" };
 
-export function Sidebar({ userActions, connected, paused, lastUpdate, onConnected, onDevices, onSerials, onBoard, onDisconnected, view, setView, maint, packs, answering, locked, maintenance, setMaintenance, connectRequest = 0 }: {
+export function Sidebar({ userActions, connected, paused, lastUpdate, onConnected, onDevices, onPacksAdded, onSerials, onBoard, onDisconnected, view, setView, maint, packs, answering, locked, maintenance, setMaintenance, connectRequest = 0, onPlan }: {
   connected: boolean;
-  /** counts „Wieder verbinden“ requests from elsewhere (the post-flash check): each one connects once */
+  /** counts „Wieder verbinden“ requests from elsewhere (the post-flash check): each one connects once, under the same
+   *  decision as the button here (`onPlan` hands it out) */
   connectRequest?: number;
+  /** what „Verbinden“ would open now, with its decision's facts (the post-flash check shows and uses the same) */
+  onPlan?: (p: ConnectPlan) => void;
+  /** packs joined to the running poll („Mit abfragen“): added, the ones polled before keep their values */
+  onPacksAdded: (found: [number, DeviceInfo | undefined][]) => void;
   /** the app stopped the monitor itself for a maintenance step (not lost, not closed by the user) */
   paused: boolean;
   /** the chosen installation (null: „Nur ansehen“) and the list */
@@ -209,9 +214,9 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
     }
   };
 
-  // a maintenance step that stops the monitor ends the reads as well
+  // a maintenance step that stops the monitor ends the reads as well, and what was found for that link
   useEffect(() => {
-    const un = api.onMonitorStopped(() => { serialGen.current += 1; });
+    const un = api.onMonitorStopped(() => { serialGen.current += 1; linkGenRef.current = 0; });
     return () => { un.then((f) => f()); };
   }, []);
   // a write's check (or a read elsewhere) found a pack this installation does not know yet: the line lists it too
@@ -255,6 +260,9 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
   const connectOnce = async (retry: boolean, useBus: Bus, inst?: string | null) => {
     cancelRef.current = false;
     serialGen.current += 1;
+    // what was found or offered for the link before belongs to that link
+    const before = linkGenRef.current;
+    linkGenRef.current = 0;
     // a broker still being read belongs to before this connect: its answer changes neither the form nor the way chosen
     // (it is read again once the connection ends)
     mqGen.current += 1;
@@ -274,8 +282,9 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
       if (keep) localStorage.setItem("conn.source", src);
       if (src === "mqtt") {
         const used = mq, owner = connInst.current, stored = mqStored;
-        await api.connectMqtt(used, owner);
+        const r = await api.connectMqtt(used, owner);
         linkOpen.current = true;
+        linkGenRef.current = r.gen;
         stopIfCancelled();
         onConnected([], "can");
         setSince(Date.now()); setLost(false);
@@ -302,7 +311,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
       const ep: Endpoint = kind === "tcp" ? { kind, addr: target.trim(), bus } : { kind, path: target, bus };
       const range = (n: number) => Array.from({ length: n }, (_, i) => i);
       // the check asks the addresses to be polled first, then the rest of 0..15: one answer is enough
-      const { linked, answered, gen: linkGen, profile } = await connectWhenFree(ep, retry, connInst.current, addrsFixed);
+      const { linked, answered, system, gen: linkGen, profile } = await connectWhenFree(ep, retry, connInst.current, addrsFixed);
       linkOpen.current = true;
       linkGenRef.current = linkGen;
       // only now is this the running selection: a reconnect cancelled while it waited keeps the old one shown
@@ -335,20 +344,20 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
         else if (sel.mode === "search" && patched(m) && m.marker === "on") note = t("conn.maintActive");
       }
       stopIfCancelled();
-      // a fixed count polls 0..n-1 at once, unless the connect check answered outside them: then the normal search
+      // a fixed count or address polls exactly its set at once, whatever answered the check (the master's system values
+      // answer as 00); a pack outside it is named, and only a search after the device query offers it („Mit abfragen“)
       let fixedMissed = "";
       let fixedNote = "";
-      if (!addrs && addrsFixed.length) {
-        if (fixedFallback(addrsFixed, answered, null) === "keep") {
-          addrs = addrsFixed;
-          note = fixedNote = sel.mode === "address" ? t("conn.fixedAddress", { addr: padAddress(sel.k) }) : t("conn.fixed", { count: addrsFixed.length });
-        } else fixedMissed = t("conn.fixedOutside", { addr: padAddress(answered) });
+      if (!addrs && addrsFixed.length && fixedFallback(addrsFixed, null) === "keep") {
+        addrs = addrsFixed;
+        note = fixedNote = sel.mode === "address" ? t("conn.fixedAddress", { addr: padAddress(sel.k) }) : t("conn.fixed", { count: addrsFixed.length });
+        if (fixedOutside(addrsFixed, answered, !!system)) fixedMissed = t("conn.fixedOutside", { addr: padAddress(answered) });
       }
       if (addrs) {
         // start polling at once; name and firmware version follow from a short device query
         onConnected(addrs.map((a) => [a, undefined]), bus);
         setSince(Date.now()); setLost(false);
-        const base = [linkedNote, answeredNote, note].filter(Boolean).join(" ");
+        const base = [linkedNote, answeredNote, note, fixedMissed].filter(Boolean).join(" ");
         setMsg(base);
         await api.startPolling(addrs, 2000);
         stopIfCancelled();
@@ -361,8 +370,8 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
           // a fixed count whose addresses all stay silent: the normal search, and the message says so
           const got = found.map(([a]) => a);
           // „Anzahl n“ searches when any expected address is missing, a fixed address only when it does not answer
-          if (fixedCount && fixedFallback(addrs, answered, got, sel.mode === "address" ? "address" : "count") === "search") {
-            const all = await api.scan(undefined, true);
+          if (fixedCount && fixedFallback(addrs, got, sel.mode === "address" ? "address" : "count") === "search") {
+            const all = await api.scan(undefined, true, linkGen);
             if (gen !== serialGen.current) return;
             const at = all.map(([a]) => a);
             // the expected packs stay polled (a silent one is polled on, „ohne aktuelle Antwort“); the ones found
@@ -398,9 +407,13 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
         return;
       }
       if (retry) await api.disconnect(true).catch(() => {});
-      // the backend drops the old link before it opens the port: after a failed reconnect the UI asks whether a link is
-      // left and shows none when there is none
-      if (connected && !(await api.linkTiming().catch(() => null))) { linkOpen.current = false; forgetBank(); onDisconnected(false); }
+      // the backend drops the old link before it opens the port: after a failed reconnect the UI asks for the link it
+      // holds now. The same link (a broker feed still running, a bus link a refused connect left alone) stays shown
+      if (connected) {
+        const now = await api.linkState().catch(() => null);
+        if (now && now.gen === before) linkGenRef.current = before;
+        else { linkOpen.current = false; forgetBank(); onDisconnected(false); }
+      }
       // the bus rule sent nothing on this bus (`wiring.rs`): no other baud rate is tried either
       const refused = refusalOf(e);
       if (refused) { setFailed(true); setMsg(t(`wiring.refused.${refused}`)); return; }
@@ -427,11 +440,8 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
 
   // Browser preview: connect straight away so the recorded system is visible.
   useEffect(() => { if (isDemo) connect(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  // the post-flash check's „Wieder verbinden“: the same connect as the button, with the form as it stands
-  useEffect(() => { if (connectRequest && !connected && !busy && !locked) void connect(); }, [connectRequest]); // eslint-disable-line react-hooks/exhaustive-deps
-
   const disconnect = async () => {
-    stopWaiting(); serialGen.current += 1; forgetBank(); linkOpen.current = false;
+    stopWaiting(); serialGen.current += 1; forgetBank(); linkOpen.current = false; linkGenRef.current = 0;
     // a running pack action (a restart up to 15 s) ends first
     setMsg(t("conn.disconnectWait"));
     await api.disconnect();
@@ -452,7 +462,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
 
   // The UI forgets the link first: a backend call that hangs must not keep it showing "connected".
   const markLost = (text: string) => {
-    serialGen.current += 1; forgetBank(); linkOpen.current = false;
+    serialGen.current += 1; forgetBank(); linkOpen.current = false; linkGenRef.current = 0;
     setLost(true);
     setMsg(text); setGap(null);
     setLastTry(Date.now()); setTries(0);
@@ -526,25 +536,34 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
   useEffect(() => { if (!connected) { setExtra(null); setSearchNote(null); } }, [connected]);
   const extraNow = extra && extra.linkGen === linkGenRef.current ? extraFound(packs, extra.found.map(([a]) => a)) : [];
   const scopeNote = connected && runSel ? polledLine(runSel, packs, answering, t) : null;
+  // both steps belong to the link they began on: the backend refuses them for another one, and an answer that comes
+  // back after a disconnect, a loss or a new connect changes nothing here
   const searchBus = async () => {
     const gen = linkGenRef.current;
     setSearching(true); setSearchNote(null);
     try {
-      const all = await api.scan(undefined, true);
+      const all = await api.scan(undefined, true, gen);
       if (gen !== linkGenRef.current) return;
       const more = extraFound(packs, all.map(([a]) => a));
       setExtra({ found: all, linkGen: gen });
       setSearchNote(more.length ? null : t("conn.searchNoMore"));
-    } catch (e) { setSearchNote(String(e)); } finally { setSearching(false); }
+    } catch (e) { if (gen === linkGenRef.current) setSearchNote(String(e)); } finally { setSearching(false); }
   };
+  // „Mit abfragen“: the poll is widened first; only once the backend took it are the packs shown and their serials read
   const addFound = async () => {
     if (!extra || extra.linkGen !== linkGenRef.current) return;
-    const merged = mergeAfterSearch(packs, extraNow);
+    const gen = extra.linkGen;
+    const added = extraNow;
+    const merged = mergeAfterSearch(packs, added);
     const device = (a: number) => extra.found.find(([b]) => b === a)?.[1];
+    setSearching(true); setSearchNote(null);
+    try { await api.startPolling(merged, 2000, gen); }
+    catch (e) { if (gen === linkGenRef.current) setSearchNote(String(e)); return; }
+    finally { setSearching(false); }
+    if (gen !== linkGenRef.current) return;
     setExtra(null);
-    onConnected(merged.map((a) => [a, device(a)]), bus);
-    await api.startPolling(merged, 2000).catch((e) => setSearchNote(String(e)));
-    void readSerials(merged, extra.linkGen);
+    onPacksAdded(added.map((a) => [a, device(a)]));
+    void readSerials(merged, gen);
   };
 
   // Another installation or bus chosen while not connected: the installation's stored port of the bus fills the
@@ -622,6 +641,18 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
 
   // the connection's fields and what of them is shown (`locks.ts`)
   const facts: UiFacts = { source: getSource(), chosen: maint.installation, way: src, linkPhase: busy ? "connecting" : connected ? "open" : lost ? "lost" : "idle", portHeld: locked };
+  // „Verbinden“ here and the post-flash check's „Wieder verbinden“ decide alike
+  const connectFacts: UiFacts = { ...facts, ready: src === "mqtt" ? !!mq.host && !!mq.base && !!mq.port : !!target.trim(), tcpNoPort: src !== "mqtt" && kind === "tcp" && tcpPortMissing(target), loaded: src === "mqtt" ? !mqLoading : !packsLoading };
+  const plan: ConnectPlan = { installation: maint.installation, name: maint.current?.name ?? t("conn.viewOnly"), way: src, kind, target, bus, host: mq.host, packs: packsLine(packSel, t), facts: connectFacts };
+  const planKey = JSON.stringify(plan);
+  useEffect(() => { onPlan?.(plan); }, [planKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const connectRef = useRef(connectFacts); connectRef.current = connectFacts;
+  // the post-flash check's „Wieder verbinden“: the same connect as the button, with the form as it stands, under the
+  // same decision (refused there with its reason, never dropped silently)
+  useEffect(() => { if (connectRequest && !connected && !decideUi("connection.connect", connectRef.current).locked) void connect(); }, [connectRequest]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the poll may miss packs: a fixed selection, a single pack (a master reporting no slaves), a silent one, a note
+  const mayMiss = runSel?.mode !== "search" || packs.length <= 1 || scopeNote !== null || !!searchNote;
+  const search = decideUi("connection.searchBus", { ...facts, demo: isDemo, busy: searching, mayMiss });
   const fixed = decideUi("connection.editFields", facts).locked;
   const picker = decideUi("connection.packsPicker", facts);
   const packsText = decideUi("connection.packsText", facts);
@@ -849,9 +880,9 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
           </p>
         )}
         {/* only where the poll may miss packs: a fixed selection, a single pack (a master reporting no slaves), a silent one */}
-        {(runSel?.mode !== "search" || packs.length <= 1 || scopeNote !== null || searchNote) && decideUi("connection.searchBus", { ...facts, demo: isDemo, busy: searching }).visible && (
+        {search.visible && (
           <p className="text-xs text-muted">
-            <button className="underline hover:text-ink disabled:opacity-60" {...lockProps(decideUi("connection.searchBus", { ...facts, demo: isDemo, busy: searching }), t)} onClick={() => void searchBus()}>{searching ? t("conn.searching") : t("conn.searchBus")}</button>
+            <button className="underline hover:text-ink disabled:opacity-60" {...lockProps(search, t)} onClick={() => void searchBus()}>{searching ? t("conn.searching") : t("conn.searchBus")}</button>
             {searchNote && <span className="ml-2">{searchNote}</span>}
           </p>
         )}
@@ -859,8 +890,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
         )}
         {/* stays at the lower edge of the scroll region while the block above is longer than the window */}
         <div className="sticky bottom-0 z-10 -mx-5 flex gap-2 bg-surface px-5 py-1">
-          <Button variant="primary" className="flex-1" {...lockProps(decideUi("connection.connect", { ...facts,
-            ready: src === "mqtt" ? !!mq.host && !!mq.base && !!mq.port : !!target.trim(), tcpNoPort: src !== "mqtt" && kind === "tcp" && tcpPortMissing(target), loaded: src === "mqtt" ? !mqLoading : !packsLoading }), t)} onClick={() => connect()}>
+          <Button variant="primary" className="flex-1" {...lockProps(decideUi("connection.connect", connectFacts), t)} onClick={() => connect()}>
             {busy ? t("conn.checking") : connected ? t("conn.reconnect") : t("conn.connect")}
           </Button>
           {decideUi("connection.cancel", { ...facts, waiting }).visible && <Button variant="ghost" onClick={waiting ? stopWaiting : cancelConnect}>{t("conn.cancel")}</Button>}
@@ -938,7 +968,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
       {/* the two tools carry a visible label (the dot alone and the wrench meant nothing without hovering); language and
           theme move to a second line when the labels need the room */}
       <div className="flex shrink-0 flex-wrap items-center gap-1 border-t border-line px-3 py-3">
-        <RecordingEntry scope={maint.installation} packs={packs} systemAvailable={bus === "can"} connected={connected} onOpenHistory={() => setView("history")} onOpenStorage={() => setView("about")} />
+        <RecordingEntry scope={maint.installation} packs={packs} systemAvailable={bus === "can"} connected={connected} nav={decideUi("app.navigate", facts)} onOpenHistory={() => setView("history")} onOpenStorage={() => setView("about")} />
         {/* maintenance functions: a toggle, highlighted while on */}
         <Button variant="ghost" size="sm" onClick={() => setMaintenance(!maintenance)} {...lockProps(decideUi("app.navigate", facts), t)}
           aria-pressed={maintenance} title={t("maintToggle")}
@@ -963,19 +993,25 @@ function FirmwareProfileLine({ locked }: { locked: boolean }) {
   const { t } = useTranslation();
   const p = useProfile();
   const [checking, setChecking] = useState(false);
+  // a failed „Erneut prüfen“ of this link: the line is the last known state, said with the error and a retry
+  const [failed, setFailed] = useState<{ gen: number; err: string } | null>(null);
   // a write to the master updates the release bits (or marks them old) in the backend
   useEffect(() => { const u = api.onFirmwareProfile(setProfile); return () => { u.then((f) => f()); }; }, []);
   const line = profileLine(p, t);
   if (!p || !line) return null;
   const recheck = async () => {
-    setChecking(true);
-    try { await api.firmwareProfileCheck(p.gen); } catch { /* the line stays as it was */ } finally { setChecking(false); }
+    const gen = p.gen;
+    setChecking(true); setFailed(null);
+    // an answer for an earlier link is not this one's
+    try { await api.firmwareProfileCheck(gen); } catch (e) { if (getProfile()?.gen === gen) setFailed({ gen, err: String(e) }); } finally { setChecking(false); }
   };
+  const failedNow = failed && failed.gen === p.gen ? failed : null;
   return (
     <div className="text-sm">
       <p className={cn("flex items-center gap-1", line.tone === "ok" ? "text-ok" : line.tone === "warn" ? "text-discharge" : "text-muted")}>
-        <span className="min-w-0 truncate" title={line.title ?? line.text}>{line.text}</span><InfoIcon id="topic.firmwareProfile" />
+        <span className="min-w-0 truncate" title={line.title ?? line.text}>{failedNow ? `${t("profile.lastState")}: ${line.text}` : line.text}</span><InfoIcon id="topic.firmwareProfile" />
       </p>
+      {failedNow && <p className="text-xs text-alarm">{t("profile.recheckFailed", { err: failedNow.err })}</p>}
       {recheckable(p) && (
         <button className="text-xs text-ink underline disabled:opacity-40" {...lockProps(decideUi("profile.recheck", { source: null, chosen: null, portHeld: locked, busy: checking }), t)} onClick={() => void recheck()}>{t("profile.recheck")}</button>
       )}

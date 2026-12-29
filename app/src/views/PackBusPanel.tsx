@@ -1,7 +1,7 @@
 import { useEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { LoaderCircle, TriangleAlert } from "lucide-react";
-import { api, type DeviceInfo, type FirmwareDone, type FirmwareImage, type LiveStatus, type MasterView, type PackScan } from "../api";
+import { api, linkGeneration, type DeviceInfo, type FirmwareDone, type FirmwareImage, type LiveStatus, type MasterView, type PackScan } from "../api";
 import { customIdentity, flashOutcome, imageLabel, seriesAskKey, seriesPhrase } from "../firmware";
 import { judge, seriesOrder, seriesRowText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
 import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
@@ -87,8 +87,10 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   args.current = { installation: inst?.id ?? null, port, running, action };
   const liveRef = useRef<LiveStatus | null>(null);
   const wantScan = useRef(true);
-  // „Monitoring anhalten und Bus prüfen“: the next live status may stop a monitor that holds the port, once
-  const take = useRef(false);
+  // „Monitoring anhalten und Bus prüfen“: the next live status may stop the monitor that held the port when it was
+  // clicked, once, for this installation and port (the backend checks the connection generation: a monitor connected
+  // since is never stopped)
+  const take = useRef<{ installation: string | null; port: string; gen: number } | null>(null);
 
   const doScan = async (installation: string | null, p: string) => {
     setScanning(true);
@@ -100,8 +102,10 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       if (installation && !r.cancelled) postScanned(installation, p, r.packs.map(([a]) => a));
       if (r.cleared.length) void maint.loadLists();
     } catch (e) {
-      if (errorKey(e).key !== "maint.err.busy") { const k = errorKey(e); setActionError({ text: t(k.key, k.params), serial: null }); }
-      else wantScan.current = true;
+      // busy, or the monitor took the port back meanwhile (a search never stops it): the next quiet status searches
+      const k = errorKey(e);
+      if (k.key === "maint.err.busy" || k.key === "maint.err.refused.monitor") wantScan.current = true;
+      else setActionError({ text: t(k.key, k.params), serial: null });
     } finally { setScanning(false); }
   };
 
@@ -114,7 +118,8 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       const a = args.current;
       if (alive && a.port && !a.running && !a.action) {
         try {
-          const taking = take.current; take.current = false;
+          const tk = take.current; take.current = null;
+          const taking = tk && tk.installation === a.installation && tk.port === a.port ? tk.gen : null;
           const l = await api.maintLive(a.installation, a.port, taking);
           if (alive && args.current.port === a.port && args.current.installation === a.installation) {
             if (l.bus === "quiet" && liveRef.current?.bus !== "quiet") wantScan.current = true;
@@ -137,7 +142,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   // C′ (the master gets an image without maintenance functions): the user says DIP 5–8 are OFF before releasing (`dipOffTick`)
   const [dipOffTicked, dipOff] = useReducer(dipOffTick, false);
   // another port or installation: nothing of the old one counts (a series running stops before its next pack by itself)
-  useEffect(() => { liveRef.current = null; setLive(null); setScan(null); setTarget(null); setActionError(null); setBack(false); setAskSlaves(null); setReleased(null); setPicked([]); setAsk(false); dipOff({ kind: "context" }); wantScan.current = true; }, [port, inst?.id]);
+  useEffect(() => { liveRef.current = null; setLive(null); setScan(null); setTarget(null); setActionError(null); setBack(false); setAskSlaves(null); setReleased(null); setPicked([]); setAsk(false); dipOff({ kind: "context" }); wantScan.current = true; take.current = null; }, [port, inst?.id]);
   useEffect(() => { setAttempt(null); }, [port, inst?.id]);
   useEffect(() => {
     const m = fr.last;
@@ -294,7 +299,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
       {port && <div role="status" className="space-y-1 rounded-md bg-sunken p-3">
         <p className={cn("font-medium", toneClass[line.tone])}>{line.text}</p>
         {/* the monitor holds the port: the loop never takes it by itself */}
-        {live?.bus === "monitor" && !running && <Button variant="secondary" size="sm" {...may("maintenance.takePort")} onClick={() => { onUserAction(); take.current = true; }}>{t("maint.live.take")}</Button>}
+        {live?.bus === "monitor" && !running && <Button variant="secondary" size="sm" {...may("maintenance.takePort")} onClick={() => { onUserAction(); take.current = { installation: inst?.id ?? null, port, gen: linkGeneration() }; }}>{t("maint.live.take")}</Button>}
         {(live?.bus === "port-error" || live?.bus === "error") && !running && (
           <p className="text-muted">{t("maint.live.retry")}{" "}<button className="underline hover:text-ink" onClick={onEditPorts}>{t("maint.panel.editPorts")}</button></p>
         )}

@@ -289,10 +289,16 @@ export interface FirmwareImage { release: string; device: string; bytes: number;
   /** a listed patched build: its OEM base („16.06.13“), which an EMU1101-EXT name does not carry */
   base?: string | null }
 export type FirmwareStage = "preflight" | "bootloader" | "erase" | "block" | "finalize" | "app_restart" | "post_check";
-export interface FirmwareProgress { stage: FirmwareStage; block: number | null; total: number | null }
+/** `attempt`: the run it belongs to (`FlashStarted.attempt`) */
+export interface FirmwareProgress { attempt?: number; stage: FirmwareStage; block: number | null; total: number | null }
 /** End of a flash. written = W F E was sent, so after an error the board may have no application; pending = the
  *  pack may hang in its bootloader and its record stays. */
-export interface FirmwareDone { ok: boolean; error: string | null; stage: FirmwareStage | null; written: boolean; before: DeviceInfo | null; after: DeviceInfo | null; log: string; pending: boolean; log_error?: string | null; comparison?: FlashComparison | null;
+export interface FirmwareDone {
+  /** the run it ends (`FlashStarted.attempt`, a recovery's start answer) */
+  attempt?: number;
+  /** the identity and version check of the image written on its own: "match", "mismatch", "unchecked" */
+  identity?: "match" | "mismatch" | "unchecked";
+  ok: boolean; error: string | null; stage: FirmwareStage | null; written: boolean; before: DeviceInfo | null; after: DeviceInfo | null; log: string; pending: boolean; log_error?: string | null; comparison?: FlashComparison | null;
   /** a recovery: the address the restarted application answered at (null: did not show, transfer confirmed) */
   recovered_at?: number | null; recovery?: boolean;
   /** the board reports another identity than the image written (its version, "?" for an unknown format) */
@@ -319,13 +325,17 @@ export interface FlashComparison {
   charge: boolean | null;
   verdict: "same" | "differs" | "incomplete";
 }
-/** A post-flash check read (backend `firmware_recheck`): `quiet` false: nothing asked; `comparison` null: no flash pinned
- *  at that address in this app run. */
-export interface Recheck { quiet: boolean; info: DeviceInfo | null; name: string | null; comparison: FlashComparison | null }
+/** A post-flash check read (backend `firmware_recheck`). `bus`: "quiet" (read), "traffic" (not quiet), "monitor" (the
+ *  monitor holds the port: nothing opened, nothing stopped), "error" (the listen failed, `error`). `comparison` and
+ *  `identity` null: no flash of that attempt pinned at the address. */
+export interface Recheck {
+  bus: "quiet" | "traffic" | "monitor" | "error"; error: string | null; info: DeviceInfo | null; name: string | null;
+  comparison: FlashComparison | null; identity: "match" | "mismatch" | "unchecked" | null; mismatch: string | null;
+}
 /** The right-bank check of a flash: "none" without an installation. */
 /** `marker` (master only): "checked" when a fresh read of the installation's control channel decided C', "unchecked"
  *  without one (the marker last seen was not on). */
-export interface FlashStarted { bank: "match" | "stored" | "unchecked" | "none"; marker?: "checked" | "unchecked" | "latent" | "released" }
+export interface FlashStarted { attempt?: number; bank: "match" | "stored" | "unchecked" | "none"; marker?: "checked" | "unchecked" | "latent" | "released" }
 /** One pack found by „Platine flashen“; `serial`: String 2 as read (null: not readable or not set). */
 /** `version`/`marker`: the build's 64/03 and marker over RS485-1/2 (image flag bit 4); null: not shown there. */
 export interface BenchPack { address: number; info: DeviceInfo; serial: string | null; version: string | null; marker: "on" | "off" | "foreign" | null }
@@ -504,6 +514,8 @@ let linkGen = 0;
 /** The chosen installation and the last connection as one key: a series of writes or a late answer that began under
  *  another key belongs to another bank or connection. */
 export const linkNow = () => `${chosen ?? ""}|${linkGen}`;
+/** The generation of the last connect (the panel's „Monitoring anhalten“ counts only for that monitor). */
+export const linkGeneration = () => linkGen;
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -511,7 +523,10 @@ const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
  *  the firmware profile read on this endpoint. */
 /** Where the data come from: the monitor's own RS485 connection or the Seplos BMS add-on's feed over MQTT (read-only). */
 export type Source = "bus" | "mqtt";
-export interface Connected { linked: boolean; answered: number; gen: number; profile: ProfileView; source: Source }
+/** `system`: the check was answered by the master's system values (CAN socket), not by a pack at `answered`. */
+export interface Connected { linked: boolean; answered: number; system?: boolean; gen: number; profile: ProfileView; source: Source }
+/** The link the backend holds now (null: none). */
+export interface LinkState { gen: number; source: Source }
 /** One pack's identity and parameters as the add-on last read them (feed meta). */
 export interface FeedPack { address: number; device: DeviceInfo | null; battery_serial: SerialValue | null; bms_serial: SerialValue | null;
   parameters: Parameters | null; parameters_at: number | null;
@@ -580,8 +595,9 @@ const tauriApi = {
   onFirmwareProfile: (f: (p: ProfileView) => void) => listen<ProfileView>("firmware-profile", (e) => f(e.payload)),
   /** without addresses: search 0..15; with addresses: only read their device info */
   /** `connecting`: the search of a connect, stopped by its „Abbrechen“ */
-  scan: (addresses?: number[], connecting = false) => invoke<[number, DeviceInfo][]>("scan", { addresses: addresses ?? null, connecting }),
-  startPolling: (addresses: number[], intervalMs: number) => invoke<void>("start_polling", { addresses, intervalMs }),
+  /** `gen`: refused ("link-changed") once another connection than that one is current */
+  scan: (addresses?: number[], connecting = false, gen: number | null = null) => invoke<[number, DeviceInfo][]>("scan", { addresses: addresses ?? null, connecting, gen }),
+  startPolling: (addresses: number[], intervalMs: number, gen: number | null = null) => invoke<void>("start_polling", { addresses, intervalMs, gen }),
   /** pairs (plus, minus) polled one after the other */
   setPollPairs: (pairs: [number, number][]) => invoke<void>("set_poll_pairs", { pairs }),
   /** the broker of the "Home Assistant (MQTT)" connection (app data, readable by the user only) */
@@ -723,7 +739,7 @@ const tauriApi = {
   firmwareRecoveryProbe: (port: string, lang: string) => invoke<number>("firmware_recovery_probe", { port, lang }),
   /** recovery: flash the one board waiting in its bootloader on `port`; progress and result as `firmwareStart` */
   firmwareRecoveryStart: (port: string, path: string, allowCustom: boolean, expectedSha256: string, confirmation: string, lang: string) =>
-    invoke<void>("firmware_recovery_start", { port, path, allowCustom, expectedSha256, confirmation, lang }),
+    invoke<number>("firmware_recovery_start", { port, path, allowCustom, expectedSha256, confirmation, lang }),
   /** `series`: a pack of the confirmed flash series (`firmwareSeriesBegin`): its run and the list as confirmed;
    *  `confirmation` is then the series phrase */
   firmwareStart: (port: string, address: number, path: string, allowCustom: boolean, expectedSha256: string, confirmation: string, lang: string, installation: string | null, expected: string | null, series: { run: number; listed: number[] } | null = null) =>
@@ -778,7 +794,8 @@ const tauriApi = {
   maintDiscardLatentMarker: (installation: string) => invoke<void>("maint_discard_latent_marker", { installation }),
   /** refused busy while a flash or another operation runs */
   /** `take`: the user said to stop a monitor that holds the port („Monitoring anhalten und Bus prüfen“) */
-  maintLive: (installation: string | null, port: string, take = false) => invoke<LiveStatus>("maint_live", { installation, port, take }),
+  /** `take`: the connection generation of the monitor the user said to stop (null: none) */
+  maintLive: (installation: string | null, port: string, take: number | null = null) => invoke<LiveStatus>("maint_live", { installation, port, take }),
   /** `port`: the RS485-1/2 endpoint key (`serial:…` / `tcp:…`), like `maintLive`, `firmwareInspect` and `firmwareStart` */
   maintScanPacks: (installation: string | null, port: string) => invoke<PackScan>("maint_scan_packs", { installation, port }),
   maintScanCancel: () => invoke<void>("maint_scan_cancel"),
@@ -792,7 +809,9 @@ const tauriApi = {
    *  not readable now) */
   firmwareGroup0: (port: string, address: number) => invoke<number | null>("firmware_group0", { port, address }),
   /** The post-flash check's read of one pack on a quiet RS485-1/2 bus, compared with the state its flash started from */
-  firmwareRecheck: (installation: string, port: string, address: number) => invoke<Recheck>("firmware_recheck", { installation, port, address }),
+  firmwareRecheck: (installation: string, port: string, address: number, attempt: number | null) => invoke<Recheck>("firmware_recheck", { installation, port, address, attempt }),
+  /** the end of the post-flash check: the states pinned for its port go */
+  firmwarePostEnd: (installation: string, port: string) => invoke<void>("firmware_post_end", { installation, port }),
   onFirmwareProgress: (f: (p: FirmwareProgress) => void) => listen<FirmwareProgress>("firmware-progress", (e) => f(e.payload)),
   onFirmwareDone: (f: (d: FirmwareDone) => void) => listen<FirmwareDone>("firmware-done", (e) => f(e.payload)),
   /** The window was not closed because a flash is running. */
@@ -804,6 +823,7 @@ const tauriApi = {
   captureClear: () => invoke<CaptureStatus>("capture_clear"),
   captureStatus: () => invoke<CaptureStatus>("capture_status"),
   linkTiming: () => invoke<LinkTiming | null>("link_timing"),
+  linkState: () => invoke<LinkState | null>("link_state"),
   /** writes the capture as text to a .txt path from the save dialog; returns the number of entries */
   captureExport: (path: string, lang: string) => invoke<number>("capture_export", { path, lang }),
   /** the wording of the notifications in the UI's language (`notifyTexts` in notifications.ts) */
@@ -1089,6 +1109,7 @@ function demoApi(): typeof tauriApi {
     captureClear: async () => idleCapture,
     captureStatus: async () => idleCapture,
     linkTiming: async () => null,
+    linkState: async () => null,
     captureExport: async () => { throw new Error("desktop app only"); },
     notifyTexts: async () => {},
     notifyTest: async () => { throw new Error("desktop app only"); },
@@ -1139,6 +1160,7 @@ function demoApi(): typeof tauriApi {
     maintExpectedSlaves: async () => null,
     firmwareGroup0: async () => null,
     firmwareRecheck: async () => { throw new Error("desktop app only"); },
+    firmwarePostEnd: async () => {},
     firmwareSocStore: async () => null,
     onFirmwareProgress: async () => () => {},
     onFirmwareDone: async () => () => {},

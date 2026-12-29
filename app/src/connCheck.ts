@@ -3,6 +3,7 @@ import type { Bus, Installation, MqttSettings, OtherBus } from "./api";
 import { preselect, storedPort } from "./maint";
 import { DIP_MAX } from "./access";
 import { decode, kindOf } from "./errors";
+import type { UiFacts } from "./locks";
 
 /** what a connect's check heard when no pack answered */
 export type NoAnswer = { noise: boolean; intra: boolean; busy?: boolean };
@@ -87,17 +88,21 @@ export function pruneGap(g: Gap, answering: number[]): Gap | null {
   return missing.length === g.missing.length ? g : { ...g, missing };
 }
 
-/** A fixed pack count (0..n-1) or a fixed address (k) is polled without a search. Fall back to the normal search (0..15)
- *  when the connect check answered at an address outside them (decided before polling, `found` null); after the device
- *  query, a count searches as soon as any expected address is missing (a pack may sit outside 0..n-1), a fixed address
- *  only when it does not answer. Otherwise keep the fast path. */
-export function fixedFallback(fixed: number[], answered: number, found: number[] | null, mode: "count" | "address" = "count"): "keep" | "search" {
-  if (!fixed.includes(answered)) return "search";
+/** A fixed pack count (0..n-1) or a fixed address (k) is polled without a search, always: before the device query
+ *  (`found` null) the fixed set is kept whatever answered the connect check (the master's system values on the CAN
+ *  socket answer as 00, another pack may answer outside the set). After the device query a count searches as soon as
+ *  any expected address is missing (a pack may sit outside 0..n-1), a fixed address only when it does not answer; what
+ *  that search finds beyond the set is offered, never polled without a click („Mit abfragen“). */
+export function fixedFallback(fixed: number[], found: number[] | null, mode: "count" | "address" = "count"): "keep" | "search" {
   if (found === null) return "keep";
   const missing = fixed.filter((a) => !found.includes(a));
   if (mode === "count" ? missing.length > 0 : missing.length === fixed.length) return "search";
   return "keep";
 }
+
+/** The connect check was answered by a pack outside the fixed set (not by the master's system values): said with the
+ *  connect message; the set is polled all the same. */
+export const fixedOutside = (fixed: number[], answered: number, system: boolean): boolean => !system && !fixed.includes(answered);
 
 /** After a fallback search: the expected addresses stay (a pack silent at connect is polled on, so its return shows),
  *  plus the packs found outside them; sorted, without doubles. */
@@ -263,6 +268,31 @@ export function lastWay(installation: string): Way | null {
     const v = localStorage.getItem(wayKey(installation));
     return v === "tcp" || v === "serial" || v === "mqtt" ? v : null;
   } catch { return null; }
+}
+
+/** What the sidebar's „Verbinden“ would open now, for the post-flash check's „Wieder verbinden“: the installation, the
+ *  way (RS485 port and bus, or the broker), the pack selection, and the facts of its own connect decision (`locks.ts`
+ *  "connection.connect"), so both buttons offer and refuse the same and say the same why. */
+export interface ConnectPlan {
+  installation: string | null; name: string; way: "bus" | "mqtt";
+  kind: "tcp" | "serial"; target: string; bus: Bus; host: string; packs: string;
+  facts: UiFacts;
+}
+
+/** The plan's route as one short text: „USB /dev/x · CAN-Buchse“ or „Home Assistant · host“. */
+export function planRoute(p: Pick<ConnectPlan, "way" | "kind" | "target" | "bus" | "host">, t: TFunction): string {
+  return p.way === "mqtt" ? `${t("conn.source.mqtt")} · ${p.host}` : `${t(`conn.${p.kind}`)} ${p.target.trim()} · ${t(p.bus === "can" ? "conn.busCan" : "conn.busPack")}`;
+}
+
+/** The plan's route when it differs from the one this installation last connected with (`last`, `way`): its text, so
+ *  the change is named and confirmed before connecting; null when it is the same or nothing is known. */
+export function planChanged(p: Pick<ConnectPlan, "way" | "kind" | "target" | "bus" | "host">, last: LastConn | null, way: Way | null, t: TFunction): string | null {
+  if (!way) return null;
+  if (p.way === "mqtt") return way === "mqtt" ? null : last ? planRoute({ ...last, way: "bus", host: "" }, t) : t(`conn.${way}`);
+  if (way === "mqtt") return t("conn.source.mqtt");
+  if (!last) return null;
+  const same = last.kind === p.kind && last.target.trim() === p.target.trim() && last.bus === p.bus;
+  return same ? null : planRoute({ ...last, way: "bus", host: "" }, t);
 }
 
 /** The source tab to preselect for an installation: the way last used with it; without one Home Assistant only when a

@@ -25,7 +25,7 @@ Die Anleitung nennt Reihenfolge, Entscheidung und erwartetes Ergebnis; Bedingung
    - **Mehrere Packs als Serie**
      1. Die Packs ankreuzen (oder „Alle“; bei C′ den Master wieder abwählen), dann „Ausgewählte flashen“. Ziele prüfen, den angezeigten Text eingeben und „Serie starten“. Erwartet: erst die Slaves nach Adresse, der Master zuletzt.
 9. Das Ergebnis lesen: Grün „Update erfolgreich“ nur, wenn alles geprüft ist; sonst nennt die App die offene Prüfung. Eine Serie zeigt am Ende „Geflasht · gestoppt · nicht geflasht“ und je Pack eine Zeile. Stoppt etwas, weiter beim letzten Schritt. → [Firmware-Update](#topic.firmware)
-10. Nachkontrolle, solange der Bus noch ruhig ist: Unter dem Ergebnis steht jede Adresse mit ihrem Ergebnis. „Alle lesen“ vergleicht Version, Name, Seriennummer, Identität und Parameter mit dem Stand vor dem Flash. Erwartet: keine Adresse „geändert“ oder „offen“; ein offener Bootloader-Eintrag wird zuerst geklärt. → [Firmware-Update](#topic.firmware)
+10. Nachkontrolle, solange der Bus noch ruhig ist: Unter dem Ergebnis steht jede Adresse mit ihrem Ergebnis. „Alle lesen“ prüft je Adresse Kennung und Version ihres Images erneut und vergleicht Seriennummer, Parameter und Ladezustand mit dem Stand vor ihrem Flash. „Bestätigt“ erst, wenn alles geprüft und der Nachweis gespeichert ist. Erwartet: keine Adresse „geändert“ oder „offen“; ein offener Bootloader-Eintrag wird zuerst geklärt. → [Firmware-Update](#topic.firmware)
 11. Den Bus dem Master zurückgeben, nur im Fall von oben (bei C entweder C oder C′): → [Wartung am RS485-1/2-Bus](#topic.maintenance)
     - **A**
       1. Nichts zu tun.
@@ -38,7 +38,7 @@ Die Anleitung nennt Reihenfolge, Entscheidung und erwartetes Ergebnis; Bedingung
       2. Unter „Fertig“ „DIP 5–8 am Master stehen auf OFF“ ankreuzen und „Master freigeben“, solange noch die Patch-Firmware läuft. Erwartet: „Marker beendet. Der Master arbeitet ohne Slaves“, Bus ruhig; erst dann wird „Prüfen & flashen“ am Master frei.
       3. Den Master flashen wie oben.
       4. Am Master DIP 5–8 zurückstellen. Erwartet: „Master fragt N Slaves ab“.
-12. In der Nachkontrolle „Wieder verbinden“. Erwartet: „Alle Packs antworten“; sonst nennt sie die fehlenden, die man je Adresse erneut liest. Danach unter Parameter Uhr, Wege und Hard-Stop prüfen. → [Firmware-Update](#topic.firmware)
+12. In der Nachkontrolle „Wieder verbinden“: Sie nennt Anlage, Anschluss und Packauswahl; ein anderer Anschluss als beim letzten Verbinden wird erst bestätigt. Erwartet: „Alle Packs antworten“; sonst nennt sie die fehlenden. Uhr, Zugriffswege, Hard-Stop und CCL-Stufe prüft sie nicht selbst: unter Parameter prüfen. Läuft die Aufzeichnung, zeigt sie die erste neue Zeile. → [Firmware-Update](#topic.firmware)
 13. Nur wenn etwas stoppt, den passenden Fall:
     - **Serie gestoppt**
       1. Die Zeile des gestoppten Packs lesen: Sie nennt den Grund; nicht erreichte Packs stehen als „nicht geflasht“. Nichts blind wiederholen. → [Wartung am RS485-1/2-Bus](#topic.maintenance)

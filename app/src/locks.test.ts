@@ -383,14 +383,41 @@ describe("the last ones: other bus, stored parameters, files, cells, updates, pa
     expect(s("connection.otherBus", { available: false, linkPhase: "idle" })).toBe("hidden");
     expect(s("connection.otherBus", { available: true, linkPhase: "idle", portHeld: true })).toBe("locked:lock.portHeld");
     // other addresses join the polling only on an explicit click, over RS485 while connected
-    const open = { linkPhase: "open" as const, way: "bus" as const };
+    const open = { linkPhase: "open" as const, way: "bus" as const, mayMiss: true };
     expect(s("connection.searchBus", open)).toBe("open");
+    // a search of all packs, every one answering: nothing the poll could miss, no offer
+    expect(s("connection.searchBus", { ...open, mayMiss: false })).toBe("hidden");
     expect(s("connection.searchBus", { ...open, busy: true })).toBe("locked:lock.busy");
     expect(s("connection.searchBus", { ...open, portHeld: true })).toBe("locked:lock.portHeld");
     expect(s("connection.searchBus", { ...open, way: "mqtt" as const })).toBe("hidden");
     expect(s("connection.searchBus", { ...open, linkPhase: "idle" as const })).toBe("hidden");
     expect(s("connection.addFound", open)).toBe("hidden");
     expect(s("connection.addFound", { ...open, available: true })).toBe("open");
+  });
+  it("the post-flash check: its reads never stop a monitor on the pack bus; reconnect follows the sidebar's decision", () => {
+    const read = { port: true, connected: true, bus: "can" as const };
+    expect(s("firmware.postRead", read)).toBe("open");
+    expect(s("firmware.postRead", { ...read, bus: "pack" as const })).toBe("locked:lock.monitorHolds");
+    expect(s("firmware.postRead", { ...read, connected: false, bus: "pack" as const })).toBe("open");
+    expect(s("firmware.postRead", { ...read, busy: true })).toBe("locked:lock.busy");
+    expect(s("firmware.postRead", { ...read, flashRunning: true })).toBe("locked:lock.flashRunning");
+    const again = { subject: "A", linkPhase: "idle" as const, ready: true, loaded: true };
+    expect(s("firmware.reconnect", again)).toBe("open");
+    expect(s("firmware.reconnect", { ...again, linkPhase: "open" as const })).toBe("hidden");
+    // the sidebar's own reasons, so a click never just does nothing
+    expect(s("firmware.reconnect", { ...again, linkPhase: "connecting" as const })).toBe("locked:lock.connecting");
+    expect(s("firmware.reconnect", { ...again, ready: false })).toBe("locked:lock.formIncomplete");
+    expect(s("firmware.reconnect", { ...again, tcpNoPort: true })).toBe("locked:lock.tcpNoPort");
+    expect(s("firmware.reconnect", { ...again, portHeld: true })).toBe("locked:lock.portHeld");
+    expect(s("firmware.reconnect", { ...again, subject: "B" })).toBe("locked:lock.otherInstallation");
+    expect(s("firmware.reconnect", { ...again, targetChanged: true })).toBe("locked:lock.confirmTarget");
+    expect(s("firmware.reconnect", { ...again, targetChanged: true, confirmed: true })).toBe("open");
+  });
+  it("the clock's batch: shown when a pack qualifies, held like the section's other actions", () => {
+    expect(s("clock.setAll", { available: false })).toBe("hidden");
+    expect(s("clock.setAll", { available: true })).toBe("open");
+    expect(s("clock.setAll", { available: true, busy: true })).toBe("locked:lock.busy");
+    expect(s("clock.setAll", { available: true, held: true })).toBe("locked:lock.writeRunning");
   });
   it("stored parameters need an installation; files and the cell database", () => {
     expect(s("params.loadStored", {})).toBe("open");

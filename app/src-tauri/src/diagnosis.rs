@@ -21,13 +21,22 @@ pub struct ImageBits {
 
 /// The image flags and read capabilities of the pack at `address` from its own 0x64/03 on the current link, for the
 /// functions that depend on them (hard stop choice, diagnosis, the reads of the read-capability bits) on either bus.
-/// None: a build the app does not support; an error: no (valid) answer, so the caller can tell „not offered“ from
-/// „worth asking again“.
+/// None: not offered (a build the app does not support, or a definite refusal: the original firmware answers 0x64/03
+/// with an RTN); an error: no (valid) answer, so the caller can tell „not offered“ from „worth asking again“.
 #[tauri::command]
 pub async fn pack_image_flags(state: State<'_, AppState>, address: u8) -> Result<Option<ImageBits>, String> {
     let PackAction { guard: _guard, link, .. } = PackAction::read(&state, address, "identity")?;
-    let info = with_link(&state.conn, &state.flashing, &state.link, &link, |c| c.maint_info(address))?;
-    Ok(supported_bits(&info))
+    let info = with_link(&state.conn, &state.flashing, &state.link, &link, |c| offered(c.maint_info(address)))?;
+    Ok(info.as_ref().and_then(supported_bits))
+}
+
+/// A refusal (RTN) is an answer: the identity is not offered. Silence, a broken frame or a link error stays an error.
+fn offered(r: openbms_transport::Result<openbms_proto::ExtInfo>) -> openbms_transport::Result<Option<openbms_proto::ExtInfo>> {
+    match r {
+        Ok(i) => Ok(Some(i)),
+        Err(openbms_transport::Error::Proto(openbms_proto::Error::Rtn(_))) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn supported_bits(info: &openbms_proto::ExtInfo) -> Option<ImageBits> {
@@ -126,4 +135,17 @@ pub async fn firmware_soc_store(app: tauri::AppHandle, state: State<'_, AppState
     let mut link = crate::maint::open_pack_for(&state, &app, &key).map_err(|e| serde_json::to_string(&e).unwrap_or_default())?;
     let quiet = openbms_flash::maint::bus::listen(&mut link, &openbms_flash::maint::SystemClock::new(), crate::maint::LISTEN).map(|t| t.quiet()).unwrap_or(false);
     Ok(if quiet { soc_store_read(&mut link, address).ok() } else { None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offered;
+    use openbms_transport::Error;
+
+    #[test]
+    fn a_refusal_is_not_offered_and_silence_stays_an_error() {
+        assert!(matches!(offered(Err(Error::Proto(openbms_proto::Error::Rtn(0x04)))), Ok(None)));
+        assert!(offered(Err(Error::Timeout(std::time::Duration::from_millis(500)))).is_err());
+        assert!(offered(Err(Error::Incomplete)).is_err());
+    }
 }

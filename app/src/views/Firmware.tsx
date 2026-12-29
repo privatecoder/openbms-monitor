@@ -2,8 +2,10 @@ import { useEffect, useReducer, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CircleCheck, Cpu, FolderOpen, TriangleAlert } from "lucide-react";
 import { accessHint } from "../access";
-import { api, isDemo, type BenchScan, type FirmwareDone, type FirmwareImage, type FlashComparison, type Pending, type SocStoreRead } from "../api";
-import { beginRun, clearResult, dropWait, postEnd, postReread, postRows, runRefused, runStarted, seriesBegin, seriesStop, useRun, waitDone, type LastScan, type PostCheck, type PostState } from "../flashRun";
+import { api, isDemo, type BenchScan, type Bus, type FirmwareDone, type FirmwareImage, type FlashComparison, type Pending, type SocStoreRead } from "../api";
+import { beginRun, clearResult, dropWait, getRun, postAlive, postEnd, postReread, postRows, runRefused, runStarted, seriesBegin, seriesStop, useRun, waitDone, type PostCheck, type PostState } from "../flashRun";
+import { lastConn, lastWay, planChanged, planRoute, type ConnectPlan } from "../connCheck";
+import { useHistoryStatus } from "./Recording";
 import { SocLines } from "../components/RemoteDiagnosis";
 import { Button } from "../components/ui/button";
 import { Switch } from "../components/PackPicker";
@@ -15,13 +17,17 @@ import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
 import { benchMarkerKey, benchPick, customIdentity, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, flashGateKeys, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, transferSummary } from "../firmware";
 import { chargeLine } from "../control";
 import { useWriteTexts } from "../components/ParamEdit";
-import { errorKey, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
+import { errorKey, keyParts, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
 import type { Maint } from "../maintStore";
 import { KindSelect, PortInput } from "./MaintSetup";
 import { EndIdleSeries, PackBusPanel } from "./PackBusPanel";
 
-export function Firmware({ connected, answering, maint, onBack, onUserAction, onEditPorts, onReconnect, onParams }: {
+export function Firmware({ connected, bus, plan, answering, maint, onBack, onUserAction, onEditPorts, onReconnect, onParams }: {
   connected: boolean;
+  /** the bus of the monitor connection (the post-flash check never reads while the monitor polls RS485-1/2) */
+  bus: Bus | null;
+  /** what the sidebar's „Verbinden“ would open now, with its decision (`ConnectPlan`) */
+  plan: ConnectPlan | null;
   /** the packs answering the monitor now (the post-flash check names the ones still silent) */
   answering: number[];
   /** the post-flash check's way to Parameters (clock, ways, hard stop) */
@@ -38,8 +44,12 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
   const { t, i18n } = useTranslation();
   const lang = i18n.language;
   const [ports, setPorts] = useState<string[]>([]);
-  // „Platine flashen“: its RS485-1/2 port, independent of any installation
-  const [benchPort, setBenchPort] = useState<{ kind: PortKind; target: string }>({ kind: "serial", target: "" });
+  // „Platine flashen“: its RS485-1/2 port, independent of any installation; back in this view after a bench run, its
+  // port again, so its result is found where it was
+  const [benchPort, setBenchPort] = useState<{ kind: PortKind; target: string }>(() => {
+    const f = getRun().flashed;
+    return (f?.bench && keyParts(f.port)) || { kind: "serial", target: "" };
+  });
   const [scan, setScan] = useState<BenchScan | null>(null);
   const [scanning, setScanning] = useState(false);
   // every search starts a new generation: what was read for the earlier one (Group0) no longer counts
@@ -126,12 +136,13 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
     if (!path || !image) { if (series) throw new Error("no image"); return; }
     // the backend stops the monitor when it must and says so (`monitor-stopped`): a refused start leaves it running
     onUserAction();
-    setError(null); beginRun();
+    // what runs is set before the start is sent: an end event that comes before the start's answer finds it
+    setError(null); beginRun({ address: a, image, checked: from, bench: installation === null, installation, port: p });
     try {
       const r = series
         ? await api.firmwareStart(p, a, path, allowCustom, image.sha256, series.phrase, lang, installation, expected, { run: series.run, listed: series.listed })
         : await api.firmwareStart(p, a, path, allowCustom, image.sha256, confirmationPhrase(a, image.custom), lang, installation, expected);
-      runStarted({ address: a, image, checked: from, bank: r.bank, marker: r.marker, bench: installation === null, installation, port: p });
+      runStarted(r);
       // the pending record is written now
       void maint.loadLists();
     } catch (e) {
@@ -202,11 +213,11 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
   const recover = async () => {
     if (!path || !image || recProbe !== "ok" || !oneBoard) return;
     onUserAction();
-    setError(null); setOrphan(false); beginRun();
+    // no address: the bootloader has none (`pendingAfterText`)
+    setError(null); setOrphan(false); beginRun({ address: 0, image, checked: null, bench: true, recovery: true, installation: null, port: bPort });
     try {
-      await api.firmwareRecoveryStart(bPort, path, allowCustom, image.sha256, recoveryPhrase(image.custom), lang);
-      // no address: the bootloader has none (`pendingAfterText`)
-      runStarted({ address: 0, image, checked: null, bank: "none", bench: true, recovery: true, installation: null, port: bPort });
+      const attempt = await api.firmwareRecoveryStart(bPort, path, allowCustom, image.sha256, recoveryPhrase(image.custom), lang);
+      runStarted({ bank: "none", attempt });
       recEvent({ kind: "started" });
     } catch (e) {
       runRefused();
@@ -215,9 +226,11 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
   };
 
   const reset = () => { clearResult(); setError(null); };
-  // a result belongs to the tab, installation and port it ran on: another one shows nothing of it
-  const resultHere = !!flashed && (flashed.bench ? tab === "bench" && flashed.port === bPort : tab === "bus" && flashed.installation === (inst?.id ?? null) && flashed.port === port);
-  const summary = done?.ok ? transferSummary(done, flashed?.image ?? null, flashed?.checked ?? null, t) : null;
+  // a result belongs to the tab, installation and port it ran on: another installation shows nothing of it; the bench's
+  // stays on its tab, labelled with its port when the form now names another one
+  const resultHere = !!flashed && (flashed.bench ? tab === "bench" : tab === "bus" && flashed.installation === (inst?.id ?? null) && flashed.port === port);
+  const resultPort = flashed?.bench && flashed.port !== bPort ? keyParts(flashed.port)?.target ?? flashed.port : null;
+  const summary = done?.ok ? transferSummary(done, flashed?.image ?? null, flashed?.checked ?? null, t, flashed?.recovery ? "recovery" : flashed?.bench ? "bench" : "bus") : null;
 
   if (isDemo) return <div className="view-in mx-auto max-w-7xl space-y-3"><h1 className="flex items-center gap-2 font-display text-4xl font-semibold tracking-tight"><Cpu className="h-8 w-8" strokeWidth={1.75} aria-hidden />{t("fw.title")}</h1><p className="text-muted">{t("fw.demo")}</p></div>;
 
@@ -321,6 +334,8 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
               <>
                 <p>{t("fw.rec.found")}</p>
                 <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={oneBoard} disabled={inputsLocked} onChange={(e) => recEvent({ kind: "oneBoard", on: e.target.checked })} />{t("fw.rec.oneBoard")}</label>
+                {/* a custom image at the action: its file, a short digest and the port, as at a flash */}
+                {customIdentity(image, path) && <p className="text-alarm">{t("fw.consent", { ...customIdentity(image, path)!, port: benchPort.target })}</p>}
                 <Button variant="primary" size="sm" disabled={decideUi("firmware.recover", { ...fw, target: oneBoard }).locked} title={recoveryPhrase(image?.custom)} onClick={() => void recover()}>{t("fw.rec.start")}</Button>
                 {!image && <p className="text-muted">{t("fw.rec.needImage")}</p>}
               </>
@@ -333,6 +348,7 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
       {(running || (done && resultHere)) && (
         <section className="space-y-3 border-t border-line pt-5">
           <h2 className="font-display text-lg font-semibold">{flashed?.recovery ? t("fw.rec.runTitle") : flashed ? t("fw.runTitle", { address: flashed.address }) : t("fw.s5")}</h2>
+          {resultPort && <p className="text-sm text-muted">{t("fw.resultAt", { port: resultPort })}</p>}
           {flashed && flashed.bank !== "none" && <p className="text-sm text-muted">{t(`maint.bank.flash.${flashed.bank}`)}</p>}
           {flashed?.marker === "unchecked" && (!flashed.bench || flashed.address === 0) && <p className="text-sm text-discharge">{t(flashed.bench ? "fw.bench.markerUnchecked" : "fw.markerUnchecked")}</p>}
           {/* nothing readable now, but the marker was last seen on: a maintenance image then starts halted */}
@@ -383,7 +399,7 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
 
       {/* after the panel's flashes: check every address, give the bus back, reconnect (kept across views) */}
       {tab === "bus" && inst && run.post && run.post.installation === inst.id && run.post.port === port && !running && !inSeries && (
-        <PostFlashCheck post={run.post} scan={run.scan} image={flashed?.image ?? null} pending={maint.alerts.pending} connected={connected} answering={answering}
+        <PostFlashCheck post={run.post} pending={maint.alerts.pending} connected={connected} bus={bus} plan={plan} answering={answering}
           onUserAction={onUserAction} onReconnect={onReconnect} onParams={onParams} />
       )}
     </div>
@@ -391,68 +407,121 @@ export function Firmware({ connected, answering, maint, onBack, onUserAction, on
 }
 
 const toneClass = { ok: "text-ok", warn: "text-discharge", alarm: "text-alarm", muted: "text-muted" } as const;
-const postTone: Record<PostState, string> = { verified: "text-ok", changed: "text-alarm", failed: "text-alarm", unconfirmed: "text-discharge", untouched: "text-muted" };
+const postTone: Record<PostState, string> = { verified: "text-ok", changed: "text-alarm", failed: "text-alarm", pending: "text-alarm", unconfirmed: "text-discharge", untouched: "text-muted" };
 
 /** „Nachkontrolle“ after the panel's flashes, resumable (`flashRun.ts`): each address with its result and the state its
- *  flash started from, reads on the quiet bus compared with that state, then the way back to a polling, monitored bank
- *  and a retry per address for what stayed open. Reads only. */
-function PostFlashCheck({ post, scan, image, pending, connected, answering, onUserAction, onReconnect, onParams }: {
-  post: PostCheck; scan: LastScan | null; image: FirmwareImage | null; pending: Pending[]; connected: boolean; answering: number[];
+ *  flash started from, reads on the quiet bus compared with that state (identity and version of its own image checked
+ *  again), then the way back to a polling, monitored bank and what it does not check itself. Reads only; a read never
+ *  stops a monitor, and reads still running end with the check, a new connection or leaving the view. */
+function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUserAction, onReconnect, onParams }: {
+  post: PostCheck; pending: Pending[]; connected: boolean; bus: Bus | null; plan: ConnectPlan | null; answering: number[];
   onUserAction: () => void; onReconnect: () => void; onParams: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [reading, setReading] = useState<number | null>(null);
   const [open, setOpen] = useState<number | null>(null);
-  const rows = postRows(post, scan);
+  const waitAt = (a: number) => pending.find((p) => p.endpoint === post.port && p.pack === a);
+  const rows = postRows(post, (a) => !!waitAt(a));
   const pad = (a: number) => String(a).padStart(2, "0");
-  const read = async (a: number) => {
+  // reads stop once the view went away or the monitor connected
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
+  const linked = useRef(connected); linked.current = connected;
+  const read = async (a: number, attempt: number | null) => {
+    const id = post.id;
     setReading(a);
     try {
-      const r = await api.firmwareRecheck(post.installation, post.port, a);
-      postReread(post.installation, post.port, a, { quiet: r.quiet, version: r.info?.firmware_version ?? null, name: r.name, comparison: r.comparison });
-    } catch (e) { const k = errorKey(e); postReread(post.installation, post.port, a, { error: t(k.key, k.params) }); }
-    finally { setReading(null); }
+      const r = await api.firmwareRecheck(post.installation, post.port, a, attempt);
+      // a failed listen is said as such, not as traffic
+      postReread(id, a, { ...r, version: r.info?.firmware_version ?? null, error: r.bus === "error" ? t("fw.post.busError", { err: r.error ?? "?" }) : r.error });
+    } catch (e) { const k = errorKey(e); postReread(id, a, { error: t(k.key, k.params) }); }
+    finally { if (alive.current) setReading(null); }
   };
-  const readAll = async () => { onUserAction(); for (const r of rows) await read(r.address); };
-  const locked = decideUi("firmware.readTarget", { source: null, chosen: post.installation, busy: reading !== null, port: !!post.port });
+  const readAll = async () => {
+    onUserAction();
+    const id = post.id;
+    for (const r of rows) {
+      if (!alive.current || !postAlive(id) || linked.current) break;
+      await read(r.address, r.row?.flash?.attempt ?? null);
+    }
+  };
+  const locked = decideUi("firmware.postRead", { source: null, chosen: post.installation, busy: reading !== null, port: !!post.port, connected, bus });
   // after reconnecting: the packs of this check that do not answer the monitor
   const missing = connected ? rows.map((r) => r.address).filter((a) => !answering.includes(a)) : [];
+  // „Wieder verbinden“: what the sidebar would open, decided as its own button; another port than last time is
+  // confirmed first
+  const [confirmed, setConfirmed] = useState(false);
+  const changed = plan ? planChanged(plan, lastConn(post.installation), lastWay(post.installation), t) : null;
+  const planKey = plan ? planRoute(plan, t) : "";
+  useEffect(() => { setConfirmed(false); }, [planKey]);
+  const again = plan ? decideUi("firmware.reconnect", { ...plan.facts, subject: post.installation, targetChanged: !!changed, confirmed }) : null;
+  // the recording: a row written since this view saw the connection come back
+  const rec = useHistoryStatus().status;
+  const [backAt, setBackAt] = useState<number | null>(null);
+  useEffect(() => { setBackAt(connected ? Date.now() : null); }, [connected]);
+  const end = () => { postEnd(); void api.firmwarePostEnd(post.installation, post.port).catch(() => {}); };
   return (
     <section className="space-y-3 rounded-md border border-line p-4 text-sm">
       <h2 className="flex items-center gap-1.5 font-display text-lg font-semibold">{t("fw.post.title")}<InfoIcon id="topic.firmware" /><GuideButton place="firmware" /></h2>
       <p className="text-muted">{t("fw.post.step1")}</p>
       <ul className="space-y-1.5">
-        {rows.map(({ address: a, state, row }) => {
-          const wait = pending.find((p) => p.endpoint === post.port && p.pack === a);
+        {rows.map(({ address: a, state, why, row }) => {
+          const wait = waitAt(a);
           const rr = row?.reread;
           return (
             <li key={a} className="space-y-1 rounded-md border border-line p-2">
               <div className="flex flex-wrap items-center gap-3">
                 <span className="font-medium">{t("maint.packs.pack", { address: a })}</span>
                 <span className={postTone[state]}>{t(`fw.post.state.${state}`)}</span>
-                {rr && !rr.error && rr.quiet && <span className="text-muted">{[rr.version, rr.name].filter(Boolean).join(" · ") || t("fw.post.noAnswer")}</span>}
-                {rr && !rr.quiet && <span className="text-discharge">{t("fw.post.notQuiet")}</span>}
-                {rr?.error && <span className="text-alarm">{rr.error}</span>}
+                {rr?.bus === "quiet" && <span className="text-muted">{[rr.version, rr.name].filter(Boolean).join(" · ") || t("fw.post.noAnswer")}</span>}
+                {rr?.bus === "traffic" && <span className="text-discharge">{t("fw.post.notQuiet")}</span>}
+                {rr?.bus === "monitor" && <span className="text-discharge">{t("fw.post.monitor")}</span>}
+                {rr?.bus === "error" && <span className="text-alarm">{rr.error}</span>}
                 <span className="ml-auto flex gap-2">
                   {row?.comparison && <Button variant="ghost" size="sm" onClick={() => setOpen(open === a ? null : a)}>{t(open === a ? "fw.post.hide" : "fw.post.show")}</Button>}
-                  <Button variant="secondary" size="sm" {...lockProps(locked, t)} onClick={() => { onUserAction(); void read(a); }}>{reading === a ? t("rdiag.reading") : t(rr ? "fw.post.again" : "fw.post.read")}</Button>
+                  <Button variant="secondary" size="sm" {...lockProps(locked, t)} onClick={() => { onUserAction(); void read(a, row?.flash?.attempt ?? null); }}>{reading === a ? t("rdiag.reading") : t(rr ? "fw.post.again" : "fw.post.read")}</Button>
                 </span>
               </div>
+              {/* what is still open, each fact on its own */}
+              {state === "unconfirmed" && <p className="text-muted">{why.map((w) => t(`fw.post.why.${w}`)).join(" · ")}</p>}
+              {row?.mismatch && <p className="text-alarm">{t("fw.reports", { v: row.mismatch })}</p>}
+              {row?.flash?.evidenceError && <p className="text-alarm">{t("fw.evidenceError", { err: row.flash.evidenceError })}</p>}
               {/* a pending bootloader record first: the board is not operational until it is settled */}
               {wait && <p className="text-alarm">{t("fw.post.pending", { pack: pad(a) })}</p>}
-              {open === a && row?.comparison && <FlashCompare c={row.comparison} image={image} />}
+              {/* compared under the image this address was flashed with */}
+              {open === a && row?.comparison && <FlashCompare c={row.comparison} image={row.flash?.image ?? null} />}
             </li>
           );
         })}
       </ul>
       <Button variant="secondary" size="sm" {...lockProps(locked, t)} onClick={() => void readAll()}>{t("fw.post.readAll")}</Button>
       <p className="text-muted">{t("fw.post.step2")}</p>
+      {!connected && plan && again && (
+        <div className="space-y-1.5">
+          <p className="text-muted">{t("fw.post.plan", { name: plan.name, way: planRoute(plan, t), packs: plan.packs })}</p>
+          {changed && (
+            <label className="flex items-start gap-2 text-discharge">
+              <input type="checkbox" className="mt-0.5" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+              <span>{t("fw.post.planChanged", { last: changed })} {t("fw.post.planConfirm")}</span>
+            </label>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2">
-        {!connected && <Button variant="primary" size="sm" onClick={onReconnect}>{t("fw.post.reconnect")}</Button>}
+        {!connected && again?.visible && <Button variant="primary" size="sm" {...lockProps(again, t)} onClick={onReconnect}>{t("fw.post.reconnect")}</Button>}
         {connected && <p className={missing.length ? "text-discharge" : "text-ok"}>{missing.length ? t("fw.post.missing", { list: missing.map(pad).join(", ") }) : t("fw.post.allAnswer")}</p>}
       </div>
-      <p className="flex flex-wrap items-center gap-2 text-muted">{t("fw.post.step3")}<Button variant="ghost" size="sm" onClick={onParams}>{t("fw.post.params")}</Button></p>
-      <Button variant="ghost" size="sm" onClick={postEnd}>{t("fw.post.end")}</Button>
+      {/* what this check does not read itself: named as not checked, with the way there */}
+      <p className="text-muted">{t("fw.post.step3")}</p>
+      <ul className="space-y-1 pl-4">
+        <li className="flex flex-wrap items-center gap-2 text-muted">{t("fw.post.checkParams")}<Button variant="ghost" size="sm" onClick={onParams}>{t("fw.post.params")}</Button></li>
+        <li className={!rec?.settings.enabled ? "text-muted" : backAt !== null && (rec.last_row ?? 0) >= backAt ? "text-ok" : "text-discharge"}>
+          {!rec?.settings.enabled ? t("fw.post.recOff")
+            : backAt !== null && rec.last_row != null && rec.last_row >= backAt ? t("fw.post.recOk", { time: new Date(rec.last_row).toLocaleTimeString(i18n.language) })
+            : t("fw.post.recWait")}
+        </li>
+      </ul>
+      <Button variant="ghost" size="sm" onClick={end}>{t("fw.post.end")}</Button>
     </section>
   );
 }
