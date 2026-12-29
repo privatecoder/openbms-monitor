@@ -449,6 +449,22 @@ describe("the last ones: other bus, stored parameters, files, cells, updates, pa
     expect(s("cells.act", { loaded: false })).toBe("locked:lock.loading");
     expect(s("cells.act", { loaded: true })).toBe("open");
   });
+  it("AI access: not in the preview; the SQL switch needs access on and the full scope", () => {
+    expect(s("ai.section", { demo: true })).toBe("hidden");
+    expect(s("ai.section", {})).toBe("open");
+    expect(s("ai.switch", { demo: true })).toBe("hidden");
+    expect(s("ai.switch", { loaded: false })).toBe("locked:lock.loading");
+    expect(s("ai.switch", { loaded: true, busy: true })).toBe("locked:lock.busy");
+    expect(s("ai.switch", { loaded: true })).toBe("open");
+    expect(s("ai.sql", { demo: true })).toBe("hidden");
+    expect(s("ai.sql", { loaded: true, enabled: false })).toBe("locked:lock.aiOff");
+    expect(s("ai.sql", { loaded: true, enabled: true, restricted: true })).toBe("locked:lock.aiSqlRestricted");
+    expect(s("ai.sql", { loaded: true, enabled: true, restricted: false })).toBe("open");
+    expect(s("ai.sql", { loaded: true, enabled: true, busy: true })).toBe("locked:lock.busy");
+    expect(s("ai.check", { demo: true })).toBe("hidden");
+    expect(s("ai.check", { busy: true })).toBe("locked:lock.busy");
+    expect(s("ai.check", {})).toBe("open");
+  });
   it("updates: check unless one runs or is found; install once found", () => {
     expect(s("update.check", {})).toBe("open");
     expect(s("update.check", { busy: true })).toBe("locked:lock.busy");

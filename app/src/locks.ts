@@ -179,6 +179,13 @@ export type UiAction =
   | "file.reveal"
   /** an action on the cell database or the datasheet choice: once it is loaded (`loaded`) */
   | "cells.act"
+  /** About → AI access (MCP): the section (not in the preview); its switches and scope (`loaded`, not while saving:
+   *  `busy`); the SQL switch also needs access on (`enabled`) and the full scope (`restricted`: chosen installations
+   *  only); the self-check (not while it runs: `busy`) */
+  | "ai.section"
+  | "ai.switch"
+  | "ai.sql"
+  | "ai.check"
   /** About: look for an update (not while one is looked for or installed: `busy`); install one found (`available`) */
   | "update.check"
   | "update.install"
@@ -341,6 +348,8 @@ export interface UiFacts {
   invalid?: boolean;
   /** the full detection: the limits of a fresh read of this link are not known */
   unknownLimits?: boolean;
+  /** AI access: only chosen installations are shared */
+  restricted?: boolean;
 }
 
 export interface UiReason { key: string; params?: Record<string, unknown> }
@@ -658,6 +667,21 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       return f.demo ? hide : show();
     case "cells.act":
       return f.loaded === false ? lock("lock.loading") : show();
+    case "ai.section":
+      return f.demo ? hide : show();
+    case "ai.switch":
+      if (f.demo) return hide;
+      if (f.loaded === false) return lock("lock.loading");
+      return f.busy ? lock("lock.busy") : show();
+    case "ai.sql":
+      if (f.demo) return hide;
+      if (f.loaded === false) return lock("lock.loading");
+      if (f.busy) return lock("lock.busy");
+      if (!f.enabled) return lock("lock.aiOff");
+      return f.restricted ? lock("lock.aiSqlRestricted") : show();
+    case "ai.check":
+      if (f.demo) return hide;
+      return f.busy ? lock("lock.busy") : show();
     case "update.check":
       return f.available ? hide : f.busy ? lock("lock.busy") : show();
     case "update.install":

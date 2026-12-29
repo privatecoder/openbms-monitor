@@ -9,6 +9,7 @@ import { Button } from "../components/ui/button";
 import { checkUpdate, installUpdate, setAutoCheck, updateErrorKey, useUpdate } from "../update";
 import changelog from "../../../CHANGELOG.md?raw";
 import { StoragePanel } from "./Storage";
+import { AiAccessPanel } from "./AiAccess";
 
 /** The changelog without its title and intro: from the first version heading on. */
 export const changelogBody = (text: string) => {
@@ -52,6 +53,8 @@ function UpdatePanel() {
       {u.phase === "installing" && <div className="h-1.5 overflow-hidden rounded bg-sunken"><div className="h-full bg-charge transition-[width]" style={{ width: `${pct ?? 15}%` }} /></div>}
       {u.error && u.failed === "check" && <p className="text-xs text-muted">{u.error}</p>}
       {u.error && u.failed === "install" && <p className="text-sm text-alarm">{t(updateErrorKey(u.error))}{!u.error.startsWith("busy:") && <span className="block text-xs text-muted">{u.error}</span>}</p>}
+      {/* a running MCP client holds the executable on Windows: the installer cannot replace it */}
+      {u.error && u.failed === "install" && !u.error.startsWith("busy:") && /Windows/.test(navigator.userAgent) && <p className="text-sm text-muted">{t("about.update.closeMcp")}</p>}
       {u.phase === "available" && <p className="text-sm text-muted">{t("about.update.installHint")}</p>}
       {u.info?.notes && (u.phase === "available" || u.phase === "installing") && (
         <details className="text-sm">
@@ -100,6 +103,8 @@ export function About() {
       <UpdatePanel />
 
       <StoragePanel />
+
+      <AiAccessPanel />
 
       <section className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-3">
