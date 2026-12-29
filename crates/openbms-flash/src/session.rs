@@ -1,7 +1,7 @@
 //! Probe and flash state machine. No write is retried: whether the bootloader permits duplicate
 //! writes has not been measured. Each bootloader reply is awaited before the next frame.
 
-use crate::{boot, ehex::Image, link::Link, Error, Result};
+use crate::{boot, ehex::Image, link::Link, Error, ImageError, Result, Stage, Unexpected};
 use openbms_proto::{frame, DeviceInfo, Parameters, Telemetry};
 use openbms_transport::timing;
 use std::io::Write;
@@ -323,7 +323,7 @@ fn boot_entry(link: &mut impl Link, address: u8, reset: &[u8], rfl: &[u8], log_f
                         return match (answer.cid1, answer.cid2, answer.cid3) {
                             (b'R', b'F', b'B') => Ok(answer),
                             (b'R', b'F', b'N') => Err(Error::Rejected),
-                            _ => Err(Error::Unexpected(format!("{}{}{}", answer.cid1 as char, answer.cid2 as char, answer.cid3 as char))),
+                            _ => Err(Error::Unexpected(Unexpected::Answer(cid(&answer)))),
                         };
                     }
                 }
@@ -389,10 +389,7 @@ fn boot_answer(
     match (answer.cid1, answer.cid2, answer.cid3) {
         (b'W', b'F', b'B') if answer.address == 0 && answer.data.is_empty() => Ok(BootReply { elapsed }),
         (b'R', b'F', b'N') => Err(Error::Rejected),
-        _ => Err(Error::Unexpected(format!(
-            "{}{}{}",
-            answer.cid1 as char, answer.cid2 as char, answer.cid3 as char
-        ))),
+        _ => Err(Error::Unexpected(Unexpected::Answer(cid(&answer)))),
     }
 }
 
@@ -478,9 +475,7 @@ fn enter_boot(
     link.pause_capture(true);
     let answer = boot_entry(link, address, &reset, rfl, log_file, options)?;
     if answer.cid1 != b'R' || answer.address != 0 || answer.data.len() != 2 {
-        return Err(Error::Unexpected(
-            "R F L did not return a two-byte packet size".into(),
-        ));
+        return Err(Error::Unexpected(Unexpected::PacketSizeField));
     }
     let packet_size = u16::from_be_bytes([answer.data[0], answer.data[1]]);
     if packet_size != 256 {
@@ -552,7 +547,7 @@ pub fn dry_run(image: &Image) -> Result<Vec<Vec<u8>>> {
         let addr = index
             .checked_mul(16)
             .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(|| Error::Image("too many blocks for 16-bit address".into()))?;
+            .ok_or_else(|| Error::Image(ImageError::TooManyBlocks))?;
         let mut data = [0u8; 256];
         data[..chunk.len()].copy_from_slice(chunk);
         frames.push(boot::encode(b'W', b'D', addr, &data)?);
@@ -561,10 +556,12 @@ pub fn dry_run(image: &Image) -> Result<Vec<Vec<u8>>> {
     Ok(frames)
 }
 
-fn uncertain(stage: &str, error: Error) -> Error {
-    Error::Unexpected(format!(
-        "{stage}: {error}; the board may be in update mode; do not retry a block blindly"
-    ))
+fn uncertain(stage: Stage, error: Error) -> Error {
+    Error::Unexpected(Unexpected::Uncertain { stage, error: Box::new(error) })
+}
+
+fn cid(a: &boot::Frame) -> String {
+    format!("{}{}{}", a.cid1 as char, a.cid2 as char, a.cid3 as char)
 }
 
 /// The bootloader part of a flash: R F L, W F E, the data blocks, W F G. Returns the W F D reply times. From the
@@ -598,22 +595,22 @@ fn program<W: Write>(
     )?;
     progress(Progress::Erase);
     // W F E as `boot_exchange`, but tolerant of log errors once the frame goes out
-    link.clear_input().map_err(|e| uncertain("W F E", e))?;
+    link.clear_input().map_err(|e| uncertain(Stage::Erase, e))?;
     log(log_file, "TX", &frames[1])?;
     log_file.lenient = true;
     let started = Instant::now();
-    link.write_raw(&frames[1]).map_err(|e| uncertain("W F E", e))?;
-    boot_answer(link, &frames[1], log_file, options, started).map_err(|e| uncertain("W F E", e))?;
+    link.write_raw(&frames[1]).map_err(|e| uncertain(Stage::Erase, e))?;
+    boot_answer(link, &frames[1], log_file, options, started).map_err(|e| uncertain(Stage::Erase, e))?;
     let mut wfd_times = Vec::with_capacity(total);
     for (index, frame) in frames[2..frames.len() - 1].iter().enumerate() {
         progress(Progress::Block { index, total });
         let reply = boot_exchange(link, frame, log_file, options)
-            .map_err(|e| uncertain(&format!("W F D block {index}"), e))?;
+            .map_err(|e| uncertain(Stage::Block(index), e))?;
         wfd_times.push(reply.elapsed);
     }
     progress(Progress::Finalize);
     boot_exchange(link, frames.last().unwrap(), log_file, options)
-        .map_err(|e| uncertain("W F G", e))?;
+        .map_err(|e| uncertain(Stage::Go, e))?;
     Ok(wfd_times)
 }
 
@@ -643,7 +640,7 @@ pub fn flash_with_progress(
     let log_error = log.error.map(|e| e.to_string());
     match (r, log_error) {
         (Ok(r), log_error) => Ok(FlashResult { log_error, ..r }),
-        (Err(Error::Unexpected(m)), Some(le)) => Err(Error::Unexpected(format!("{m}; log write failed: {le}"))),
+        (Err(Error::Unexpected(m)), Some(le)) => Err(Error::Unexpected(Unexpected::LogFailed { error: Box::new(m), log: le })),
         (Err(e), _) => Err(e),
     }
 }
@@ -668,13 +665,13 @@ fn flash_steps<W: Write>(
     let wfd_times = wfd_times?;
     progress(Progress::AppRestart);
     let after = wait_for_app(link, address, log_file, options)
-        .map_err(|e| uncertain("application restart", e))?;
+        .map_err(|e| uncertain(Stage::Restart, e))?;
     let back = Instant::now();
     progress(Progress::PostCheck);
     ascii_query(link, address, 0x42, log_file, ascii_timeout)
-        .map_err(|e| uncertain("0x42 post-check", e))?;
+        .map_err(|e| uncertain(Stage::Post42, e))?;
     ascii_query(link, address, 0x44, log_file, ascii_timeout)
-        .map_err(|e| uncertain("0x44 post-check", e))?;
+        .map_err(|e| uncertain(Stage::Post44, e))?;
     // the flash is done here: a lost link while reading the state leaves the comparison out, not the result
     let state_after = settled_state(link, address, log_file, ascii_timeout, back).unwrap_or_default();
     let wfd_reply_times = ReplyTimes::from_samples(wfd_times)?;
@@ -737,7 +734,7 @@ pub fn probe_bootloader(link: &mut impl Link, log_file: &mut impl Write, options
         }
         if let Some(start) = got.windows(4).position(|w| w == b"::::") {
             if start > 0 {
-                return Err(Error::Unexpected(format!("{start} bytes before the bootloader answer: more than one board on the line?")));
+                return Err(Error::Unexpected(Unexpected::BytesBefore(start)));
             }
             if got.len() >= 9 {
                 let len = u16::from_be_bytes([got[7], got[8]]) as usize;
@@ -749,7 +746,7 @@ pub fn probe_bootloader(link: &mut impl Link, log_file: &mut impl Write, options
                 }
             }
         } else if got.len() > 4 && !got.ends_with(b":") {
-            return Err(Error::Unexpected("bytes without a bootloader answer: more than one board or traffic on the line?".into()));
+            return Err(Error::Unexpected(Unexpected::Traffic));
         }
         if got.len() > 4096 {
             return Err(Error::Proto("bootloader answer too long".into()));
@@ -760,7 +757,7 @@ pub fn probe_bootloader(link: &mut impl Link, log_file: &mut impl Write, options
     };
     let answer = boot::decode(&got[..frame_len])?;
     if (answer.cid1, answer.cid2, answer.cid3) != (b'R', b'F', b'B') || answer.address != 0 || answer.data.len() != 2 {
-        return Err(Error::Unexpected(format!("{}{}{} is no bootloader answer", answer.cid1 as char, answer.cid2 as char, answer.cid3 as char)));
+        return Err(Error::Unexpected(Unexpected::NotBootAnswer(cid(&answer))));
     }
     let packet_size = u16::from_be_bytes([answer.data[0], answer.data[1]]);
     if packet_size != 256 {
@@ -772,7 +769,7 @@ pub fn probe_bootloader(link: &mut impl Link, log_file: &mut impl Write, options
         extra += receive(link, log_file, &mut buf)?;
     }
     if extra > 0 {
-        return Err(Error::Unexpected(format!("{extra} more bytes after the bootloader answer: more than one board on the line?")));
+        return Err(Error::Unexpected(Unexpected::BytesAfter(extra)));
     }
     note(log_file, "bootloader answers R F B with 256-byte packets")?;
     Ok(packet_size)
@@ -809,7 +806,7 @@ pub fn recover_with_progress(
     let log_error = log.error.map(|e| e.to_string());
     match (r, log_error) {
         (Ok(r), log_error) => Ok(RecoveryResult { log_error, ..r }),
-        (Err(Error::Unexpected(m)), Some(le)) => Err(Error::Unexpected(format!("{m}; log write failed: {le}"))),
+        (Err(Error::Unexpected(m)), Some(le)) => Err(Error::Unexpected(Unexpected::LogFailed { error: Box::new(m), log: le })),
         (Err(e), _) => Err(e),
     }
 }

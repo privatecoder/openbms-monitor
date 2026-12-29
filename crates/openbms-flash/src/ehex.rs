@@ -4,7 +4,7 @@
 //! bytes of the type 05 record. We build the same stream, but only from files where that stream is
 //! unambiguous (contiguous image from 0, no type 04, type 05 and EOF last).
 
-use crate::{Error, Result};
+use crate::{Error, ImageError, Result};
 use sha2::{Digest, Sha256};
 
 pub const HEADER_LEN: usize = 256;
@@ -67,9 +67,7 @@ struct Record {
 
 fn hex(s: &str, line: usize) -> Result<Vec<u8>> {
     if s.len() & 1 != 0 {
-        return Err(Error::Image(format!(
-            "line {line}: odd number of hex digits"
-        )));
+        return Err(Error::Image(ImageError::OddHex(line)));
     }
     s.as_bytes()
         .as_chunks::<2>()
@@ -79,7 +77,7 @@ fn hex(s: &str, line: usize) -> Result<Vec<u8>> {
             std::str::from_utf8(pair)
                 .ok()
                 .and_then(|text| u8::from_str_radix(text, 16).ok())
-                .ok_or_else(|| Error::Image(format!("line {line}: not hex")))
+                .ok_or_else(|| Error::Image(ImageError::NotHex(line)))
         })
         .collect()
 }
@@ -87,12 +85,10 @@ fn hex(s: &str, line: usize) -> Result<Vec<u8>> {
 fn record(text: &str, line: usize) -> Result<Record> {
     let body = text
         .strip_prefix(':')
-        .ok_or_else(|| Error::Image(format!("line {line}: does not start with ':'")))?;
+        .ok_or_else(|| Error::Image(ImageError::NoColon(line)))?;
     let b = hex(body, line)?;
     if b.len() < 5 || b.len() != usize::from(b[0]) + 5 {
-        return Err(Error::Image(format!(
-            "line {line}: length does not match the byte count"
-        )));
+        return Err(Error::Image(ImageError::Length(line)));
     }
     let count = b[0] as usize;
     Ok(Record {
@@ -107,22 +103,19 @@ fn record(text: &str, line: usize) -> Result<Record> {
 /// Parse an original-style `.ehex`. The vendor sends every record's data field, so any gap or
 /// address extension would create a different stream and is rejected rather than filled in.
 pub fn parse(file: &[u8]) -> Result<Image> {
-    let text = std::str::from_utf8(file).map_err(|_| Error::Image("file is not ASCII".into()))?;
+    let text = std::str::from_utf8(file).map_err(|_| Error::Image(ImageError::NotAscii))?;
     let records: Vec<Record> = text
         .lines()
         .enumerate()
         .map(|(i, s)| record(s.trim_end_matches('\r'), i + 1))
         .collect::<Result<_>>()?;
     if records.len() < HEADER_RECORDS + 3 {
-        return Err(Error::Image("file is too short".into()));
+        return Err(Error::Image(ImageError::TooShort));
     }
     let mut raw = Vec::with_capacity(HEADER_LEN);
     for rec in &records[..HEADER_RECORDS] {
         if rec.kind != 0 || rec.addr != 0 || rec.data.len() != 16 || rec.checksum != 0xaa {
-            return Err(Error::Image(format!(
-                "line {}: invalid vendor header record",
-                rec.line
-            )));
+            return Err(Error::Image(ImageError::Header(rec.line)));
         }
         raw.extend_from_slice(&rec.data);
     }
@@ -137,9 +130,7 @@ pub fn parse(file: &[u8]) -> Result<Image> {
         || header.interface != "RS485Y19200N9600"
         || !header.raw[48..].iter().all(|b| *b == 0x55)
     {
-        return Err(Error::Image(
-            "image header is not for the supported EMU1101 bootloader".into(),
-        ));
+        return Err(Error::Image(ImageError::OtherBootloader));
     }
     let mut code = Vec::new();
     let mut start = None;
@@ -154,24 +145,18 @@ pub fn parse(file: &[u8]) -> Result<Image> {
             sum = sum.wrapping_add(*b);
         }
         if sum != 0 {
-            return Err(Error::Image(format!(
-                "line {}: bad Intel HEX checksum",
-                rec.line
-            )));
+            return Err(Error::Image(ImageError::Checksum(rec.line)));
         }
         if eof {
-            return Err(Error::Image(format!("line {}: record after EOF", rec.line)));
+            return Err(Error::Image(ImageError::AfterEof(rec.line)));
         }
         match rec.kind {
             0 if start.is_none() => {
                 if usize::from(rec.addr) != code.len() || rec.data.is_empty() {
-                    return Err(Error::Image(format!(
-                        "line {}: image address gap or overlap",
-                        rec.line
-                    )));
+                    return Err(Error::Image(ImageError::Gap(rec.line)));
                 }
                 if code.len() + rec.data.len() > MAX_IMAGE {
-                    return Err(Error::Image("image exceeds 64 KiB".into()));
+                    return Err(Error::Image(ImageError::TooLarge));
                 }
                 code.extend_from_slice(&rec.data);
             }
@@ -182,20 +167,15 @@ pub fn parse(file: &[u8]) -> Result<Image> {
                 eof = true;
             }
             _ => {
-                return Err(Error::Image(format!(
-                    "line {}: unsupported record type or order",
-                    rec.line
-                )))
+                return Err(Error::Image(ImageError::Record(rec.line)))
             }
         }
     }
     if !eof || code.len() < 8 {
-        return Err(Error::Image(
-            "missing EOF or application vector table".into(),
-        ));
+        return Err(Error::Image(ImageError::NoEof));
     }
     if start != Some([0, 0, 0, 0xc1]) {
-        return Err(Error::Image("unsupported start address record".into()));
+        return Err(Error::Image(ImageError::StartAddress));
     }
     let stack_top = u32::from_le_bytes(code[0..4].try_into().unwrap());
     let reset_vector = u32::from_le_bytes(code[4..8].try_into().unwrap());

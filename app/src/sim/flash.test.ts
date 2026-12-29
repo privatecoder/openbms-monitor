@@ -40,7 +40,7 @@ describe("firmware_start (firmware.rs) in the backend's order", () => {
   });
   it("confirmation_ok: refuses a wrong phrase before anything happens", async () => {
     const { w, call } = boot("one-light154");
-    await expect(start(call, 0, "EMU1101-EXT Light 1.5.7", { phrase: "FLASH 1" })).rejects.toBe("cancelled");
+    await expect(start(call, 0, "EMU1101-EXT Light 1.5.7", { phrase: "FLASH 1" })).rejects.toMatch(/"code":"cancelled"/);
     expect(w.store.pending).toEqual([]);
   });
   it("pending_refusal: another pack's record refuses, nothing written", async () => {
@@ -50,7 +50,7 @@ describe("firmware_start (firmware.rs) in the backend's order", () => {
   });
   it("quiet_first: a polling master refuses", async () => {
     const { call } = boot("bank4-oem");
-    await expect(start(call, 1, "EMU1101-EXT Full 1.6.8", { installation: "sim-b" })).rejects.toMatch(/not quiet/);
+    await expect(start(call, 1, "EMU1101-EXT Full 1.6.8", { installation: "sim-b" })).rejects.toMatch(/"code":"bus-busy"/);
   });
   it("check_bank: another master's String 2 refuses with other-bank", async () => {
     const { call } = boot("bank3-foreign");

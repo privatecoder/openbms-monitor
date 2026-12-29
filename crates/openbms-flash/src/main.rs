@@ -125,7 +125,7 @@ fn image(
         .and_then(|e| e.to_str())
         .is_none_or(|e| !e.eq_ignore_ascii_case("ehex"))
     {
-        return Err(Error::Image("expected a .ehex file".into()));
+        return Err(Error::Image(openbms_flash::ImageError::NotEhex));
     }
     let bytes = fs::read(path)?;
     let image = ehex::parse(&bytes)?;

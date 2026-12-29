@@ -105,7 +105,7 @@ fn images(dir: &std::path::Path) -> (Value, Vec<(String, Option<firmware::ImageI
     let by_hash = |name: &str, sha: &str| {
         let one = |custom: bool| {
             let blocks = blocks_of(SYN_BYTES);
-            firmware::image_info_of(sha, "EMU1101_10D_HW16", SYN_BYTES, blocks, custom).map_err(|e| (e.text(Lang::De), e.text(Lang::En)))
+            firmware::image_info_of(sha, "EMU1101_10D_HW16", SYN_BYTES, blocks, custom).map_err(|e| (firmware::flash_error(&e), firmware::flash_error(&e)))
         };
         (format!("{name}.ehex"), one(false), one(true))
     };
@@ -668,14 +668,14 @@ fn errors() -> Value {
         "monitor", "mqtt-source", "no-control-channel", "no-port", "no-serial", "not-latent", "other-master", "other-pack", "pending-other-pack", "pending-unverified",
         "release-master-first", "release-master-first-unread", "series-not-confirmed", "series-target-changed", "series-busy", "series-needs-scan", "series-open", "flash-admitted"];
     let refused: serde_json::Map<String, Value> = reasons.iter().map(|r| (r.to_string(), err_json(maint::refused(r)))).collect();
-    let both = |e: FlashError| json!({ "de": e.text(Lang::De), "en": e.text(Lang::En) });
+    let both = |e: FlashError| { let s = firmware::flash_error(&e); json!({ "de": s, "en": s }) };
     let t = openbms_transport::timing::BOOT_ACK;
     let flash = json!({
         "cancelled": both(FlashError::Cancelled),
         "address": both(FlashError::Address(16)),
         "bootloader_timeout": both(FlashError::NoBootloader(t)),
         "recovery_none": both(FlashError::NoBootloader(t.min(openbms_transport::timing::FLASH_ASCII))),
-        "recovery_two": both(FlashError::Unexpected("bytes without a bootloader answer: more than one board or traffic on the line?".into())),
+        "recovery_two": both(FlashError::Unexpected(openbms_flash::Unexpected::Traffic)),
         "block_rejected": both(FlashError::Rejected),
         "reset_refused_rtn08": both(FlashError::ResetRefused(8)),
         "bus_busy": both(FlashError::BusBusy(42)),
