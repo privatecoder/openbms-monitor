@@ -53,7 +53,7 @@ describe("maint_release while a series is open (firmware::series_open_for)", () 
     const path = "/sim/images/EMU1101-EXT Full 1.6.8.ehex";
     const image = classify(path, false, "en");
     const { run } = await call("firmware_series_begin", { port: K.rs, installation: "sim-d", addresses: [0, 1, 2], scanId: scan.series_scan, path, allowCustom: false, expectedSha256: image.sha256, confirmation: "FLASH 3 PACKS", lang: "en" }) as { run: number };
-    await expect(call("maint_release", { installation: "sim-d", expectedSlaves: null, dipOff: false })).rejects.toBe(JSON.stringify({ kind: "refused", reason: "series-open" }));
+    await expect(call("maint_release", { installation: "sim-d", expectedSlaves: null, dipOff: false })).rejects.toBe(JSON.stringify({ kind: "refused", reason: "release-series-open" }));
     await call("firmware_series_end", { run });
     await expect(call("maint_release", { installation: "sim-d", expectedSlaves: null, dipOff: false })).resolves.toMatchObject({ polling: "unverified" });
   });

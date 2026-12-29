@@ -673,7 +673,7 @@ fn errors() -> Value {
     let maint_map: serde_json::Map<String, Value> = maint_errors.into_iter().map(|(k, e)| (k.to_string(), err_json(e))).collect();
     let reasons = ["bench-board-changed", "bench-dip-on", "control-master-unverified", "control-on-pack-bus", "expected-slaves-needed", "master-serial-unreadable",
         "monitor", "mqtt-source", "no-control-channel", "no-port", "no-serial", "not-latent", "other-master", "other-pack", "pending-other-pack", "pending-unverified",
-        "release-master-first", "release-master-first-unread", "series-not-confirmed", "series-target-changed", "series-busy", "series-needs-scan", "series-open", "flash-admitted"];
+        "release-master-first", "release-master-first-unread", "series-not-confirmed", "series-target-changed", "series-busy", "series-needs-scan", "series-open", "release-series-open", "flash-admitted"];
     let refused: serde_json::Map<String, Value> = reasons.iter().map(|r| (r.to_string(), err_json(maint::refused(r)))).collect();
     let both = |e: FlashError| { let s = firmware::flash_error(&e); json!({ "de": s, "en": s }) };
     let t = openbms_transport::timing::BOOT_ACK;

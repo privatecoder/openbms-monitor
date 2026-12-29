@@ -201,8 +201,8 @@ function flashMain(code: string, params: Record<string, unknown>): { key: string
 /** A firmware error as the UI says it, whatever form it came in (`errorKey`). */
 export const errorText = (e: unknown, t: T): string => { const k = errorKey(e); return t(k.key, k.params); };
 
-/** A refusal because a flash series is still open (`series-open`): the panel then offers to end an idle one. */
-export const seriesOpen = (e: unknown): boolean => errorKey(e).key === "maint.err.refused.series-open";
+/** A refusal because a flash series is still open (`series-open`, for a release `release-series-open`): the panel then offers to end an idle one. */
+export const seriesOpen = (e: unknown): boolean => ["maint.err.refused.series-open", "maint.err.refused.release-series-open"].includes(errorKey(e).key);
 
 /** The serial number of an `other-bank` refusal (to offer „Seriennummer übernehmen“), else null. */
 export function otherBank(e: unknown): string | null {

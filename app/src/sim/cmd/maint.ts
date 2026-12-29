@@ -155,7 +155,7 @@ export const maint: Handlers = {
   },
   maint_release: async (w, a) => {
     // a confirmed series needs the quiet bus until its end
-    if (seriesOpenFor(a.installation)) throw refused("series-open");
+    if (seriesOpenFor(a.installation)) throw refused("release-series-open");
     if (w.flashing) throw maintErr({ kind: "busy" });
     const m = controlMaster(w, a.installation);
     const inst = w.store.get(a.installation);
