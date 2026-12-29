@@ -12,7 +12,39 @@ permissions:
   contents: write
 
 jobs:
+  # A tag: the versions must match it before anything is published; then the one prerelease is created (or reused on a
+  # rerun) here, so the Windows builds and the local macOS upload never race to create it.
+  prepare:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the versions against the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${GITHUB_REF_NAME#v}"
+          [ "$(jq -r .version app/package.json)" = "$v" ] || { echo "app/package.json is not $v" >&2; exit 1; }
+          [ "$(jq -r .version app/src-tauri/tauri.conf.json)" = "$v" ] || { echo "tauri.conf.json is not $v" >&2; exit 1; }
+          grep -q "^version = \"$v\"$" Cargo.toml || { echo "Cargo.toml is not $v" >&2; exit 1; }
+          tools/release_notes.sh "$v" > notes.md
+      - name: Create or reuse the prerelease
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          gh release view "$tag" > /dev/null 2>&1 || gh release create "$tag" --prerelease --verify-tag --title "OpenBMS Monitor $tag" --notes-file notes.md
+          echo "id=$(gh release view "$tag" --json databaseId -q .databaseId)" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    # a manual run (no tag) skips prepare and builds artifacts only
+    if: ${{ !cancelled() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,17 +74,6 @@ jobs:
       - name: Install frontend dependencies
         working-directory: app
         run: npm ci
-      # the release text: the version's section of CHANGELOG.md plus the download notes (fails without a section)
-      - name: Release notes
-        id: notes
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          {
-            echo 'body<<NOTES_END'
-            tools/release_notes.sh "$(node -p "require('./app/package.json').version")"
-            echo 'NOTES_END'
-          } >> "$GITHUB_OUTPUT"
       - name: Build and publish
         if: startsWith(github.ref, 'refs/tags/')
         uses: tauri-apps/tauri-action@v0
@@ -66,11 +87,8 @@ jobs:
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json
           # latest.json comes from the job below, once the Windows builds and the local macOS upload are there
           includeUpdaterJson: false
-          tagName: ${{ github.ref_name }}
-          releaseName: OpenBMS Monitor ${{ github.ref_name }}
-          releaseBody: ${{ steps.notes.outputs.body }}
-          releaseDraft: false
-          prerelease: true
+          # the prerelease made by `prepare`: no second creator
+          releaseId: ${{ needs.prepare.outputs.release_id }}
       - name: Build
         if: "!startsWith(github.ref, 'refs/tags/')"
         working-directory: app
@@ -98,7 +116,6 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           version="$(node -p "require('./app/package.json').version")"
-          [ "$tag" = "v$version" ] || { echo "tag $tag is not v$version" >&2; exit 1; }
           # the macOS packages come from the local upload (tools/release_macos.sh, archive before signature): wait for
           # both, uploaded with a size, at most 90 minutes; the snapshot that has them is the one used below
           assets=""
