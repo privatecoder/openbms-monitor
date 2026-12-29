@@ -56,11 +56,13 @@ export interface RunState {
   /** a series runs (from its confirmation to its end): the port stays held between its packs */
   inSeries: boolean;
   series: { view: SeriesView; end: FlashSeriesEnd | null; current: number | null; installation: string; port: string } | null;
+  /** the installation whose series confirmation is open in the panel (its master is not released meanwhile) */
+  confirming: string | null;
   post: PostCheck | null;
   scan: LastScan | null;
 }
 
-const EMPTY: RunState = { running: false, progress: null, startedAt: 0, closeRefused: false, done: null, flashed: null, last: null, inSeries: false, series: null, post: null, scan: null };
+const EMPTY: RunState = { running: false, progress: null, startedAt: 0, closeRefused: false, done: null, flashed: null, last: null, inSeries: false, series: null, confirming: null, post: null, scan: null };
 let state: RunState = EMPTY;
 const subs = new Set<() => void>();
 const set = (patch: Partial<RunState>) => { state = { ...state, ...patch }; subs.forEach((f) => f()); };
@@ -68,6 +70,10 @@ export const getRun = () => state;
 export const useRun = (): RunState => useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f); }; }, getRun, getRun);
 /** The app-wide lock: a flash or recovery runs, or a series holds the port between its packs. */
 export const held = (s: RunState) => s.running || s.inSeries;
+/** The panel opened or closed the series confirmation of an installation (null: none open). */
+export const seriesConfirming = (installation: string | null) => { if (state.confirming !== installation) set({ confirming: installation }); };
+/** A series of this installation is being confirmed or runs: its master is not released (panel and banner). */
+export const seriesHolds = (s: RunState, installation: string) => s.confirming === installation || (s.inSeries && (s.series?.installation ?? installation) === installation);
 
 let marks = 0;
 let checks = 0;

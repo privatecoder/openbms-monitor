@@ -6,6 +6,7 @@ import { errorKey, pendingPackLabel, slaveCount } from "../maint";
 import { decideUi, lockProps, type UiFacts } from "../locks";
 import { Button } from "../components/ui/button";
 import { sinceTime } from "../format";
+import { seriesHolds, useRun } from "../flashRun";
 
 const endpointText = (key: string) => key.replace(/^(serial|tcp):/, "");
 
@@ -52,6 +53,9 @@ export function MaintBanner({ alerts, failed, flashing, onShow, onChanged }: {
   const pending = flashing ? [] : alerts.pending;
   // what may be done now (`locks.ts`)
   const facts: UiFacts = { source: null, chosen: null, busy: busy !== null, flashRunning: flashing };
+  // per installation: its series confirmed or running in the panel holds the release here too
+  const run = useRun();
+  const mf = (installation: string): UiFacts => ({ ...facts, seriesOpen: seriesHolds(run, installation) });
   if (!alerts.markers.length && !pending.length && !failed) return null;
   return (
     <div className="mb-6 space-y-2">
@@ -83,7 +87,7 @@ export function MaintBanner({ alerts, failed, flashing, onShow, onChanged }: {
               <div className="space-y-1">
                 <p>{t("maint.banner.discardExplain")}</p>
                 <div className="flex flex-wrap gap-2">
-                  <Button variant="primary" size="sm" {...lockProps(decideUi("marker.release", facts), t)} onClick={() => act(`m${m.installation}`, () => api.maintDiscardLatentMarker(m.installation))}>{t("maint.banner.discardYes")}</Button>
+                  <Button variant="primary" size="sm" {...lockProps(decideUi("marker.release", mf(m.installation)), t)} onClick={() => act(`m${m.installation}`, () => api.maintDiscardLatentMarker(m.installation))}>{t("maint.banner.discardYes")}</Button>
                   <Button variant="secondary" size="sm" onClick={() => setDiscarding(null)}>{t("maint.setup.cancel")}</Button>
                 </div>
               </div>
@@ -94,7 +98,7 @@ export function MaintBanner({ alerts, failed, flashing, onShow, onChanged }: {
                 <div className="flex items-center gap-2">
                   <input type="number" min={0} max={15} value={asking.text} onChange={(e) => setAsking({ installation: m.installation, text: e.target.value })}
                     className="w-16 rounded border border-line bg-surface px-2 py-1" aria-label={t("maint.banner.askSlaves")} />
-                  <Button variant="primary" size="sm" {...lockProps(decideUi("marker.releaseCount", { ...facts, ready: slaveCount(asking.text) !== null }), t)}
+                  <Button variant="primary" size="sm" {...lockProps(decideUi("marker.releaseCount", { ...mf(m.installation), ready: slaveCount(asking.text) !== null }), t)}
                     onClick={() => { const n = slaveCount(asking.text); if (n !== null) void releaseWith(m.installation, n); }}>{t("maint.release")}</Button>
                   <Button variant="ghost" size="sm" onClick={() => setAsking(null)}>{t("maint.setup.cancel")}</Button>
                 </div>
@@ -105,8 +109,8 @@ export function MaintBanner({ alerts, failed, flashing, onShow, onChanged }: {
           <div className="flex shrink-0 gap-2">
             <Button variant="secondary" size="sm" onClick={() => onShow(m.installation)}>{t("maint.banner.show")}</Button>
             {/* a latent marker cannot be released under an image without 0x64: it can only be discarded */}
-            {m.latent ? discarding !== m.installation && <Button variant="secondary" size="sm" {...lockProps(decideUi("marker.release", facts), t)} onClick={() => setDiscarding(m.installation)}>{t("maint.banner.discard")}</Button>
-              : asking?.installation !== m.installation && <Button variant="secondary" size="sm" {...lockProps(decideUi("marker.release", facts), t)} onClick={() => void release(m.installation)}>{t("maint.release")}</Button>}
+            {m.latent ? discarding !== m.installation && <Button variant="secondary" size="sm" {...lockProps(decideUi("marker.release", mf(m.installation)), t)} onClick={() => setDiscarding(m.installation)}>{t("maint.banner.discard")}</Button>
+              : asking?.installation !== m.installation && <Button variant="secondary" size="sm" {...lockProps(decideUi("marker.release", mf(m.installation)), t)} onClick={() => void release(m.installation)}>{t("maint.release")}</Button>}
           </div>
         </div>
       ))}

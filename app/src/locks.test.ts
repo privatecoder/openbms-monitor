@@ -185,6 +185,10 @@ describe("firmware and maintenance", () => {
     expect(s("marker.releaseCount", { ready: true })).toBe("open");
     expect(s("marker.releaseCount", { ready: true, flashRunning: true })).toBe("locked:lock.flashRunning");
     expect(s("marker.releaseCount", { ready: true, busy: true })).toBe("locked:lock.busy");
+    // a series of this installation confirmed or running: the banner's release waits too (discarding a latent marker is a release)
+    expect(s("marker.release", { seriesOpen: true })).toBe("locked:lock.seriesOpen");
+    expect(s("marker.releaseCount", { ready: true, seriesOpen: true })).toBe("locked:lock.seriesOpen");
+    expect(s("maintenance.adopt", { seriesOpen: true })).toBe("open");
   });
   it("the panel's release: not while a series is confirmed or runs (it would make the bus not quiet)", () => {
     expect(s("maintenance.release", { seriesOpen: true })).toBe("locked:lock.seriesOpen");

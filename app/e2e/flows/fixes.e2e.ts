@@ -85,6 +85,12 @@ test("X5 series confirmation: „Master freigeben“ locked while it is open", a
   const release = page.locator("main section").getByRole("button", { name: await sim.key("maint.release") }).first();
   await expect(release).toBeDisabled();
   await expect(release).toHaveAttribute("title", await sim.t("lock.seriesOpen"));
+  // the banner's release of the same master is held as well: nothing is sent
+  const banner = page.locator("main [role=status]").getByRole("button", { name: await sim.key("maint.release") }).first();
+  await expect(banner).toBeDisabled();
+  await expect(banner).toHaveAttribute("title", await sim.t("lock.seriesOpen"));
+  await banner.click({ force: true }).catch(() => {});
+  expect((await sim.calls()).filter((c) => c === "maint_release")).toHaveLength(0);
   await shot("confirmation");
   // back: the release is the way out again
   await (await button(page, sim, "maint.series.back")).click();

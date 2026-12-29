@@ -46,6 +46,17 @@ describe("the firmware run at app level", () => {
     seriesStop();
     expect(held(getRun())).toBe(false);
   });
+  it("an open series confirmation holds the release of that installation's master only", async () => {
+    const { seriesConfirming, seriesHolds } = await import("./flashRun");
+    seriesConfirming("A");
+    expect(seriesHolds(getRun(), "A")).toBe(true);
+    expect(seriesHolds(getRun(), "B")).toBe(false);
+    seriesConfirming(null);
+    expect(seriesHolds(getRun(), "A")).toBe(false);
+    seriesBegin();
+    expect(seriesHolds(getRun(), "A")).toBe(true);
+    seriesStop();
+  });
   it("an end before the start's answer belongs to the run begun, with its installation and port", () => {
     const tok = beginRun(target(2, { installation: "B", port: "serial:/dev/y" }));
     runDone(done({ attempt: 7 }));

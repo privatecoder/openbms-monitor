@@ -482,7 +482,9 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
     case "maintenance.adopt":
     case "marker.release":
       if (f.busy) return lock("lock.busy");
-      return f.flashRunning ? lock("lock.flashRunning") : show();
+      if (f.flashRunning) return lock("lock.flashRunning");
+      // the banner's release, like the panel's: not while a series of this installation is confirmed or runs
+      return action === "marker.release" && f.seriesOpen ? lock("lock.seriesOpen") : show();
     case "marker.releaseCount": {
       const d = decideUi("marker.release", f);
       return d.locked ? d : f.ready ? show() : lock("lock.slaveCount");

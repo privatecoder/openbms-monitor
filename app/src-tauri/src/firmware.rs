@@ -325,6 +325,11 @@ impl SeriesSlot {
         self.current.is_some()
     }
 
+    /// A series of `installation` is open (confirmed, not ended).
+    pub fn open_for(&self, installation: &str) -> bool {
+        self.current.as_ref().is_some_and(|s| s.installation == installation)
+    }
+
     /// Admits a single flash or a recovery, in one step with the check: no series open, no other single one admitted.
     /// Released by `end_single` (the `SingleAdmitted` guard, at its end or refusal).
     pub fn admit_single(&mut self) -> Result<(), &'static str> {
@@ -407,6 +412,12 @@ static SERIES: std::sync::Mutex<SeriesSlot> = std::sync::Mutex::new(SeriesSlot::
 
 fn series_lock() -> std::sync::MutexGuard<'static, SeriesSlot> {
     SERIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A series of this installation is confirmed and not ended: its master is not released meanwhile (the bus would stop
+/// being quiet and the series fail at its next pack).
+pub(crate) fn series_open_for(installation: &str) -> bool {
+    series_lock().open_for(installation)
 }
 
 // Called under the pack scan's bus reservation, which serializes the start and completion of discoveries.
@@ -1635,6 +1646,9 @@ mod tests {
         assert_eq!(slot.admit_single(), Err("series-open"));
         assert!(admit(&mut slot, run, &[1, 2], 1));
         assert_eq!(slot.admit_single(), Err("series-open"));
+        // the release of its master waits for the series' end; another installation is not held
+        assert!(slot.open_for("inst-1"));
+        assert!(!slot.open_for("inst-2"));
     }
 
     #[test]

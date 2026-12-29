@@ -4,7 +4,7 @@ import { LoaderCircle, TriangleAlert } from "lucide-react";
 import { api, linkGeneration, type DeviceInfo, type FirmwareDone, type FirmwareImage, type LiveStatus, type MasterView, type PackScan } from "../api";
 import { customIdentity, flashOutcome, imageLabel, seriesAskKey, seriesPhrase } from "../firmware";
 import { judge, seriesOrder, seriesRowText, seriesStopText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
-import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
+import { postScanned, seriesConfirming, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
 import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, hasSlaves, storedPort, type Tone } from "../maint";
 import type { Maint } from "../maintStore";
@@ -163,6 +163,10 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const busy = !!action || scanning;
   // what may be done now (`locks.ts`)
   const facts: UiFacts = { source: null, chosen: inst?.id ?? null, busy, flashRunning: running, quiet, seriesOpen: (ask && !!image) || (!!rows && seriesEnd === null) };
+  // the open confirmation holds the banner's release of this master too; closed with the panel
+  const confirmingFor = ask && image && inst ? inst.id : null;
+  useEffect(() => { seriesConfirming(confirmingFor); }, [confirmingFor]);
+  useEffect(() => () => seriesConfirming(null), []);
   const may = (a: UiAction) => lockProps(decideUi(a, facts), t);
   // the running flash stores its own record before the restart: it counts only once the flash has ended (like the banner)
   const pendingHere = running ? [] : maint.alerts.pending.filter((p) => port && p.endpoint === port);
