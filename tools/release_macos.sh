@@ -8,7 +8,8 @@
 #
 # The signed files are kept in target/release-macos/<version>/; --resume uploads exactly those (never a new build), and
 # refuses when GitHub has different ones. Signing key: TAURI_SIGNING_PRIVATE_KEY (path or content), default
-# ~/.tauri/openbms-monitor-updater.key. Its password: TAURI_SIGNING_PRIVATE_KEY_PASSWORD, else asked on the terminal.
+# ~/.tauri/openbms-monitor-updater.key. Its password: TAURI_SIGNING_PRIVATE_KEY_PASSWORD, else asked on the terminal,
+# or in a hidden macOS dialog when there is no terminal.
 # Neither is printed, given to npm or git, or stored; only the bundler gets them.
 set -euo pipefail
 set +x
@@ -26,8 +27,8 @@ pass_set="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+x}"
 unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
 fail() { echo "$*" >&2; exit 1; }
-inputs="app crates data help tools Cargo.toml Cargo.lock"
-# nothing changed, staged or untracked among the build inputs: the signed app is exactly the commit
+inputs="app crates data help tools Cargo.toml Cargo.lock CHANGELOG.md"
+# nothing changed, staged or untracked among the listed build inputs (CHANGELOG.md is bundled into the About view)
 clean() {
   local changes
   # shellcheck disable=SC2086
