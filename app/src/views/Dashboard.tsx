@@ -18,6 +18,7 @@ import { CellAssignSheet } from "./CellAssign";
 import { useCellDb } from "../cells/store";
 import { allowedChargeA, allowedDischargeA, useAssignments } from "../cells/packCheck";
 import { cn, fmt } from "../lib/utils";
+import { bankTotals, coversBank } from "../bankTotals";
 
 // Pack (with messages), SOC, voltage, current, temperature, cycles, spread, deviation strip.
 const ROW = "grid grid-cols-[8rem_7.5rem_5.5rem_5.5rem_5.5rem_4rem_4.5rem_minmax(9rem,1fr)] items-center gap-x-6 whitespace-nowrap";
@@ -47,12 +48,12 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
   // „Keine Meldungen“ only when every counted pack has a fresh status; the others are named as unknown or old
   const head = headMessages(list);
 
-  // Bank totals: from the master's system values, or summed from the packs (RS485-1/2 has no system values).
-  const voltage = s?.voltage ?? (live.length ? live.reduce((x, p) => x + p.telemetry!.pack_voltage, 0) / live.length : NaN);
-  const current = s?.current ?? live.reduce((x, p) => x + effectiveCurrent(p.telemetry!), 0);
-  const fullAh = live.reduce((x, p) => x + p.telemetry!.full_capacity_ah, 0);
-  const remainAh = live.reduce((x, p) => x + p.telemetry!.remaining_capacity_ah, 0);
-  const soc = s?.soc ?? (fullAh ? (remainAh / fullAh) * 100 : NaN);
+  // Bank totals: from the master's system values, or summed from the fresh packs (RS485-1/2 has no system values);
+  // the line under the heading names which, and how many packs a sum covers
+  const liveTm = live.map((p) => p.telemetry!);
+  const { voltage, current, soc, fullAh, remainAh, source } = bankTotals(liveTm, list.length, s);
+  const sourceText = source.kind === "master" ? t("dash.srcMaster") : source.kind === "sum"
+    ? source.fresh < source.of ? t("dash.srcPartial", { a: source.fresh, b: source.of }) : t("dash.srcSum") : null;
   const state: PackState = s ? packState(s.state) : current >= 1 ? "charging" : current <= -0.8 ? "discharging" : live.length ? "standby" : "unknown";
   const temps = live.flatMap((p) => p.telemetry!.cell_temperatures);
   const arranged = arrange(groups, list.map((p) => p.address), t("groups.unassigned"));
@@ -74,7 +75,8 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
   // charge and discharge current the cells of all packs allow at their temperatures; only when every pack has a cell type
   // waits for every found pack: right after connecting, a partial sum would look like a violation
   const cellSum = (f: (cell: Cell, parallel: number, tm: Telemetry) => number | undefined) => {
-    if (!live.length || live.length < list.length) return undefined;
+    // and only with the master's bank: one address chosen under a master of several packs is not compared
+    if (!s || !coversBank(liveTm, list.length, s)) return undefined;
     let sum = 0;
     for (const p of live) {
       const a = assigned[p.address];
@@ -98,7 +100,7 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
             {t(`dash.head.${state}`, { p: kw(Math.abs(voltage * current)) })}
           </h1>
           <div className="mt-1 flex flex-wrap items-center gap-x-5 gap-y-1 pl-12">
-            <span className="text-muted">{t("dash.sub", { v: fmt(voltage, 1, "V"), a: fmt(current, 1, "A"), n: list.length })}</span>
+            <span className="text-muted">{t("dash.sub", { v: fmt(voltage, 1, "V"), a: fmt(current, 1, "A"), n: list.length })}{sourceText && <> · {sourceText}</>}</span>
             {live.length > 0 && (head.allKnown || head.alarms.length > 0) && <MessagesMark alarms={head.alarms} />}
             {head.missing > 0 && <span className="text-sm font-medium text-discharge">{t("dash.statusMissing", { count: head.missing })}</span>}
             {balancingPacks > 0 && <span className="inline-flex items-center gap-1.5 text-sm text-charge"><Scale className="h-4 w-4" aria-hidden />{t("bal.packs", { count: balancingPacks })}</span>}

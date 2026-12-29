@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import { Gauge, RotateCcw, Trash2 } from "lucide-react";
 import { effectiveCurrent } from "../api";
 import type { PackEntry } from "../store";
-import { useDiag, type Refs } from "../diag/store";
+import { isFresh, useDiag, type Refs } from "../diag/store";
+import { useNow } from "../components/live";
 import type { RefPoint } from "../diag/calc";
 import { MIN_CURRENT_A, REST_CURRENT_A, flagHigh, resolutionMilliohm } from "../diag/calc";
 import { checkPairs, usePairs, validPairs } from "../pairs";
@@ -27,8 +28,16 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
   // packs whose values were too old for the reference just entered, per step
   const [staleZero, setStaleZero] = useState<number[]>([]);
   const [staleNow, setStaleNow] = useState<number[]>([]);
-  const staleNote = (old: number[]) => old.length > 0 && <p className="text-xs text-discharge">{t("diag.stale", { packs: old.map(packNo).join(", ") })}</p>;
+  const [emptyZero, setEmptyZero] = useState(false);
+  const [emptyNow, setEmptyNow] = useState(false);
+  const staleNote = (old: number[], empty: boolean) => (empty
+    ? <p className="text-xs text-discharge">{t("diag.nothingFresh")}</p>
+    : old.length > 0 && <p className="text-xs text-discharge">{t("diag.stale", { packs: old.map(packNo).join(", ") })}</p>);
   const list = Object.values(packs).filter((p) => p.telemetry).sort((a, b) => a.address - b.address);
+  // rest, load and both steps count only packs with a current answer (`isFresh`); the others are named
+  const now = useNow();
+  const fresh = list.filter((p) => isFresh(p, now));
+  const waiting = list.filter((p) => !isFresh(p, now)).map((p) => p.address);
   const pairs = validPairs(allPairs, list.map((p) => p.address));
   const d = useDiag(scope, packs, pairs);
   // input keys: "bus" or the plus pack of a pair
@@ -55,9 +64,10 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
         {pairs.length === 0 && <span className="col-span-3 text-discharge">{t("diag.needPairs")}</span>}
       </div>
     );
-  const maxAbs = Math.max(0, ...list.map((p) => Math.abs(p.telemetry!.current)));
-  const atRest = list.length > 0 && maxAbs < REST_CURRENT_A;
-  const loaded = list.filter((p) => Math.abs(p.telemetry!.current) >= MIN_CURRENT_A).length;
+  const maxAbs = Math.max(0, ...fresh.map((p) => Math.abs(p.telemetry!.current)));
+  const atRest = fresh.length > 0 && maxAbs < REST_CURRENT_A;
+  const loaded = fresh.filter((p) => Math.abs(p.telemetry!.current) >= MIN_CURRENT_A).length;
+  const waitNote = waiting.length > 0 && <p className="text-xs text-discharge">{t("diag.waitFresh", { packs: waiting.map(packNo).join(", ") })}</p>;
   const last = d.snapshots[0];
   const innerFlags = flagHigh(d.inner, d.innerBound);
   const outerOf = (s: typeof last) => flagHigh(Object.fromEntries(Object.entries(s?.rows ?? {}).map(([a, r]) => [a, r.outer])),
@@ -89,7 +99,7 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
           <p className="text-sm text-muted">{t("diag.step1Text")}</p>
           {refInputs(restIn, setRestIn, "53,20")}
           <div className="flex flex-wrap items-center gap-3">
-            <Button variant="primary" disabled={!atRest} onClick={() => setStaleZero(d.zero(restRefs))}><RotateCcw className="h-4 w-4" />{t("diag.zero")}</Button>
+            <Button variant="primary" disabled={!atRest} onClick={() => { const r = d.zero(restRefs); setStaleZero(r.old); setEmptyZero(!r.saved); }}><RotateCcw className="h-4 w-4" />{t("diag.zero")}</Button>
             <span className={cn("text-sm", atRest ? "text-ok" : "text-muted")}>
               {atRest ? t("diag.atRest") : t("diag.notAtRest", { a: fmt(maxAbs, 1, "A"), max: fmt(REST_CURRENT_A, 1, "A") })}
             </span>
@@ -97,7 +107,8 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
           <p className="text-xs text-muted">
             {d.zeroAt ? t("diag.zeroDone", { at: time(d.zeroAt), refs: [d.hasOuter("bus") && t("diag.point.bus"), d.hasOuter("switch") && t("diag.point.switch")].filter(Boolean).join(", ") || t("diag.noBus") }) : t("diag.zeroMissing")}
           </p>
-          {staleNote(staleZero)}
+          {waitNote}
+          {staleNote(staleZero, emptyZero)}
         </Panel>
 
         <Panel className="space-y-3 p-5">
@@ -106,11 +117,12 @@ export function Diagnosis({ packs, scope }: { packs: Record<number, PackEntry>; 
           {refInputs(nowIn, setNowIn, "53,30")}
           <div className="flex flex-wrap items-center gap-3">
             <Button variant="primary" disabled={!d.zeroAt || !d.hasOuter(point) || !nowComplete || loaded === 0}
-              onClick={() => { setStaleNow(d.measure(point, nowRefs)); setNowIn({}); }}>{t("diag.measure")}</Button>
+              onClick={() => { const r = d.measure(point, nowRefs); setStaleNow(r.old); setEmptyNow(!r.saved); if (r.saved) setNowIn({}); }}>{t("diag.measure")}</Button>
             <span className="text-sm text-muted">{t("diag.loaded", { n: loaded, total: list.length })}</span>
           </div>
           {d.zeroAt && !d.hasOuter(point) && <p className="text-xs text-discharge">{t("diag.needBusRest")}</p>}
-          {staleNote(staleNow)}
+          {waitNote}
+          {staleNote(staleNow, emptyNow)}
         </Panel>
       </div>
 

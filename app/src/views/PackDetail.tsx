@@ -128,7 +128,8 @@ export function PackDetail({ p, bus, multi, onBack, scope, packs }: { p: PackEnt
               <h2 className="flex items-center gap-1.5 font-display text-2xl font-semibold">{t("dash.cells")}<InfoIcon id="value.cell_voltages" /></h2>
               <span className="text-sm text-muted">{t("dash.delta")} {fmt((hi - lo) * 1000, 0, "mV")}, {t("dash.stripRefPack", { v: fmt(center, 3, "V") })}</span>
             </div>
-            {live ? <BalancingLine cells={cells} mask={live.balancing} mode={modeOf(packState(live.system_status), current)} current={current} pack={p.address} scope={scope} />
+            {live ? <BalancingLine cells={cells} mask={live.balancing} mode={modeOf(packState(live.system_status), current)} current={current} pack={p.address} scope={scope}
+              sampled={fresh.telemetry ? p.updated : null} />
               : <p className="mb-3 text-sm text-muted">{t("bal.unknown")}</p>}
             <CellStrip cells={cells} center={center} balancing={live?.balancing} height={64} />
             <div className="mt-3 grid" style={{ gridTemplateColumns: `repeat(${cells.length}, minmax(0, 1fr))` }}>
@@ -203,9 +204,10 @@ function useStoredBlocks(scope: string | null): SnapshotParams[] {
 /**
  * Whether the pack balances right now and, if not, why: with the pack's stored parameters (8, 62, function switches 6)
  * their values, otherwise the usual ones named. An external balancer assigned to the pack gets its own line, computed
- * from its manual settings.
+ * from its manual settings. The mask is the fresh status's; a cause from current and cell voltages is added only when
+ * that telemetry is fresh too (`sampled`: its time), so two moments are never mixed.
  */
-function BalancingLine({ cells, mask, mode, current, pack, scope }: { cells: number[]; mask: number | undefined; mode: PackMode; current: number; pack: number; scope: string | null }) {
+function BalancingLine({ cells, mask, mode, current, pack, scope, sampled }: { cells: number[]; mask: number | undefined; mode: PackMode; current: number; pack: number; scope: string | null; sampled: number | null }) {
   const { t, i18n } = useTranslation();
   const on = balancedCells(mask, cells.length);
   const hi = Math.max(...cells), lo = Math.min(...cells);
@@ -228,12 +230,15 @@ function BalancingLine({ cells, mask, mode, current, pack, scope }: { cells: num
         <Scale className="h-4 w-4" aria-hidden />{on.length ? t("bal.cells", { list: on.join(", "), count: on.length }) : t("bal.off")}
         <InfoIcon id="status.balancing" />
       </span>
+      {sampled === null ? <span className="text-muted">{t("bal.causeNeedsFresh")}</span> : <>
       {!on.length && (
         <span className="text-muted">
           {bms ? why(bms) : mode === "discharging" ? t("bal.whyDischarging") : t("bal.whyThresholds", { v, d })}
         </span>
       )}
-      {ext && (
+      <span className="text-xs text-muted">{t("bal.sampled", { at: new Date(sampled).toLocaleTimeString(i18n.language) })}</span>
+      </>}
+      {ext && sampled !== null && (
         <span className="basis-full text-muted">
           {t(`bal.ext.${extNow(valuesOf(ext), hi, lo, current)}`, { name: ext.name || t("dev.unnamed"), rule: summary(valuesOf(ext), t) })}
         </span>

@@ -20,7 +20,51 @@ export const parseDiag = (v: unknown): Saved => {
 };
 /** Pack values at most this old (ms) are taken together with a reference voltage entered now. */
 export const FRESH_MS = 10_000;
-const stale = (p: PackEntry, now: number) => now - p.updated > FRESH_MS;
+/** One freshness rule for rest detection, both offsets and the measurement: the last poll answered and its values are
+ *  at most FRESH_MS old (a failed poll keeps the old values, which do not count). */
+export const isFresh = (p: PackEntry, now: number) => !!p.telemetry && p.telemetryOk && now - p.updated <= FRESH_MS;
+
+/** Zeroing at rest from the fresh packs only: their inner and outer offsets (as far as reference voltages were
+ *  entered) are new; a pack that is not fresh keeps its previous offsets and is named in `old`. Null: no pack is
+ *  fresh, nothing to save. */
+export function zeroOffsets(packs: PackEntry[], prev: Record<number, Offset>, refs: Refs, pairs: Pair[], now: number): { offsets: Record<number, Offset>; old: number[] } | null {
+  const offsets: Record<number, Offset> = {}, old: number[] = [];
+  let fresh = 0;
+  for (const p of packs) {
+    const r = reading(p);
+    if (!r) continue;
+    if (!isFresh(p, now)) {
+      old.push(p.address);
+      if (prev[p.address]) offsets[p.address] = prev[p.address];
+      continue;
+    }
+    fresh++;
+    const bus = refFor(p.address, "bus", refs, pairs), sw = refFor(p.address, "switch", refs, pairs);
+    offsets[p.address] = {
+      inner: zeroOffset(r).inner,
+      outer: {
+        ...(bus !== undefined ? zeroOffset(r, bus, "bus").outer : {}),
+        ...(sw !== undefined ? zeroOffset(r, sw, "switch").outer : {}),
+      },
+    };
+  }
+  // offsets of packs not answering at all stay too
+  for (const [a, o] of Object.entries(prev)) if (!(Number(a) in offsets)) offsets[Number(a)] = o;
+  return fresh ? { offsets, old: old.sort((a, b) => a - b) } : null;
+}
+
+/** The measurement against the reference measured now, from the fresh packs with an offset only; the others are
+ *  named in `old`. Null rows: no fresh pack, nothing to save. */
+export function measureRows(packs: PackEntry[], offsets: Record<number, Offset>, point: RefPoint, refs: Refs, pairs: Pair[], now: number): { rows: Snapshot["rows"] | null; old: number[] } {
+  const rows: Snapshot["rows"] = {}, old: number[] = [];
+  for (const p of packs) {
+    const r = reading(p), off = offsets[p.address], ref = refFor(p.address, point, refs, pairs);
+    if (!r || !off) continue;
+    if (!isFresh(p, now)) { old.push(p.address); continue; }
+    rows[p.address] = { current: r.current, outer: ref === undefined ? undefined : outerMilliohm(r, off, ref, point), inner: innerMilliohm(r, off) };
+  }
+  return { rows: Object.keys(rows).length ? rows : null, old: old.sort((a, b) => a - b) };
+}
 
 const reading = (p: PackEntry): Reading | undefined =>
   p.telemetry ? { current: p.telemetry.current, pack_voltage: p.telemetry.pack_voltage, port_voltage: p.telemetry.port_voltage } : undefined;
@@ -65,40 +109,22 @@ export function useDiag(scope: string | null, packs: Record<number, PackEntry>, 
     if (changed) { setInner(next); setInnerBound(nextBound); }
   }, [packs, saved.offsets]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** Zero at rest; outer offsets for both reference points as far as their voltages were entered. A pack whose values
-   *  are older than FRESH_MS gets no outer offset (the reference was measured now); returns those packs. */
-  const zero = (refs: Refs): number[] => {
-    const offsets: Record<number, Offset> = {}, old: number[] = [], now = Date.now();
-    for (const p of Object.values(packs)) {
-      const r = reading(p);
-      if (!r) continue;
-      let bus = refFor(p.address, "bus", refs, pairs), sw = refFor(p.address, "switch", refs, pairs);
-      if ((bus !== undefined || sw !== undefined) && stale(p, now)) { old.push(p.address); bus = sw = undefined; }
-      offsets[p.address] = {
-        inner: zeroOffset(r).inner,
-        outer: {
-          ...(bus !== undefined ? zeroOffset(r, bus, "bus").outer : {}),
-          ...(sw !== undefined ? zeroOffset(r, sw, "switch").outer : {}),
-        },
-      };
-    }
+  /** Zero at rest (`zeroOffsets`): returns the packs left out for old values and whether anything was saved. */
+  const zero = (refs: Refs): { old: number[]; saved: boolean } => {
+    const now = Date.now();
+    const z = zeroOffsets(Object.values(packs), saved.offsets, refs, pairs, now);
+    if (!z) return { old: Object.values(packs).filter((p) => p.telemetry).map((p) => p.address).sort((a, b) => a - b), saved: false };
     setInner({}); setInnerBound({}); seen.current = {};
-    persist({ ...saved, offsets, zeroAt: now, zeroRefs: refs });
-    return old;
+    persist({ ...saved, offsets: z.offsets, zeroAt: now, zeroRefs: refs });
+    return { old: z.old, saved: true };
   };
 
-  /** The outer resistance against the reference measured now; a pack whose values are older than FRESH_MS is left
-   *  out of the measurement. Returns those packs. */
-  const measure = (point: RefPoint, refs: Refs): number[] => {
-    const rows: Snapshot["rows"] = {}, old: number[] = [], now = Date.now();
-    for (const p of Object.values(packs)) {
-      const r = reading(p), off = saved.offsets[p.address], ref = refFor(p.address, point, refs, pairs);
-      if (!r || !off) continue;
-      if (ref !== undefined && stale(p, now)) { old.push(p.address); continue; }
-      rows[p.address] = { current: r.current, outer: ref === undefined ? undefined : outerMilliohm(r, off, ref, point), inner: innerMilliohm(r, off) };
-    }
-    if (Object.keys(rows).length) persist({ ...saved, snapshots: [{ at: now, point, refs, rows }, ...saved.snapshots].slice(0, 30) });
-    return old;
+  /** The outer resistance against the reference measured now (`measureRows`); an empty measurement is not saved. */
+  const measure = (point: RefPoint, refs: Refs): { old: number[]; saved: boolean } => {
+    const now = Date.now();
+    const { rows, old } = measureRows(Object.values(packs), saved.offsets, point, refs, pairs, now);
+    if (rows) persist({ ...saved, snapshots: [{ at: now, point, refs, rows }, ...saved.snapshots].slice(0, 30) });
+    return { old, saved: !!rows };
   };
 
   const clearHistory = () => persist({ ...saved, snapshots: [] });
