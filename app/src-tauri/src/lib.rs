@@ -142,6 +142,14 @@ pub(crate) fn new_link(state: &AppState, installation: Option<String>) {
     }
 }
 
+/// The live bank verdict of link `gen` for its polling set (`bank::live_verdict`), set in the cache; called on every
+/// identity transition and polling-set change. The locks are taken one after the other, never nested.
+pub(crate) fn ai_live_refresh(state: &AppState, gen: u64) {
+    let Some(packs) = state.ai_live.packs_of(gen) else { return };
+    let v = bank::live_verdict(state, gen, &packs);
+    state.ai_live.set_bank(gen, v);
+}
+
 /// The live cache's writes of link `gen` (`ai_live.rs`), with the installation's label looked up once per link.
 pub(crate) fn ai_live_label(state: &AppState, gen: u64) {
     if let Some(inst) = state.ai_live.needs_label(gen) {
@@ -751,7 +759,7 @@ async fn system_once(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     }
     let update = SystemUpdate { values: r.as_ref().ok().cloned(), error: r.err() };
     ai_live_label(&state, before.gen);
-    state.ai_live.system(before.gen, "can", bank::live_verdict(&state, before.gen), update.values.as_ref(), std::time::Instant::now());
+    state.ai_live.system(before.gen, None, "can", update.values.as_ref(), std::time::Instant::now());
     let _ = app.emit("system", update);
     if ok { Ok(()) } else { Err("no system values".into()) }
 }
@@ -890,7 +898,10 @@ pub(crate) fn can_master_check(state: &AppState, gen: u64, inst: &str, battery: 
         return;
     }
     let stored = maint::with_store(state, |s| Ok(s.current_board(inst, 0)?.and_then(|b| b.battery_serial))).ok().flatten();
-    bank::can_master_read(state, gen, notify::master_matches(stored.as_deref(), battery));
+    let matches = notify::master_matches(stored.as_deref(), battery);
+    bank::can_master_read(state, gen, matches);
+    // only a stored serial that differs is a conflict; none stored is missing evidence (unverifiable)
+    bank::can_master_conflict(state, gen, stored.is_some() && !matches);
 }
 
 /// Poll the given packs in a loop and emit "pack" (and on the CAN socket bus "system") events.
@@ -902,7 +913,8 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
     let gen = step_link(link_now(&state), gen)?.gen;
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
     let running = register_poll(&state, gen)?;
-    state.ai_live.roster(gen, &addresses);
+    let poll = state.ai_live.roster(gen, &addresses);
+    ai_live_refresh(&state, gen);
     std::thread::sleep(Duration::from_millis(50));
     let conn = state.conn.clone();
     let flashing = state.flashing.clone();
@@ -937,7 +949,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                     rec.system(history::now_ms(), &v);
                 }
                 ai_live_label(&state, gen);
-                state.ai_live.system(gen, "can", bank::live_verdict(&state, gen), update.values.as_ref(), std::time::Instant::now());
+                state.ai_live.system(gen, Some(poll), "can", update.values.as_ref(), std::time::Instant::now());
                 let _ = app.emit("system", update);
                 round += 1;
                 let inst = link_now(&state).installation.filter(|_| round >= master_at && control::pack_action(&ops, 0).is_none() && bank::can_master_unread(&state, gen));
@@ -1030,7 +1042,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                     rec.pack(history::now_ms(), address, &v);
                 }
                 ai_live_label(&state, gen);
-                state.ai_live.pack(gen, ai_live::kind_of(bus), bank::live_verdict(&state, gen), address, update.telemetry.as_ref(), update.status.as_ref(), None, std::time::Instant::now());
+                state.ai_live.pack(gen, Some(poll), ai_live::kind_of(bus), address, update.telemetry.as_ref(), update.status.as_ref(), None, std::time::Instant::now());
                 let _ = app.emit("pack", update);
             }
             turn = turn.wrapping_add(quiet_asked);

@@ -72,16 +72,16 @@ pub struct PackState {
 }
 
 impl PackState {
-    /// The learned interval from a new successful telemetry receipt (smoothed like the UI's).
+    /// The learned interval from a new successful telemetry receipt, smoothed exactly like the UI's (`store.ts`
+    /// `smoothInterval`: 70 % of the old interval, 30 % of the new gap).
     pub fn learn(&mut self, at: Instant) {
         if let Some(prev) = self.telemetry.received {
-            let d = at.saturating_duration_since(prev);
-            if d > Duration::ZERO && d < Duration::from_secs(600) {
-                self.interval = Some(match self.interval {
-                    Some(i) => (i * 3 + d) / 4,
-                    None => d,
-                });
-            }
+            let d = at.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            let ms = match self.interval {
+                Some(i) => i.as_secs_f64() * 1000.0 * 0.7 + d * 0.3,
+                None => d,
+            };
+            self.interval = Some(Duration::from_secs_f64(ms / 1000.0));
         }
     }
 }
@@ -114,8 +114,11 @@ pub struct Generation {
     pub token: u64,
     pub link: u64,
     pub installation: Option<String>,
-    /// its label number (`Installation <n>`), set by the producer from the store
+    /// its label number (`Installation <n>`), set by the producer from the store once per link (`labelled`)
     pub label: Option<usize>,
+    pub labelled: bool,
+    /// the polling set's token: answers of a replaced poller (same link) carry another one and are dropped
+    pub poll: u64,
     /// rs485 / can / mqtt; None until the first answer says
     pub source_kind: Option<&'static str>,
     pub bank: Bank,
@@ -126,7 +129,7 @@ pub struct Generation {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
     }
 }
 
@@ -275,18 +278,35 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
         if !peer_is_me(s.as_raw_fd()) {
             return Err(Fail::new(Code::AppNotRunning, 101));
         }
-        let t = deadline.remaining().max(Duration::from_millis(1));
-        s.set_read_timeout(Some(t)).map_err(|_| not_running())?;
-        s.set_write_timeout(Some(t)).map_err(|_| not_running())?;
+        // one absolute end for the whole exchange, not a timeout per read
+        let left = || {
+            let l = deadline.remaining();
+            if l.is_zero() { Err(Fail::new(Code::Deadline, 102)) } else { Ok(l) }
+        };
+        s.set_write_timeout(Some(left()?)).map_err(|_| not_running())?;
         s.write_all(format!("{REQUEST}\n").as_bytes()).map_err(|_| not_running())?;
         let mut buf = vec![];
-        s.take(MAX_RESPONSE as u64 + 1).read_to_end(&mut buf).map_err(|_| Fail::new(Code::Deadline, 102))?;
-        if buf.len() > MAX_RESPONSE {
-            return Err(Fail::new(Code::Internal, 103));
+        let mut chunk = [0u8; 8192];
+        loop {
+            // macOS refuses a new timeout once the peer has closed: the read then sees the end anyway
+            let _ = s.set_read_timeout(Some(left()?));
+            match s.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => return Err(Fail::new(Code::Deadline, 102)),
+            }
+            if buf.len() > MAX_RESPONSE {
+                return Err(Fail::new(Code::Internal, 103));
+            }
         }
         let v: Value = serde_json::from_slice(&buf).map_err(|_| Fail::new(Code::Internal, 104))?;
         if let Some(code) = v.get("error").and_then(Value::as_str) {
-            return Err(Fail::new(if code == "not_enabled" { Code::NotEnabled } else { Code::AppNotRunning }, 105));
+            let code = match code {
+                "not_enabled" => Code::NotEnabled,
+                "busy" => Code::Busy,
+                _ => Code::AppNotRunning,
+            };
+            return Err(Fail::new(code, 105));
         }
         if v["protocol"] != json!(PROTOCOL) || v["app_version"] != json!(APP_VERSION) {
             return Err(Fail::new(Code::RestartRequired, 106));
@@ -329,7 +349,7 @@ mod tests {
     }
 
     fn gen_with(inst: Option<&str>, bank: Bank) -> Generation {
-        Generation { token: 3, link: 7, installation: inst.map(str::to_string), label: Some(1), source_kind: Some("rs485"), bank, roster: vec![1, 2], ..Default::default() }
+        Generation { token: 3, link: 7, installation: inst.map(str::to_string), label: Some(1), labelled: true, source_kind: Some("rs485"), bank, roster: vec![1, 2], ..Default::default() }
     }
 
     #[test]
@@ -348,6 +368,24 @@ mod tests {
         assert_eq!(packs[1]["state"], "waiting");
         assert_eq!(s["all_fresh_for_comparison"], false, "pack 2 never answered");
         assert_eq!(s["installation_label"], "Installation 1");
+    }
+
+    /// The UI's vectors: gaps of 10 s then 2 s give 7.6 s, so stale after 15.2 s.
+    #[test]
+    fn the_interval_is_smoothed_like_the_ui() {
+        let t0 = Instant::now();
+        let mut p = PackState::default();
+        for (k, at) in [0u64, 10_000, 12_000].into_iter().enumerate() {
+            let at = t0 + Duration::from_millis(at);
+            if k > 0 {
+                p.learn(at);
+            }
+            p.telemetry.attempt(at, Some(telemetry(0.0)));
+        }
+        let ms = p.interval.unwrap().as_secs_f64() * 1000.0;
+        assert!((ms - 7_600.0).abs() < 1.0, "{ms}");
+        assert_eq!(stale_after(p.interval), Duration::from_secs_f64(15.2));
+        assert!(!p.telemetry.fresh(t0 + Duration::from_millis(12_000 + 15_600), p.interval));
     }
 
     #[test]

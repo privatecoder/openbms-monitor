@@ -37,13 +37,14 @@ fn exchange(args: &[String], requests: &[Value]) -> Option<Vec<Value>> {
         }
     });
     let mut answers = vec![];
+    let until = std::time::Instant::now() + Duration::from_secs(20);
     for r in requests {
         let ok = writeln!(stdin, "{r}").is_ok() && stdin.flush().is_ok();
         if !ok {
             break;
         }
         let id = r["id"].clone();
-        while let Ok(line) = rx.recv_timeout(Duration::from_secs(10)) {
+        while let Ok(line) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(10))) {
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
             if v["id"] == id {
                 answers.push(v);
@@ -52,8 +53,21 @@ fn exchange(args: &[String], requests: &[Value]) -> Option<Vec<Value>> {
         }
     }
     drop(stdin);
-    let _ = child.wait();
+    reap(&mut child, Duration::from_secs(3));
     Some(answers)
+}
+
+/// Wait for the child at most `limit` after EOF, then end it: the check never hangs on it.
+pub fn reap(child: &mut std::process::Child, limit: Duration) {
+    let until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < until {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn tool_code(answer: Option<&Value>) -> Value {
@@ -73,7 +87,6 @@ pub async fn run(args: &[String]) -> i32 {
             Some(d) => DataRoot::at(d),
             None => DataRoot::resolve(),
         };
-        let dl = Deadline::after(Duration::from_secs(3));
         let policy = match crate::policy::load(root.as_ref()) {
             Ok(p) => json!({ "enabled": true, "restricted": p.scope.restricted(), "full_serials": p.full_serials, "sql": p.sql_allowed() }),
             Err(f) => json!({ "enabled": false, "code": f.code.as_str() }),
@@ -84,6 +97,8 @@ pub async fn run(args: &[String]) -> i32 {
             json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "_meta": meta(), "name": "live_state", "arguments": {} } }),
         ];
         let answers = exchange(&args, &reqs).unwrap_or_default();
+        // the layout checks get their own budget, after the exchange
+        let dl = Deadline::after(Duration::from_secs(3));
         let discover = answers.iter().find(|a| a["id"] == 1);
         json!({
             "data_root": if root.is_some() { "found" } else { "missing" },

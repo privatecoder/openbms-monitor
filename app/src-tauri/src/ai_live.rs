@@ -32,40 +32,71 @@ impl Cache {
         }
     }
 
-    /// The installation of link `link` while its label is not looked up yet.
+    /// The installation of link `link` while its label has not been looked up yet (once per link, found or not).
     pub fn needs_label(&self, link: u64) -> Option<String> {
         let g = self.gen.read().ok()?;
-        (g.link == link && g.label.is_none()).then(|| g.installation.clone()).flatten()
+        (g.link == link && !g.labelled).then(|| g.installation.clone()).flatten()
     }
 
-    /// The label number of link `link`'s installation, once known.
+    /// The label number of link `link`'s installation (None: not found); not looked up again on this link.
     pub fn begin_label(&self, link: u64, label: Option<usize>) {
         if let Ok(mut g) = self.gen.write() {
             if g.link == link {
                 g.label = label;
+                g.labelled = true;
             }
         }
     }
 
-    /// A new polling set on the same link: the roster is seeded, so a silent pack shows as waiting.
-    pub fn roster(&self, link: u64, addresses: &[u8]) {
+    /// The roster of link `link` and the packs seen (the bank verdict needs them).
+    pub fn packs_of(&self, link: u64) -> Option<Vec<u8>> {
+        let g = self.gen.read().ok()?;
+        (g.link == link).then(|| if g.roster.is_empty() { g.packs.keys().copied().collect() } else { g.roster.clone() })
+    }
+
+    /// The bank verdict of link `link`, set on every identity transition and polling-set change.
+    pub fn set_bank(&self, link: u64, bank: Bank) {
         if let Ok(mut g) = self.gen.write() {
             if g.link == link {
-                let (installation, label, kind, bank) = (g.installation.clone(), g.label, g.source_kind, g.bank);
-                *g = Generation { token: g.token + 1, link, installation, label, source_kind: kind, bank, roster: addresses.to_vec(), ..Default::default() };
+                g.bank = bank;
             }
         }
     }
 
-    /// A pack's answers of one poll (None: that read failed), from the link `link`.
+    /// A new polling set on the same link: the roster is seeded, so a silent pack shows as waiting; the system values
+    /// read so far stay (the initial read before polling). Returns the set's token, which its answers must carry.
+    pub fn roster(&self, link: u64, addresses: &[u8]) -> u64 {
+        let Ok(mut g) = self.gen.write() else { return 0 };
+        if g.link != link {
+            return 0;
+        }
+        let token = g.token + 1;
+        let kept = std::mem::take(&mut *g);
+        *g = Generation {
+            token,
+            poll: token,
+            link,
+            installation: kept.installation,
+            label: kept.label,
+            labelled: kept.labelled,
+            source_kind: kept.source_kind,
+            bank: Bank::Unconfirmed,
+            roster: addresses.to_vec(),
+            system: kept.system,
+            ..Default::default()
+        };
+        token
+    }
+
+    /// A pack's answers of one poll (None: that read failed), from the link `link` and, for a poller, its polling set's
+    /// token (`poll`; None for a feed, which has no polling set).
     #[allow(clippy::too_many_arguments)]
-    pub fn pack(&self, link: u64, kind: &'static str, bank: Bank, address: u8, telemetry: Option<&Telemetry>, status: Option<&Status>, source_time: Option<i64>, at: Instant) {
+    pub fn pack(&self, link: u64, poll: Option<u64>, kind: &'static str, address: u8, telemetry: Option<&Telemetry>, status: Option<&Status>, source_time: Option<i64>, at: Instant) {
         let Ok(mut g) = self.gen.write() else { return };
-        if g.link != link || (!g.roster.is_empty() && !g.roster.contains(&address)) {
+        if g.link != link || poll.is_some_and(|p| p != g.poll) || (!g.roster.is_empty() && !g.roster.contains(&address)) {
             return;
         }
         g.source_kind = Some(kind);
-        g.bank = bank;
         let p = g.packs.entry(address).or_default();
         if telemetry.is_some() {
             p.learn(at);
@@ -77,13 +108,12 @@ impl Cache {
         }
     }
 
-    pub fn system(&self, link: u64, kind: &'static str, bank: Bank, values: Option<&SystemValues>, at: Instant) {
+    pub fn system(&self, link: u64, poll: Option<u64>, kind: &'static str, values: Option<&SystemValues>, at: Instant) {
         let Ok(mut g) = self.gen.write() else { return };
-        if g.link != link {
+        if g.link != link || poll.is_some_and(|p| p != g.poll) {
             return;
         }
         g.source_kind = Some(kind);
-        g.bank = bank;
         g.system.attempt(at, values.cloned());
     }
 }
@@ -150,10 +180,22 @@ fn start(cache: Arc<Cache>, data: PathBuf, dir: Option<PathBuf>) -> Result<Runni
         }
     }
     let path = dir.join(openbms_read::live::SOCKET);
-    if path.exists() {
-        // a listener answers: another app serves; nothing answers: a stale socket of an earlier run
-        if UnixStream::connect(&path).is_ok() {
-            return Err("another app serves".into());
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        // only our own stale socket is removed: a socket of this user that refuses connections (nothing listens); a
+        // listener that answers means another app serves; anything else at the path is left alone and nothing serves
+        use std::os::unix::fs::FileTypeExt;
+        // SAFETY: geteuid has no preconditions
+        if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("unexpected file at the endpoint".into());
+        }
+        match UnixStream::connect(&path) {
+            Ok(_) => return Err("another app serves".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            Err(_) => return Err("endpoint state unclear".into()),
+        }
+        // the same file still (no swap in between), then away
+        if std::fs::symlink_metadata(&path).map(|m| m.ino()).ok() != Some(meta.ino()) {
+            return Err("endpoint changed".into());
         }
         std::fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
@@ -219,32 +261,57 @@ fn handle(mut conn: std::os::unix::net::UnixStream, cache: &Cache, data: &std::p
     if !openbms_read::live::peer_is_me(conn.as_raw_fd()) {
         return Ok(());
     }
-    conn.set_read_timeout(Some(Duration::from_secs(1)))?;
-    conn.set_write_timeout(Some(Duration::from_secs(2)))?;
+    // one absolute second for the whole request line, two for the whole answer: a slow client cannot hold a slot
+    let read_until = Instant::now() + Duration::from_secs(1);
     let mut buf = Vec::with_capacity(64);
-    let mut byte = [0u8; 1];
-    while buf.len() <= openbms_read::live::MAX_REQUEST {
-        if conn.read(&mut byte)? == 0 || byte[0] == b'\n' {
+    let mut chunk = [0u8; 64];
+    loop {
+        let left = read_until.saturating_duration_since(Instant::now());
+        if left.is_zero() || buf.len() > openbms_read::live::MAX_REQUEST {
+            return Ok(());
+        }
+        // (macOS refuses a timeout once the peer closed; the read then ends)
+        let _ = conn.set_read_timeout(Some(left));
+        let n = conn.read(&mut chunk)?;
+        if n == 0 {
             break;
         }
-        buf.push(byte[0]);
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.contains(&b'\n') {
+            break;
+        }
     }
-    if buf != openbms_read::live::REQUEST.as_bytes() {
+    if buf.strip_suffix(b"\n").unwrap_or(&buf) != openbms_read::live::REQUEST.as_bytes() {
         return Ok(());
     }
-    {
+    let limited = {
         let mut r = recent.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         while r.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1)) {
             r.pop_front();
         }
-        if r.len() >= MAX_PER_SECOND {
+        let full = r.len() >= MAX_PER_SECOND;
+        if !full {
+            r.push_back(now);
+        }
+        full
+    };
+    let body = if limited { "{\"error\":\"busy\"}".to_string() } else { response(cache, data) };
+    let write_until = Instant::now() + Duration::from_secs(2);
+    let mut rest = body.as_bytes();
+    while !rest.is_empty() {
+        let left = write_until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return Ok(());
         }
-        r.push_back(now);
+        let _ = conn.set_write_timeout(Some(left));
+        let n = conn.write(rest)?;
+        if n == 0 {
+            return Ok(());
+        }
+        rest = &rest[n..];
     }
-    let body = response(cache, data);
-    conn.write_all(body.as_bytes())
+    Ok(())
 }
 
 /// The response for the policy now: an error word when access is off, else the snapshot.
@@ -312,19 +379,35 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_poller_of_the_same_link_writes_nothing_and_the_first_system_read_stays() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), Some(1));
+        // the master's values read once right after connecting, before polling starts
+        c.system(1, None, "can", None, Instant::now());
+        let old = c.roster(1, &[1]);
+        let new = c.roster(1, &[1]);
+        assert_ne!(old, new);
+        c.pack(1, Some(old), "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        assert!(c.copy().packs.is_empty(), "the stopped poller's in-flight answer");
+        c.pack(1, Some(new), "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        assert_eq!(c.copy().packs.len(), 1);
+        assert!(c.copy().system.attempted.is_some(), "the initial system read survives the new polling set");
+    }
+
+    #[test]
     fn a_late_answer_of_the_old_link_is_dropped() {
         let c = Cache::default();
         c.begin(1, Some("a".into()), Some(1));
         c.roster(1, &[1]);
         c.begin(2, Some("b".into()), Some(2));
         // the poll thread of link 1 still delivers bank A's answer
-        c.pack(1, "rs485", Bank::Confirmed, 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        c.pack(1, None, "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
         let g = c.copy();
         assert_eq!((g.link, g.installation.as_deref()), (2, Some("b")));
         assert!(g.packs.is_empty());
         // and an old polling set's pack outside the new roster too
         c.roster(2, &[3]);
-        c.pack(2, "rs485", Bank::Confirmed, 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        c.pack(2, None, "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
         assert!(c.copy().packs.is_empty());
     }
 
@@ -333,7 +416,7 @@ mod tests {
         let c = Cache::default();
         c.begin(1, Some("a".into()), Some(1));
         c.roster(1, &[1, 2]);
-        c.pack(1, "rs485", Bank::Confirmed, 1, Some(&telemetry(5.0)), None, None, Instant::now());
+        c.pack(1, None, "rs485", 1, Some(&telemetry(5.0)), None, None, Instant::now());
         let off = dir("off", &Policy::default());
         assert_eq!(response(&c, &off), "{\"error\":\"not_enabled\"}");
         let on = dir("on", &Policy { enabled: true, ..Policy::default() });
@@ -364,7 +447,7 @@ mod tests {
         let stalled = std::os::unix::net::UnixStream::connect(ep.join("live.sock")).unwrap();
         let t0 = Instant::now();
         for i in 0..200 {
-            cache.pack(1, "rs485", Bank::Confirmed, 1, Some(&telemetry(i as f64)), None, None, Instant::now());
+            cache.pack(1, None, "rs485", 1, Some(&telemetry(i as f64)), None, None, Instant::now());
         }
         assert!(t0.elapsed() < Duration::from_millis(500));
         let before = cache.copy().token;
@@ -376,7 +459,27 @@ mod tests {
         assert!(!ep.join("live.sock").exists(), "its own socket removed on stop");
         // a stale socket of a crashed run is replaced
         let _stale = std::os::unix::net::UnixListener::bind(ep.join("live.sock")).map(drop);
-        let r = start(cache, data, Some(ep.clone())).unwrap();
+        let r = start(cache.clone(), data.clone(), Some(ep.clone())).unwrap();
+        // a dripping client is cut off after one second for its whole request line
+        use std::io::{Read, Write};
+        let mut slow = std::os::unix::net::UnixStream::connect(ep.join("live.sock")).unwrap();
+        let t0 = Instant::now();
+        for b in b"{\"v\":1" {
+            if slow.write_all(&[*b]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let mut rest = vec![];
+        let _ = slow.read_to_end(&mut rest);
+        assert!(t0.elapsed() < Duration::from_secs(4) && rest.is_empty(), "closed without an answer");
+        // more than 4 requests a second: the fifth answers busy
+        let codes: Vec<_> = (0..6).map(|_| openbms_read::live::fetch(Some(ep.clone()), &openbms_read::db::Deadline::after(Duration::from_secs(2))).err().map(|f| f.code)).collect();
+        assert!(codes.contains(&Some(openbms_read::error::Code::Busy)), "{codes:?}");
         stop(r);
+        // anything else at the endpoint path is left alone and nothing serves
+        std::fs::write(ep.join("live.sock"), b"not a socket").unwrap();
+        assert!(start(cache, data, Some(ep.clone())).is_err());
+        assert_eq!(std::fs::read(ep.join("live.sock")).unwrap(), b"not a socket");
     }
 }

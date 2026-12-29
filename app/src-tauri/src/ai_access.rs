@@ -156,14 +156,24 @@ pub fn policy_changed(app: &AppHandle) {
 pub async fn ai_access_check() -> Result<serde_json::Value, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let out = std::process::Command::new(exe)
+        use std::io::Read;
+        let mut child = std::process::Command::new(exe)
             .args(["--mcp", "--check"])
-            .stdin(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|e| e.to_string())?;
-        serde_json::from_slice(&out.stdout).map_err(|_| "check-failed".to_string())
+        let mut stdout = child.stdout.take().ok_or("check-failed")?;
+        // the check bounds itself (about 25 s); this bounds the wait for it
+        let reader = std::thread::spawn(move || {
+            let mut out = vec![];
+            let _ = stdout.read_to_end(&mut out);
+            out
+        });
+        openbms_read::mcp::check::reap(&mut child, std::time::Duration::from_secs(40));
+        let out = reader.join().unwrap_or_default();
+        serde_json::from_slice(&out).map_err(|_| "check-failed".to_string())
     })
     .await
     .map_err(|e| e.to_string())?

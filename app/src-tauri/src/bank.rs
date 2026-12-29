@@ -229,6 +229,8 @@ pub(crate) struct BankState {
     /// CAN socket: the master's battery serial read after connecting equals the installation's (`notify.rs`); None:
     /// not read yet
     can_master: Option<bool>,
+    /// CAN socket: the master's battery serial was read and differs from the stored one (not merely unknown)
+    can_conflict: bool,
     /// unconfirmed packs whose String 2 came as canonical raw bytes: „Übernehmen“ records them with that provenance
     canonical: BTreeMap<u8, bool>,
     /// CAN socket: the firmware profile found on this connection's endpoint (`profile.rs`); None: not determined
@@ -290,6 +292,7 @@ pub(crate) fn begin(state: &AppState, gen: u64, pack_bus: bool, link: Option<Pen
     if let Ok(mut b) = state.bank.lock() {
         *b = BankState { gen, pack_bus, link, ..Default::default() };
     }
+    crate::ai_live_refresh(state, gen);
 }
 
 /// What a pack showed on connection `gen`; ignored for any other than the one `begin` started.
@@ -307,6 +310,8 @@ fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical
             }
         }
     }
+    // every identity transition updates the live verdict at once, not only with the next answer
+    crate::ai_live_refresh(state, gen);
 }
 
 /// The firmware profile of connection `gen` (`profile.rs`); None: not determined or another connection.
@@ -393,6 +398,7 @@ pub(crate) fn forget_board(state: &AppState, gen: u64, address: u8) {
             b.live.remove(&address);
         }
     }
+    crate::ai_live_refresh(state, gen);
 }
 
 /// A flash of the pack begins: its live finding of this connection no longer holds.
@@ -417,10 +423,12 @@ pub(crate) fn foreign(state: &AppState, gen: u64) -> bool {
     state.bank.lock().map(|b| b.current(gen).is_some_and(|b| b.foreign())).unwrap_or(true)
 }
 
-/// What the live snapshot for the MCP server says about connection `gen`'s bank: on RS485-1/2 confirmed once the
-/// verdict records with a known pack and nothing is open, foreign while a pack of another installation is open; on the CAN
-/// socket and a feed (no BMS serial visible) unverifiable, foreign when the master's battery serial did not match.
-pub(crate) fn live_verdict(state: &AppState, gen: u64) -> openbms_read::live::Bank {
+/// What the live snapshot for the MCP server says about connection `gen`'s bank, for the packs it polls (`packs`: the
+/// polling set, or the packs a feed sent). On RS485-1/2: foreign while a pack of another installation is open;
+/// confirmed only once the UI's identity reads ended and every one of these packs is a board known here; else
+/// unconfirmed. On the CAN socket and a feed (no BMS serial visible): unverifiable, foreign only on a positive conflict
+/// (the master's battery serial differs from the one stored), never for missing evidence.
+pub(crate) fn live_verdict(state: &AppState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank {
     use openbms_read::live::Bank;
     let Ok(b) = state.bank.lock() else { return Bank::Unconfirmed };
     match b.current(gen) {
@@ -428,15 +436,25 @@ pub(crate) fn live_verdict(state: &AppState, gen: u64) -> openbms_read::live::Ba
         Some(b) if b.pack_bus => {
             if b.foreign() {
                 Bank::Foreign
-            } else if b.packs.values().any(|s| matches!(s, Seen::Unconfirmed(_))) || b.verdict() != Verdict::Record || !b.packs.values().any(|s| matches!(s, Seen::Known)) {
-                Bank::Unconfirmed
-            } else {
+            } else if b.reads_done && !packs.is_empty() && packs.iter().all(|a| matches!(b.packs.get(a), Some(Seen::Known))) {
                 Bank::Confirmed
+            } else {
+                Bank::Unconfirmed
             }
         }
-        Some(b) if b.can_master == Some(false) => Bank::Foreign,
+        Some(b) if b.can_conflict => Bank::Foreign,
         Some(_) => Bank::Unverifiable,
     }
+}
+
+/// The CAN socket's master battery serial differs from the one stored for the installation (a positive conflict).
+pub(crate) fn can_master_conflict(state: &AppState, gen: u64, conflict: bool) {
+    if let Ok(mut b) = state.bank.lock() {
+        if b.gen == gen && !b.pack_bus {
+            b.can_conflict = conflict;
+        }
+    }
+    crate::ai_live_refresh(state, gen);
 }
 
 /// The pack at `address` is unconfirmed on connection `gen`.
@@ -468,6 +486,7 @@ pub(crate) fn can_master_read(state: &AppState, gen: u64, matched: bool) {
             b.can_master = Some(matched);
         }
     }
+    crate::ai_live_refresh(state, gen);
 }
 
 /// Connection `gen` is on the CAN socket and its master's battery serial has not been read yet (the poll thread asks).
@@ -599,6 +618,7 @@ fn reads_done(state: &AppState, gen: u64) {
         b.reads_done = true;
     }
     settle(state, &link);
+    crate::ai_live_refresh(state, gen);
 }
 
 /// The refusal of a write to a pack that is not confirmed, or whose check failed, as JSON for the UI (`bankRefusal`
@@ -722,6 +742,7 @@ fn confirm(state: &AppState, installation: &str, addresses: &[u8]) -> Result<Vec
     }
     settle(state, &link);
     r.map_err(|e| format!("{e:?}"))?;
+    crate::ai_live_refresh(state, link.gen);
     Ok(done)
 }
 
@@ -1048,6 +1069,37 @@ mod tests {
         assert!(!can_unchecked(&state, gen) && !can_master_unread(&state, gen));
         can_master_read(&state, gen, false);
         assert!(notify_check(&state, gen, 0) == Check::Waiting && !can_master_unread(&state, gen), "answered: not asked again");
+    }
+
+    /// The live verdict for the MCP server: confirmed only after the identity reads of the whole polling set, foreign at
+    /// once when a pack of another installation turns up (without another sample), and on the CAN socket foreign only on
+    /// a positive conflict.
+    #[test]
+    fn the_live_verdict_follows_every_identity_transition() {
+        use openbms_read::live::Bank;
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1, 2]);
+        crate::ai_live_refresh(&state, gen);
+        let bank = || state.ai_live.copy().bank;
+        note(&state, gen, 1, Seen::Known);
+        assert_eq!(bank(), Bank::Unconfirmed, "pack 2 not identified, reads not done");
+        note(&state, gen, 2, Seen::Known);
+        assert_eq!(bank(), Bank::Unconfirmed, "the reads have not ended");
+        state.bank.lock().unwrap().reads_done = true;
+        crate::ai_live_refresh(&state, gen);
+        assert_eq!(bank(), Bank::Confirmed);
+        let foreign = Seen::of(&Identity::Unconfirmed { why: Why::Foreign, other: None }, &set("SYN-X"), &NONE);
+        note(&state, gen, 2, foreign);
+        assert_eq!(bank(), Bank::Foreign, "immediately, no answer needed");
+        // CAN socket: missing evidence stays unverifiable, a stored serial that differs is foreign
+        begin(&state, gen, false, None);
+        can_master_read(&state, gen, false);
+        assert_eq!(bank(), Bank::Unverifiable);
+        can_master_conflict(&state, gen, true);
+        assert_eq!(bank(), Bank::Foreign);
     }
 
     #[test]

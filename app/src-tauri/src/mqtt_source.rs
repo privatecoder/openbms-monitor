@@ -744,7 +744,12 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
                 rec.pack(record_t, ui.address, &record);
             }
             crate::ai_live_label(state, *gen);
-            state.ai_live.pack(*gen, "mqtt", crate::bank::live_verdict(state, *gen), ui.address, ui.telemetry.as_ref(), ui.status.as_ref(), ui.sent_at, std::time::Instant::now());
+            let new_pack = state.ai_live.packs_of(*gen).is_some_and(|p| !p.contains(&ui.address));
+            state.ai_live.pack(*gen, None, "mqtt", ui.address, ui.telemetry.as_ref(), ui.status.as_ref(), ui.sent_at, std::time::Instant::now());
+            // a feed has no polling set: a pack seen for the first time joins the verdict's packs
+            if new_pack {
+                crate::ai_live_refresh(state, *gen);
+            }
             let _ = app.emit("pack", ui);
         }
         Effect::System { ui, t } => {
@@ -752,7 +757,7 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
                 rec.system(t, &v);
             }
             crate::ai_live_label(state, *gen);
-            state.ai_live.system(*gen, "mqtt", crate::bank::live_verdict(state, *gen), ui.values.as_ref(), std::time::Instant::now());
+            state.ai_live.system(*gen, None, "mqtt", ui.values.as_ref(), std::time::Instant::now());
             let _ = app.emit("system", ui);
         }
         Effect::Feed(v) => {
