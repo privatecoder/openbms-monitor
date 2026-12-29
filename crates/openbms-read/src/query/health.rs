@@ -170,6 +170,11 @@ fn day_index(days: &[i64], at: &mut usize, t: i64) -> Option<usize> {
 
 /// The report for `site` over the days `days` (boundaries: n days need n + 1 values).
 pub fn report(db: &Connection, site: &str, days: &[i64], pairs: &[Pair]) -> Result<Report, String> {
+    report_packs(db, site, days, pairs, None)
+}
+
+/// The report for only the packs `only` (None: every pack of the site), e.g. one page of the MCP server's report.
+pub fn report_packs(db: &Connection, site: &str, days: &[i64], pairs: &[Pair], only: Option<&[u8]>) -> Result<Report, String> {
     let mut out = Report { from: days.first().copied().unwrap_or(0), to: days.last().copied().unwrap_or(0), ..Report::default() };
     let site_id: Option<i64> = db.query_row("SELECT id FROM sites WHERE site = ?1", [site], |r| r.get(0)).optional().map_err(e2s)?;
     let Some(site_id) = site_id.filter(|_| days.len() >= 2) else { return Ok(out) };
@@ -177,7 +182,7 @@ pub fn report(db: &Connection, site: &str, days: &[i64], pairs: &[Pair]) -> Resu
         .prepare("SELECT pack FROM site_packs WHERE site = ?1 ORDER BY pack")
         .and_then(|mut s| s.query_map([site], |r| r.get(0))?.collect())
         .map_err(e2s)?;
-    for pack in packs {
+    for pack in packs.into_iter().filter(|p| only.is_none_or(|o| o.contains(p))) {
         let (rep, spread_from, raw_from) = pack_report(db, site_id, pack, days)?;
         out.spread_from = min_opt(out.spread_from, spread_from);
         out.raw_from = min_opt(out.raw_from, raw_from);
@@ -247,7 +252,7 @@ impl DayAcc {
 fn pack_report(db: &Connection, site: i64, pack: u8, days: &[i64]) -> Result<(PackReport, Option<i64>, Option<i64>), String> {
     let sql = format!(
         "SELECT t, {}, cycles, temp_max, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t < ?4 ORDER BY t",
-        crate::cell_analysis::RAW_SQL
+        crate::query::cell_analysis::RAW_SQL
     );
     let mut st = db.prepare_cached(&sql).map_err(e2s)?;
     let mut rows = st.query(params![site, pack, days[0], days[days.len() - 1]]).map_err(e2s)?;
@@ -316,6 +321,34 @@ fn pack_report(db: &Connection, site: i64, pack: u8, days: &[i64]) -> Result<(Pa
     }
     let c = cycle_rate(&counts);
     Ok((PackReport { pack, days: out, cycles_per_30d: c.rate, cycles_gained: c.gained, cycles_span_ms: c.span_ms, cycle_resets: c.resets }, spread_from, raw_from))
+}
+
+/// Each day's last cycle count of one pack (time, count) over `days`: the points `cycle_rate` takes, read on their own
+/// so a paged report can give the rate of the whole period.
+pub fn cycle_points(db: &Connection, site: &str, pack: u8, days: &[i64]) -> Result<Vec<(i64, i64)>, String> {
+    if days.len() < 2 {
+        return Ok(vec![]);
+    }
+    let mut st = db
+        .prepare_cached("SELECT t, cycles FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) AND pack = ?2 AND t >= ?3 AND t < ?4 AND cycles IS NOT NULL ORDER BY t")
+        .map_err(e2s)?;
+    let mut rows = st.query(params![site, pack, days[0], days[days.len() - 1]]).map_err(e2s)?;
+    let mut out: Vec<(i64, i64)> = vec![];
+    let mut at = 0;
+    // the current day and its last count so far
+    let mut cur: Option<(usize, (i64, i64))> = None;
+    while let Some(r) = rows.next().map_err(e2s)? {
+        let (t, c): (i64, i64) = (r.get(0).map_err(e2s)?, r.get(1).map_err(e2s)?);
+        let Some(d) = day_index(days, &mut at, t) else { continue };
+        if let Some((cd, last)) = cur {
+            if cd != d {
+                out.push(last);
+            }
+        }
+        cur = Some((d, (t, c)));
+    }
+    out.extend(cur.map(|c| c.1));
+    Ok(out)
 }
 
 /// Least span of counts for a rate: the counter counts whole cycles, one step in a day or two reads as 25 per 30 days.
@@ -391,7 +424,7 @@ fn pair_days(db: &Connection, site: i64, pair: Pair, days: &[i64]) -> Result<Vec
     let sql = format!(
         "SELECT t, current, soc FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t < ?4 AND {}
            AND NOT (t % {MINUTE_MS} = 0 AND spread_lo IS NULL AND spread_hi IS NULL AND i_lo IS NULL AND i_hi IS NULL) ORDER BY t",
-        crate::cell_analysis::RAW_SQL
+        crate::query::cell_analysis::RAW_SQL
     );
     let (mut sp, mut sm) = (db.prepare(&sql).map_err(e2s)?, db.prepare(&sql).map_err(e2s)?);
     let (lo, hi) = (days[0] - MATCH_MS, days[days.len() - 1] + MATCH_MS);
@@ -455,7 +488,6 @@ fn pair_days(db: &Connection, site: i64, pair: Pair, days: &[i64]) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::History;
     use std::path::PathBuf;
 
     /// A fresh history file with sites "a" (key 1) and "b" (key 2), sessions spanning the first ten days.
@@ -463,7 +495,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openbms-health-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("history.sqlite");
-        History::default().open(&path).unwrap();
+        crate::fixture::history(&path);
         let c = Connection::open(&path).unwrap();
         c.execute_batch(&format!(
             "INSERT INTO sites(id, site) VALUES(1, 'a'), (2, 'b');
@@ -495,7 +527,7 @@ mod tests {
 
     #[test]
     fn equalizing_rule_matches_the_frontend_vectors() {
-        let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../src/equalize.vectors.json")).unwrap();
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../../app/src/equalize.vectors.json")).unwrap();
         assert!(vectors.len() >= 5);
         for v in vectors {
             let f = |k: &str| v[k].as_f64().unwrap();
@@ -520,7 +552,7 @@ mod tests {
         row(&c, 1, 0, m, 6, 0, 500, Some(10), Some((8, 12)), Some((-1_000, 1_500)));
         row(&c, 1, 0, m + MINUTE_MS, 6, 0, 500, Some(10), Some((9, 25)), Some((-1_000, 5_000)));
         row(&c, 1, 0, m + 2 * MINUTE_MS, 6, 0, 500, Some(10), None, None);
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(2), &[]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(2), &[]).unwrap();
         let d = &r.packs[0].days[0];
         assert_eq!((d.rows, d.rest_rows, d.spread_raw), (6, 3, true));
         assert_eq!((d.rest_p50, d.rest_p95), (Some(10), Some(10)));
@@ -542,7 +574,7 @@ mod tests {
         }
         row(&c, 1, 0, 2 * 3_600_000, 60, 0, 500, Some(10), Some((10, 50)), Some((0, 0)));
         row(&c, 1, 0, DAY_MS + 2 * 3_600_000, 60, 0, 500, Some(10), Some((10, 50)), Some((0, 0)));
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(2), &[]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(2), &[]).unwrap();
         let d = &r.packs[0].days;
         // the raw day: P95 of the answers, the minute row of the same day left out
         assert_eq!((d[0].spread_raw, d[0].rest_rows, d[0].rest_p95, d[0].spread_p95), (true, 59, Some(10), Some(10)));
@@ -564,7 +596,7 @@ mod tests {
             row(&c, 1, 0, (60 + k) * MINUTE_MS, 1, -30_000, 500, None, None, None);
             row(&c, 1, 1, (60 + k) * MINUTE_MS, 1, -10_000, 500, None, None, None);
         }
-        let db = crate::history::reader(&path).unwrap();
+        let db = crate::fixture::reader(&path).unwrap();
         let r = report(&db, "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
         assert_eq!((r.pairs[0].days[0].samples, r.raw_from, r.packs[0].days[0].spread_raw), (7, Some(5 * MINUTE_MS), true));
         // the SQL test agrees with the cell analysis' one: a compacted minute, ranges that differ, balancing of more rows
@@ -574,9 +606,9 @@ mod tests {
         row(&c, 1, 2, 13 * MINUTE_MS, 1, 0, 500, None, Some((5, 5)), Some((0, 0)));
         row(&c, 1, 2, 14 * MINUTE_MS, 1, 0, 500, None, None, None);
         c.execute("UPDATE pack SET bal_n = 6 WHERE pack = 2 AND t = ?1", [13 * MINUTE_MS]).unwrap();
-        let sql = format!("SELECT {}, {} FROM pack WHERE pack = 2 ORDER BY t", crate::balancer::ROW_COLS, crate::cell_analysis::RAW_SQL);
+        let sql = format!("SELECT {}, {} FROM pack WHERE pack = 2 ORDER BY t", crate::query::balancer::ROW_COLS, crate::query::cell_analysis::RAW_SQL);
         let mut st = db.prepare(&sql).unwrap();
-        let got: Vec<(bool, bool)> = st.query_map([], |r| Ok((crate::cell_analysis::raw(&crate::balancer::read_row(r)?), r.get(13)?))).unwrap().map(Result::unwrap).collect();
+        let got: Vec<(bool, bool)> = st.query_map([], |r| Ok((crate::query::cell_analysis::raw(&crate::query::balancer::read_row(r)?), r.get(13)?))).unwrap().map(Result::unwrap).collect();
         assert_eq!(got, vec![(false, false), (false, false), (false, false), (false, false), (true, true)]);
     }
 
@@ -592,7 +624,7 @@ mod tests {
             raw(&c, 1, 0, m + 10_000, -20_000, 5);
             raw(&c, 1, 1, m + 10_500, -20_000, 5);
         }
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
         let d = &r.pairs[0].days[0];
         assert_eq!((d.samples, d.share, d.marked), (30, Some(50.0), false));
     }
@@ -605,7 +637,7 @@ mod tests {
         for k in 0..200 {
             raw(&c, 1, 0, t0 + k * 2_000, 0, 5);
         }
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(1), &[]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(1), &[]).unwrap();
         let d = &r.packs[0].days[0];
         assert_eq!((d.rest_rows, d.rest_minutes), (199, 7));
         // temp_max 25.0 °C (the test rows) in the quarter hours 12:45 to 13:00, nothing elsewhere
@@ -623,7 +655,7 @@ mod tests {
         raw(&c, 1, 0, 23 * 3_600_000 + 50 * MINUTE_MS, 0, 5);
         raw(&c, 1, 1, 24 * 3_600_000 + 50 * MINUTE_MS, 0, 5);
         raw(&c, 1, 0, 30 * 3_600_000, 0, 5);
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &days, &[]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &days, &[]).unwrap();
         let (a, b) = (&r.packs[0].days, &r.packs[1].days[0]);
         assert_eq!((a[0].temp_slots.len(), a[1].temp_slots.len()), (100, 92));
         assert_eq!((a[0].temp_slots[95], a[0].temp_slots[99], b.temp_slots[95], b.temp_slots[99]), (Some(25.0), None, None, Some(25.0)));
@@ -638,7 +670,7 @@ mod tests {
             raw(&c, 1, 0, t, 100_000, 5);
             raw(&c, 1, 1, t + 1_000, -40_000, 5);
         }
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
         assert!(r.pairs[0].days.is_empty());
         // a disconnected pack at 0 A next to the partner at 40 A counts: the plus pack carries everything
         let (path, c) = db("disconnected");
@@ -647,7 +679,7 @@ mod tests {
             raw(&c, 1, 0, t, -40_000, 5);
             raw(&c, 1, 1, t + 1_000, 0, 5);
         }
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
         let d = &r.pairs[0].days[0];
         assert_eq!((d.samples, d.share, d.marked), (40, Some(100.0), true));
     }
@@ -669,7 +701,7 @@ mod tests {
             row(&c, 1, 3, day * d + 1_000, 1, 0, 500, Some(cycles - 1), None, None);
             row(&c, 1, 3, day * d + 2_000, 1, 0, 500, Some(cycles), None, None);
         }
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(5), &[]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(5), &[]).unwrap();
         let p = &r.packs[0];
         assert_eq!(p.days.iter().map(|x| x.cycles.unwrap()).collect::<Vec<_>>(), vec![100, 101, 102, 1, 2]);
         assert_eq!(p.cycle_resets, 1);
@@ -698,7 +730,7 @@ mod tests {
         // compacted minutes are never matched
         row(&c, 1, 0, 6 * 3_600_000, 6, -30_000, 500, None, None, None);
         row(&c, 1, 1, 6 * 3_600_000, 6, -20_000, 500, None, None, None);
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
         let d = &r.pairs[0].days[0];
         assert_eq!((d.samples, d.equalizing, d.minutes), (240, 0, 40));
         assert!((d.share.unwrap() - 60.0).abs() < 1e-9);
@@ -714,7 +746,7 @@ mod tests {
             row(&c, 1, 0, t, 1, -30_000, 700, None, None, None);
             row(&c, 1, 1, t + 1_000, 1, -20_000, 600, None, None, None);
         }
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
         let d = &r.pairs[0].days[0];
         // the measured split stays the finding; the states of charge are counted as a possible explanation
         assert_eq!((d.samples, d.equalizing, d.marked), (240, 240, true));
@@ -725,7 +757,7 @@ mod tests {
             row(&c, 1, 0, t, 1, 30_000, 700, None, None, None);
             row(&c, 1, 1, t + 1_000, 1, 20_000, 600, None, None, None);
         }
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(1), &[Pair { plus: 0, minus: 1 }]).unwrap();
         assert_eq!((r.pairs[0].days[0].equalizing, r.pairs[0].days[0].marked), (0, true));
     }
 
@@ -736,7 +768,7 @@ mod tests {
         raw(&c, 1, 0, 3 * DAY_MS + 1_000, 0, 99);
         raw(&c, 2, 0, DAY_MS + 2_000, 0, 77);
         raw(&c, 2, 5, DAY_MS + 2_000, 0, 77);
-        let db = crate::history::reader(&path).unwrap();
+        let db = crate::fixture::reader(&path).unwrap();
         let days: Vec<i64> = (1..=2).map(|d| d * DAY_MS).collect();
         let r = report(&db, "a", &days, &[]).unwrap();
         assert_eq!(r.packs.len(), 1);
@@ -759,10 +791,29 @@ mod tests {
         row(&c, 1, 0, 10 * MINUTE_MS, 6, 0, 500, None, Some((5, 5)), Some((0, 0)));
         c.execute("UPDATE pack SET balancing = 8, bal_rows = 2, bal_n = 6 WHERE t = ?1", [10 * MINUTE_MS]).unwrap();
         raw(&c, 1, 0, DAY_MS + 1_000, 0, 5);
-        let r = report(&crate::history::reader(&path).unwrap(), "a", &utc_days(2), &[]).unwrap();
+        let r = report(&crate::fixture::reader(&path).unwrap(), "a", &utc_days(2), &[]).unwrap();
         let d = &r.packs[0].days;
         assert_eq!((d[0].bal_mask, d[0].bal_rows, d[0].bal_n), (Some(0b1101), Some(4), Some(9)));
         assert_eq!((d[1].bal_mask, d[1].bal_rows, d[1].bal_n), (None, None, None), "no status: unknown, not 0");
+    }
+
+    #[test]
+    fn a_pack_filter_and_the_separate_cycle_points_agree_with_the_full_report() {
+        let (path, c) = db("filter");
+        for d in 0..9 {
+            for pack in [1u8, 2] {
+                row(&c, 1, pack, d * DAY_MS + 1_000, 1, 0, 500, Some(10 + d * pack as i64), Some((5, 5)), Some((0, 0)));
+            }
+        }
+        let rd = crate::fixture::reader(&path).unwrap();
+        let full = report(&rd, "a", &utc_days(9), &[]).unwrap();
+        let only = report_packs(&rd, "a", &utc_days(9), &[], Some(&[2])).unwrap();
+        assert_eq!(only.packs.len(), 1);
+        assert_eq!(only.packs[0].days, full.packs[1].days);
+        let points = cycle_points(&rd, "a", 2, &utc_days(9)).unwrap();
+        assert_eq!(points.len(), 9);
+        assert_eq!(cycle_rate(&points).rate, full.packs[1].cycles_per_30d);
+        assert!(full.packs[1].cycles_per_30d.is_some());
     }
 
     #[test]

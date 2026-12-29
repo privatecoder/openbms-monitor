@@ -1,0 +1,24 @@
+[package]
+name = "openbms-read"
+description = "Read-only access to the OpenBMS Monitor data folder and the MCP server on top of it (no GUI, transport or writer)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Allowed direct dependencies only (checked by tests/deps.rs): no tauri, transport, flash, MQTT, HTTP or serial crates.
+[dependencies]
+rusqlite = { version = "0.40", features = ["bundled", "hooks", "functions", "limits"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+openbms-proto = { path = "../openbms-proto" }
+rmcp = { version = "~3.17", default-features = false, features = ["server", "macros", "transport-io"] }
+tokio = { version = "1", features = ["rt", "io-std", "macros", "net", "time", "sync"] }
+dirs = "7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+# --data-dir and the fixture builder, for tests only; never in a release build
+test-harness = []

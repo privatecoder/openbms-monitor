@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use openbms_read::query::{balancer, cell_analysis, health};
 mod feed;
 mod mqtt_source;
-mod balancer;
 mod bench;
 mod marker;
 mod bank;
@@ -17,13 +17,11 @@ mod bundle;
 mod capture;
 mod ccl;
 mod full_detect;
-mod cell_analysis;
 mod control;
 mod diagnosis;
 mod installation_bundle;
 mod firmware;
 mod flash_check;
-mod health;
 mod history;
 mod installations;
 mod maint;
@@ -1118,7 +1116,7 @@ async fn history_series(
     max_points: usize,
 ) -> Result<history::Series, String> {
     let path = history_path(&state)?;
-    tauri::async_runtime::spawn_blocking(move || history::series(&history::reader(&path)?, &site, from, to, &packs, cells_pack, max_points))
+    tauri::async_runtime::spawn_blocking(move || history::series(&history::reader(&path)?, &site, from, to, &packs, cells_pack, max_points, true))
         .await
         .map_err(|e| e.to_string())?
 }

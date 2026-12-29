@@ -1999,6 +1999,24 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_crate_knows_this_layout() {
+        assert_eq!(openbms_read::schema::MAINT_USER_VERSION, MIGRATIONS.len() as i64);
+    }
+
+    /// Every table of the reader crate's fixture exists here with the same columns, so its tests read the real layout.
+    #[test]
+    fn the_reader_fixture_matches_the_writer() {
+        let path = temp("fixture-layout");
+        drop(Store::open(&path).unwrap());
+        let fx = temp("fixture-layout-reader");
+        drop(openbms_read::fixture::maintenance(&fx));
+        let (real, ours) = (crate::migrate::layout_of(&path), crate::migrate::layout_of(&fx));
+        for (table, cols) in &ours {
+            assert_eq!(real.get(table), Some(cols), "table {table}");
+        }
+    }
+
+    #[test]
     fn recovery_retires_all_ambiguous_image_evidence_atomically() {
         let s = Store::open(&temp("recovery-evidence")).unwrap();
         let serial = "SYN-SHARED";

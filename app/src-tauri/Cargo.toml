@@ -20,6 +20,7 @@ tauri-plugin-dialog = "2.8"
 openbms-proto = { path = "../../crates/openbms-proto" }
 openbms-flash = { path = "../../crates/openbms-flash" }
 openbms-transport = { path = "../../crates/openbms-transport" }
+openbms-read = { path = "../../crates/openbms-read" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 # local time in the frame capture export
@@ -31,6 +32,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # Home Assistant (MQTT) source: the add-on's OpenBMS feed; TLS with the platform's certificate store
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 rustls-platform-verifier = "0.7"
+
+[dev-dependencies]
+openbms-read = { path = "../../crates/openbms-read", features = ["test-harness"] }
 
 [target.'cfg(unix)'.dependencies]
 # free disk space before a migration copies a database
