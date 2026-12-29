@@ -177,7 +177,7 @@ pub(crate) fn setting_of(v: &SettingIn) -> Result<Setting, String> {
 
 /// An error JSON of the setting (`uart1.fd-*` in the UI), with what a read after the attempt found (`now`) and the
 /// conditions that failed.
-fn refusal(error: &str, now: Option<&Policy>, violations: &[Violation]) -> String {
+pub(crate) fn refusal(error: &str, now: Option<&Policy>, violations: &[Violation]) -> String {
     serde_json::json!({ "kind": "uart1", "error": error, "now": now, "violations": violations }).to_string()
 }
 
