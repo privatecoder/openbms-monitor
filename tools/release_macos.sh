@@ -29,16 +29,29 @@ fail() { echo "$*" >&2; exit 1; }
 inputs="app crates data help tools Cargo.toml Cargo.lock"
 # nothing changed, staged or untracked among the build inputs: the signed app is exactly the commit
 clean() {
+  local changes
   git diff --quiet && git diff --cached --quiet || fail "uncommitted or staged changes in tracked files"
   # shellcheck disable=SC2086
-  [ -z "$(git status --porcelain --untracked-files=all -- $inputs)" ] || fail "untracked files among the build inputs"
+  changes="$(git status --porcelain --untracked-files=all -- $inputs)" || fail "cannot check build inputs"
+  [ -z "$changes" ] || fail "untracked files among the build inputs"
 }
 # the remote tag's commit, "" when absent; a failed lookup stops (it never counts as absent)
 remote_tag() {
-  local out rc=0
-  out="$(git ls-remote --exit-code origin "refs/tags/$tag" 2>/dev/null)" || rc=$?
-  case $rc in 0) cut -f1 <<<"$out" ;; 2) ;; *) fail "cannot reach origin" ;; esac
+  local out rc=0 ref="refs/tags/$tag"
+  out="$(git ls-remote --exit-code origin "$ref" "$ref^{}" 2>/dev/null)" || rc=$?
+  case $rc in
+    0) awk -v ref="$ref" '$2 == ref { direct = $1 } $2 == ref "^{}" { peeled = $1 }
+         END { if (!direct && !peeled) exit 1; print (peeled ? peeled : direct) }' <<<"$out" ;;
+    2) ;;
+    *) fail "cannot reach origin" ;;
+  esac
 }
+# Recompute the complete list so a missing digest or a renamed file also fails comparison.
+kept_record() (
+  cd "$keep" || exit 1
+  printf '%s\n' "$head"
+  shasum -a 256 ./*.dmg "$archive" "$archive.sig"
+)
 
 [ "$(uname -s)-$(uname -m)" = "Darwin-arm64" ] || fail "needs macOS on Apple silicon"
 # the bundle takes its version from tauri.conf.json, the notes from package.json, the crates from Cargo.toml
@@ -57,6 +70,7 @@ archive="OpenBMS Monitor_aarch64.app.tar.gz"
 
 if [ "$resume" = "--resume" ]; then
   [ "$remote" = "$head" ] || fail "remote tag $tag is not HEAD"
+  [ -s "$keep/verified.sha256" ] || fail "no verified build record in $keep"
   [ -f "$keep/$archive" ] && [ -s "$keep/$archive.sig" ] && ls "$keep"/*.dmg > /dev/null 2>&1 || fail "no signed files kept in $keep"
 else
   [ -z "$resume" ] || fail "unknown option $resume"
@@ -86,6 +100,8 @@ else
   # the same checks again right before tagging: nothing may have changed or been staged during the build
   [ "$(git rev-parse HEAD)" = "$head" ] || fail "HEAD moved during the build"
   clean
+  kept_record > "$keep/verified.tmp"
+  mv "$keep/verified.tmp" "$keep/verified.sha256"
   [ -n "$local_tag" ] || git tag "$tag" "$head"
   # one atomic push: either main and the tag arrive, or neither
   git push --atomic origin main "refs/tags/$tag"
@@ -106,6 +122,8 @@ up() { # local file, published name
     gh release upload "$tag" "$1"
   fi
 }
+[ "$(git rev-parse HEAD)" = "$head" ] || fail "HEAD moved before upload"
+kept_record | cmp -s - "$keep/verified.sha256" || fail "kept files or commit differ from the verified build in $keep"
 dmg="$(ls "$keep"/*.dmg)"
 up "$dmg" "$(basename "$dmg" | tr ' ' .)"
 # the archive before its signature: latest.json waits for the signature, so the archive is complete by then

@@ -7,7 +7,8 @@ cd "$(dirname "$0")/.."
 python3 tools/gen_help.py
 git diff --exit-code -- help app/src/generated
 # as in CI: a generated file that is new but untracked would be bundled locally and missing elsewhere
-[ -z "$(git status --porcelain --untracked-files=all -- help app/src/generated)" ] || { echo "untracked generated files" >&2; exit 1; }
+changes="$(git status --porcelain --untracked-files=all -- help app/src/generated)" || { echo "cannot check generated files" >&2; exit 1; }
+[ -z "$changes" ] || { echo "untracked generated files" >&2; exit 1; }
 python3 -m unittest discover -s tools
 (cd app && npx tsc --noEmit -p . && npx tsc --noEmit -p e2e && npm test && npm run build && sh ../tools/check_sim_bundle.sh)
 cargo test --workspace

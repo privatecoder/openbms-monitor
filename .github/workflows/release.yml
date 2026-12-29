@@ -39,7 +39,9 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           gh release view "$tag" > /dev/null 2>&1 || gh release create "$tag" --prerelease --verify-tag --title "OpenBMS Monitor $tag" --notes-file notes.md
-          echo "id=$(gh release view "$tag" --json databaseId -q .databaseId)" >> "$GITHUB_OUTPUT"
+          id="$(gh release view "$tag" --json databaseId -q .databaseId)"
+          [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "invalid release ID for $tag" >&2; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
     needs: prepare
