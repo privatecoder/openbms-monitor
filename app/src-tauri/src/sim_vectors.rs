@@ -683,7 +683,9 @@ fn errors() -> Value {
         "bootloader_timeout": both(FlashError::NoBootloader(t)),
         "recovery_none": both(FlashError::NoBootloader(t.min(openbms_transport::timing::FLASH_ASCII))),
         "recovery_two": both(FlashError::Unexpected(openbms_flash::Unexpected::Traffic)),
-        "block_rejected": both(FlashError::Rejected),
+        // a block the bootloader rejects and an application that does not come back: wrapped as the backend does
+        "block_rejected": both(FlashError::Unexpected(openbms_flash::Unexpected::Uncertain { stage: openbms_flash::Stage::Block(30), error: Box::new(FlashError::Rejected) })),
+        "restart_timeout": both(FlashError::Unexpected(openbms_flash::Unexpected::Uncertain { stage: openbms_flash::Stage::Restart, error: Box::new(FlashError::Timeout { what: openbms_flash::Wait::Restart, after: openbms_flash::session::Options::default().post_timeout }) })),
         "reset_refused_rtn08": both(FlashError::ResetRefused(8)),
         "bus_busy": both(FlashError::BusBusy(42)),
         "no_answer": both(FlashError::NoAnswer(2)),

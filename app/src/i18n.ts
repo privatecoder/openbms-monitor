@@ -429,7 +429,9 @@ const resources = {
       fw: {
         // the flash crate's errors by their code (`firmware.rs` `flash_error`)
         err: {
-          io: "Ein-/Ausgabe: {{detail}}", transport: "Verbindung: {{detail}}", proto: "Protokollfehler ({{detail}})",
+          io: "Ein-/Ausgabe: {{detail}}.", transport: "Verbindung: {{detail}}.", proto: "Protokollfehler ({{detail}}).",
+          what: { ascii: "auf den Befehl 0x{{cmd}}", bootloader: "vom Bootloader", restart: "der neu gestarteten Anwendung" },
+          withLog: "{{main}} Das Flash-Protokoll ist unvollständig ({{log}}).",
           image: {
             "odd-hex": "Image: Zeile {{line}} hat eine ungerade Zahl Hex-Ziffern.", "not-hex": "Image: Zeile {{line}} ist kein Hex.",
             "no-colon": "Image: Zeile {{line}} beginnt nicht mit „:“ (keine .ehex-Datei?).", length: "Image: In Zeile {{line}} passt die Länge nicht zur Byte-Anzahl.",
@@ -448,11 +450,12 @@ const resources = {
           "no-bootloader": "Der Bootloader hat nicht innerhalb von {{ms}} ms geantwortet.",
           "reset-refused": "Das Pack hat den Neustart abgelehnt (RTN {{rtn}}, z. B. SOC nicht sicherbar). Nichts geflasht; der Neustart wird nicht wiederholt.",
           "packet-size": "Der Bootloader meldet Paketgröße {{size}}; unterstützt ist nur 256.",
-          rejected: "Der Bootloader hat den Rahmen abgelehnt (R F N).", timeout: "Keine Antwort auf {{what}} innerhalb von {{ms}} ms.",
+          rejected: "Der Bootloader hat den Rahmen abgelehnt (R F N).", timeout: "Keine Antwort {{whatText}} innerhalb von {{ms}} ms.",
           address: "Adresse {{address}} ist kein einzelnes Pack (0–15).", cancelled: "Abgebrochen.",
           unexpected: {
             answer: "Unerwartete Antwort des Bootloaders ({{cid}}).", "packet-size": "Unerwartete Antwort des Bootloaders: R F L ohne Paketgröße.",
             uncertain: "{{stageText}}: {{innerText}} Die Platine ist eventuell im Update-Modus; keinen Block blind wiederholen.",
+            uncertainAfter: "{{stageText}}: {{innerText}} Die Übertragung ist abgeschlossen; in der Nachkontrolle lesen, ob das Pack mit der neuen Firmware antwortet.",
             "bytes-before": "{{bytes}} Byte vor der Antwort des Bootloaders: mehr als eine Platine am Anschluss?",
             traffic: "Daten ohne Antwort eines Bootloaders: mehr als eine Platine oder Verkehr auf der Leitung?",
             "not-boot": "{{cid}} ist keine Antwort des Bootloaders.",
@@ -2029,7 +2032,9 @@ const resources = {
       },
       fw: {
         err: {
-          io: "I/O: {{detail}}", transport: "Connection: {{detail}}", proto: "Protocol error ({{detail}})",
+          io: "I/O: {{detail}}.", transport: "Connection: {{detail}}.", proto: "Protocol error ({{detail}}).",
+          what: { ascii: "to command 0x{{cmd}}", bootloader: "from the bootloader", restart: "from the restarted application" },
+          withLog: "{{main}} The flash log is incomplete ({{log}}).",
           image: {
             "odd-hex": "Image: line {{line}} has an odd number of hex digits.", "not-hex": "Image: line {{line}} is not hex.",
             "no-colon": "Image: line {{line}} does not start with “:” (no .ehex file?).", length: "Image: in line {{line}} the length does not match the byte count.",
@@ -2048,11 +2053,12 @@ const resources = {
           "no-bootloader": "The bootloader did not answer within {{ms}} ms.",
           "reset-refused": "The pack refused the restart (RTN {{rtn}}, e.g. the SOC could not be saved). Nothing flashed; the restart is not repeated.",
           "packet-size": "The bootloader reports packet size {{size}}; only 256 is supported.",
-          rejected: "The bootloader rejected the frame (R F N).", timeout: "No answer to {{what}} within {{ms}} ms.",
+          rejected: "The bootloader rejected the frame (R F N).", timeout: "No answer {{whatText}} within {{ms}} ms.",
           address: "Address {{address}} is not a single pack (0–15).", cancelled: "Cancelled.",
           unexpected: {
             answer: "Unexpected bootloader answer ({{cid}}).", "packet-size": "Unexpected bootloader answer: R F L without a packet size.",
             uncertain: "{{stageText}}: {{innerText}} The board may be in update mode; do not retry a block blindly.",
+            uncertainAfter: "{{stageText}}: {{innerText}} The transfer is complete; read in the post-flash check whether the pack answers with the new firmware.",
             "bytes-before": "{{bytes}} bytes before the bootloader answer: more than one board on the port?",
             traffic: "Bytes without a bootloader answer: more than one board or traffic on the line?",
             "not-boot": "{{cid}} is no bootloader answer.",

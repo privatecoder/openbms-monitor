@@ -63,7 +63,7 @@ pub enum Error {
     #[error("unexpected bootloader answer: {0}")]
     Unexpected(Unexpected),
     #[error("no answer to {what} within {after:?}")]
-    Timeout { what: String, after: Duration },
+    Timeout { what: Wait, after: Duration },
     #[error("address {0} is not a single pack (0..=15)")]
     Address(u8),
     #[error("cancelled")]
@@ -160,6 +160,26 @@ pub enum ImageError {
     NotEhex,
 }
 
+/// What a timeout waited for (Display: the English subject for logs and the CLI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// the answer to an ASCII command (its CID2)
+    Ascii(u8),
+    Bootloader,
+    /// the application after the image was started
+    Restart,
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Wait::Ascii(c) => write!(f, "ASCII 0x{c:02X}"),
+            Wait::Bootloader => write!(f, "bootloader"),
+            Wait::Restart => write!(f, "application restart"),
+        }
+    }
+}
+
 /// The step of a flash after which the board may be left in update mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -249,10 +269,15 @@ impl Error {
             Error::PacketSize(n) => one("packet-size", "size", n.to_string()),
             Error::Rejected => none("rejected"),
             Error::Unexpected(u) => u.code(),
-            Error::Timeout { what, after } => (
-                "timeout".into(),
-                vec![("what", what.clone()), ("ms", after.as_millis().to_string())],
-            ),
+            Error::Timeout { what, after } => {
+                let mut p = match what {
+                    Wait::Ascii(c) => vec![("what", "ascii".to_string()), ("cmd", format!("{c:02X}"))],
+                    Wait::Bootloader => vec![("what", "bootloader".to_string())],
+                    Wait::Restart => vec![("what", "restart".to_string())],
+                };
+                p.push(("ms", after.as_millis().to_string()));
+                ("timeout".into(), p)
+            }
             Error::Address(a) => one("address", "address", a.to_string()),
             Error::Cancelled => none("cancelled"),
             Error::Refused(reason) => one("bus-refused", "reason", reason.clone()),
@@ -306,6 +331,10 @@ mod tests {
         assert_eq!(Error::NoAnswer(2).code(), ("no-answer".into(), vec![("pack", "02".into())]));
         let deep = Error::Unexpected(Unexpected::Uncertain { stage: Stage::Block(2), error: Box::new(Error::Rejected) });
         assert_eq!(deep.code(), ("unexpected.uncertain".into(), vec![("stage", "block".into()), ("block", "3".into()), ("inner", "rejected".into())]));
+        // a timeout's subject is a code too, the command of an ASCII wait as hex
+        let t = Error::Timeout { what: Wait::Ascii(0x47), after: Duration::from_millis(500) };
+        assert_eq!(t.code(), ("timeout".into(), vec![("what", "ascii".into()), ("cmd", "47".into()), ("ms", "500".into())]));
+        assert_eq!(Error::Timeout { what: Wait::Restart, after: Duration::from_secs(1) }.code().1[0], ("what", "restart".into()));
         // the English text stays for logs and the CLI
         assert!(deep.to_string().contains("W F D block 2"));
     }

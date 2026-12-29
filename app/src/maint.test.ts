@@ -287,6 +287,17 @@ describe("errors of the flash crate", () => {
     // a step that may leave the board in update mode names the step and the error inside it
     expect(errorText('{"kind":"flash","code":"unexpected.uncertain","stage":"block","block":"3","inner":"rejected"}', de))
       .toBe("Block 3 (W F D): Der Bootloader hat den Rahmen abgelehnt (R F N). Die Platine ist eventuell im Update-Modus; keinen Block blind wiederholen.");
+    // a timeout names its subject in words; after the transfer the ending fits the step (no „Block wiederholen“)
+    expect(errorText('{"kind":"flash","code":"unexpected.uncertain","stage":"restart","inner":"timeout","what":"restart","ms":"20000"}', de))
+      .toBe("Neustart der Anwendung: Keine Antwort der neu gestarteten Anwendung innerhalb von 20000 ms. Die Übertragung ist abgeschlossen; in der Nachkontrolle lesen, ob das Pack mit der neuen Firmware antwortet.");
+    expect(errorText('{"kind":"flash","code":"timeout","what":"ascii","cmd":"47","ms":"500"}', de)).toBe("Keine Antwort auf den Befehl 0x47 innerhalb von 500 ms.");
+    // the log could not be written either: both said, the step and its cause kept
+    expect(errorText('{"kind":"flash","code":"unexpected.uncertain","stage":"block","block":"2","inner":"rejected","log":"disk full"}', de))
+      .toBe("Block 2 (W F D): Der Bootloader hat den Rahmen abgelehnt (R F N). Die Platine ist eventuell im Update-Modus; keinen Block blind wiederholen. Das Flash-Protokoll ist unvollständig (disk full).");
+    // a release timeout says the marker state in words
+    expect(errorText({ kind: "timeout", marker: "off", slaves: 2 }, de)).toBe("Der Master hat den neuen Zustand nicht rechtzeitig gemeldet (zuletzt Marker gelöscht, 2 Slaves).");
+    // no English in any German flash text, whatever the code
+    for (const s of ['{"kind":"flash","code":"io","detail":"x"}', '{"kind":"flash","code":"timeout","what":"bootloader","ms":"1"}']) expect(errorText(s, de)).not.toMatch(/bootloader\b|application/);
     // the bus rule's refusal stays its own
     expect(errorKey(`{"kind":"bus-refused","reason":"bus-polled"}`).key).toBe("wiring.refused.bus-polled");
   });
