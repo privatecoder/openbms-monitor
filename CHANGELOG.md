@@ -124,6 +124,13 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Diagnosis calls a pack „inconspicuous“ only after a measurement with another pack to compare with.
 - Connection errors in the sidebar are shown in full.
 - Wording fixes: latent maintenance marker banner, „1 pack“ instead of „1 packs“.
+- „Release master“ is locked in the banner too while a flash series of that installation is confirmed or running, and the backend refuses it then.
+- The pack bus panel accepts only a whole DIP slave count 0–15 for a release, like the banner.
+- With a halted master the dashboard labels the totals as the master's own pack instead of the whole bank.
+- Flash timeouts and failures after the transfer are worded in the UI's language with an ending that fits the step; a failed flash log is named.
+- The post-flash check shows only what the latest read saw, and a port that could not be opened is not reported as a silent pack.
+- Parameter differences after a flash use the UI's number format; the master's address is shown as 00 everywhere.
+- After flashing a single pack the post-flash check only asks to connect again.
 
 ## 0.4.6-beta — 2026-11-28
 
