@@ -111,8 +111,15 @@ pub async fn set_ai_access(app: AppHandle, state: State<'_, AppState>, policy: P
     let dir = data_dir(&app).map_err(maint::store_err)?;
     let existing: Vec<String> = maint::with_store(&state, |s| s.installations())?.into_iter().map(|i| i.id).collect();
     write(&dir, &normalized(policy, &existing)).map_err(maint::store_err)?;
-    // LIVE_HOOK
+    policy_changed(&app);
     view(&app, &state)
+}
+
+/// The live endpoint serves while access is on; called at start and after every policy change.
+pub fn policy_changed(app: &AppHandle) {
+    let Ok(data) = data_dir(app) else { return };
+    let on = current(&data).enabled;
+    crate::ai_live::serve_while(on, app.state::<AppState>().ai_live.clone(), data);
 }
 
 /// The check: run this executable with `--mcp --check` (real MCP framing to itself) and hand over its codes.

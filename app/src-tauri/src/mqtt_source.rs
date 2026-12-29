@@ -743,12 +743,16 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             if let Ok(mut rec) = state.history.lock() {
                 rec.pack(record_t, ui.address, &record);
             }
+            crate::ai_live_label(state, *gen);
+            state.ai_live.pack(*gen, "mqtt", crate::bank::live_verdict(state, *gen), ui.address, ui.telemetry.as_ref(), ui.status.as_ref(), ui.sent_at, std::time::Instant::now());
             let _ = app.emit("pack", ui);
         }
         Effect::System { ui, t } => {
             if let (Ok(mut rec), Ok(v)) = (state.history.lock(), serde_json::to_value(&ui)) {
                 rec.system(t, &v);
             }
+            crate::ai_live_label(state, *gen);
+            state.ai_live.system(*gen, "mqtt", crate::bank::live_verdict(state, *gen), ui.values.as_ref(), std::time::Instant::now());
             let _ = app.emit("system", ui);
         }
         Effect::Feed(v) => {

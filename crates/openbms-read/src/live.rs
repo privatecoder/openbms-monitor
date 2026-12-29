@@ -114,6 +114,8 @@ pub struct Generation {
     pub token: u64,
     pub link: u64,
     pub installation: Option<String>,
+    /// its label number (`Installation <n>`), set by the producer from the store
+    pub label: Option<usize>,
     /// rs485 / can / mqtt; None until the first answer says
     pub source_kind: Option<&'static str>,
     pub bank: Bank,
@@ -124,7 +126,7 @@ pub struct Generation {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
     }
 }
 
@@ -151,10 +153,9 @@ fn system_values(s: &SystemValues) -> Value {
         "cell_max_v": f(s.highest_cell_voltage, 3), "cell_min_v": f(s.lowest_cell_voltage, 3), "temp_max_c": f(s.highest_cell_temperature, 1), "temp_min_c": f(s.lowest_cell_temperature, 1) })
 }
 
-/// The snapshot as the endpoint sends it: sanitized and scoped. `label` gives an installation's label number (None:
-/// unknown). Under a restricted scope nothing is shown for „Nur ansehen“, an installation out of scope, or a bank that is
+/// The snapshot as the endpoint sends it: sanitized and scoped. Under a restricted scope nothing is shown for „Nur ansehen“, an installation out of scope, or a bank that is
 /// not confirmed or unverifiable.
-pub fn snapshot(g: &Generation, policy: &Policy, label: impl Fn(&str) -> Option<usize>, now: Instant) -> Value {
+pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     let mut head = json!({ "app_version": APP_VERSION, "protocol": PROTOCOL, "generation": g.token, "source_kind": g.source_kind.map(crate::sanitize::source_kind),
         "bank": g.bank.as_str(), "time_zone": out::time_zone() });
     let in_scope = match &g.installation {
@@ -167,15 +168,16 @@ pub fn snapshot(g: &Generation, policy: &Policy, label: impl Fn(&str) -> Option<
     }
     head["live"] = json!("ok");
     head["installation"] = json!(g.installation);
-    head["installation_label"] = json!(g.installation.as_deref().and_then(&label).map(crate::sanitize::installation_label));
+    head["installation_label"] = json!(g.installation.as_ref().and(g.label).map(crate::sanitize::installation_label));
     head["connected"] = json!(!g.roster.is_empty() || !g.packs.is_empty() || g.system.attempted.is_some());
     head["roster"] = json!(g.roster);
     let mut packs = vec![];
-    let mut all_fresh = !g.roster.is_empty();
+    // without a roster (a feed), every pack seen counts
+    let mut all_fresh = !g.roster.is_empty() || !g.packs.is_empty();
     for a in g.roster.iter().chain(g.packs.keys().filter(|k| !g.roster.contains(k))) {
         let p = g.packs.get(a).cloned().unwrap_or_default();
         let (tf, sf) = (p.telemetry.fresh(now, p.interval), p.status.fresh(now, p.interval));
-        if g.roster.contains(a) && !tf {
+        if (g.roster.is_empty() || g.roster.contains(a)) && !tf {
             all_fresh = false;
         }
         let answered = p.telemetry.received.is_some();
@@ -327,7 +329,7 @@ mod tests {
     }
 
     fn gen_with(inst: Option<&str>, bank: Bank) -> Generation {
-        Generation { token: 3, link: 7, installation: inst.map(str::to_string), source_kind: Some("rs485"), bank, roster: vec![1, 2], ..Default::default() }
+        Generation { token: 3, link: 7, installation: inst.map(str::to_string), label: Some(1), source_kind: Some("rs485"), bank, roster: vec![1, 2], ..Default::default() }
     }
 
     #[test]
@@ -338,7 +340,7 @@ mod tests {
         p.telemetry.attempt(now, Some(telemetry(5.0)));
         p.status.attempt(now, None);
         g.packs.insert(1, p);
-        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, |_| Some(1), now);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
         let packs = s["packs"].as_array().unwrap();
         assert_eq!(packs[0]["telemetry_fresh"], true);
         assert_eq!(packs[0]["alarm_coverage"], "unknown");
@@ -358,8 +360,8 @@ mod tests {
         p.interval = Some(Duration::from_secs(2));
         g.packs.insert(1, p);
         let policy = Policy { enabled: true, ..Policy::default() };
-        assert_eq!(snapshot(&g, &policy, |_| None, then)["packs"][0]["telemetry_fresh"], true);
-        assert_eq!(snapshot(&g, &policy, |_| None, then + Duration::from_secs(6))["packs"][0]["telemetry_fresh"], false, "5 s minimum, 2 × 2 s");
+        assert_eq!(snapshot(&g, &policy, then)["packs"][0]["telemetry_fresh"], true);
+        assert_eq!(snapshot(&g, &policy, then + Duration::from_secs(6))["packs"][0]["telemetry_fresh"], false, "5 s minimum, 2 × 2 s");
     }
 
     #[test]
@@ -367,13 +369,13 @@ mod tests {
         let now = Instant::now();
         let only_a = Policy { enabled: true, scope: Scope::Only { installations: ["a".to_string()].into() }, ..Policy::default() };
         let all = Policy { enabled: true, ..Policy::default() };
-        assert_eq!(snapshot(&gen_with(None, Bank::Unconfirmed), &all, |_| None, now)["live"], "ok", "Nur ansehen under the full scope");
-        assert_eq!(snapshot(&gen_with(None, Bank::Unconfirmed), &only_a, |_| None, now)["live"], "out_of_scope");
-        assert_eq!(snapshot(&gen_with(Some("b"), Bank::Confirmed), &only_a, |_| None, now)["live"], "out_of_scope");
-        assert_eq!(snapshot(&gen_with(Some("a"), Bank::Foreign), &only_a, |_| None, now)["live"], "out_of_scope");
-        assert_eq!(snapshot(&gen_with(Some("a"), Bank::Unconfirmed), &only_a, |_| None, now)["live"], "out_of_scope");
-        assert_eq!(snapshot(&gen_with(Some("a"), Bank::Unverifiable), &only_a, |_| None, now)["live"], "ok");
-        let hidden = snapshot(&gen_with(Some("b"), Bank::Confirmed), &only_a, |_| None, now);
+        assert_eq!(snapshot(&gen_with(None, Bank::Unconfirmed), &all, now)["live"], "ok", "Nur ansehen under the full scope");
+        assert_eq!(snapshot(&gen_with(None, Bank::Unconfirmed), &only_a, now)["live"], "out_of_scope");
+        assert_eq!(snapshot(&gen_with(Some("b"), Bank::Confirmed), &only_a, now)["live"], "out_of_scope");
+        assert_eq!(snapshot(&gen_with(Some("a"), Bank::Foreign), &only_a, now)["live"], "out_of_scope");
+        assert_eq!(snapshot(&gen_with(Some("a"), Bank::Unconfirmed), &only_a, now)["live"], "out_of_scope");
+        assert_eq!(snapshot(&gen_with(Some("a"), Bank::Unverifiable), &only_a, now)["live"], "ok");
+        let hidden = snapshot(&gen_with(Some("b"), Bank::Confirmed), &only_a, now);
         assert!(hidden.get("packs").is_none() && hidden.get("installation").is_none());
     }
 
@@ -387,7 +389,7 @@ mod tests {
         // the source's clock is an hour behind: the age stays the local receipt's
         p.source_time = Some(chrono::Utc::now().timestamp_millis() - 3_600_000);
         g.packs.insert(1, p);
-        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, |_| None, now);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
         assert_eq!(s["packs"][0]["telemetry_age_s"], 0);
         assert!(s["packs"][0]["source_time"].is_string());
     }

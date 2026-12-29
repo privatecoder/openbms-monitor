@@ -16,6 +16,40 @@ fn metadata() -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// A regression aid beside the dependency rule: stdout is the protocol channel (only `--check` prints its report), and
+/// stderr gets codes only (`mcp::report` and the fixed lines in `mcp/mod.rs`).
+#[test]
+fn nothing_prints_outside_the_protocol_and_the_code_lines() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = vec![];
+    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    for f in files {
+        let name = f.to_string_lossy().replace('\\', "/");
+        let src = std::fs::read_to_string(&f).unwrap();
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let count = |w: &str| code.matches(w).count();
+        let prints = count(concat!("println", "!(")) - count(concat!("eprintln", "!(")) + count(concat!("print", "!(")) - count(concat!("eprint", "!("));
+        let eprints = code.matches(concat!("eprintln", "!(")).count();
+        if name.ends_with("mcp/check.rs") {
+            assert_eq!(prints, 1, "{name}: the one report");
+        } else {
+            assert_eq!(prints, 0, "{name} prints to stdout");
+        }
+        if !name.ends_with("mcp/mod.rs") {
+            assert_eq!(eprints, 0, "{name} prints to stderr");
+        }
+    }
+}
+
 #[test]
 fn direct_dependencies_are_on_the_allow_list() {
     let m = metadata();

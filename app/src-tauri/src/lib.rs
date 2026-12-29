@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use openbms_read::query::{balancer, cell_analysis, health};
 mod ai_access;
+mod ai_live;
 mod feed;
 mod mqtt_source;
 mod bench;
@@ -113,6 +114,8 @@ struct AppState {
     /// Notifications from the poll answers (`notify.rs`) and their wording from the UI.
     notify: Mutex<notify::Notifier>,
     notify_texts: Mutex<notify::Texts>,
+    /// The live values the MCP server may copy (`ai_live.rs`), written where `pack` and `system` are emitted.
+    ai_live: Arc<ai_live::Cache>,
 }
 
 /// The installation a connection belongs to. `gen` counts connects and disconnects: an answer that arrives after one is
@@ -132,6 +135,17 @@ pub(crate) fn new_link(state: &AppState, installation: Option<String>) {
     if let Ok(mut l) = state.link.lock() {
         l.gen += 1;
         l.installation = installation;
+        // the live values of the link before are gone, also for the MCP server
+        state.ai_live.begin(l.gen, l.installation.clone(), None);
+    }
+}
+
+/// The live cache's writes of link `gen` (`ai_live.rs`), with the installation's label looked up once per link.
+pub(crate) fn ai_live_label(state: &AppState, gen: u64) {
+    if let Some(inst) = state.ai_live.needs_label(gen) {
+        // the label number: creation order, as the reader numbers them
+        let label = maint::with_store(state, |s| s.installations()).ok().and_then(|all| all.iter().position(|i| i.id == inst)).map(|i| i + 1);
+        state.ai_live.begin_label(gen, label);
     }
 }
 
@@ -733,7 +747,10 @@ async fn system_once(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
     if link_now(&state).gen != before.gen {
         return Err("the connection changed".into());
     }
-    let _ = app.emit("system", SystemUpdate { values: r.as_ref().ok().cloned(), error: r.err() });
+    let update = SystemUpdate { values: r.as_ref().ok().cloned(), error: r.err() };
+    ai_live_label(&state, before.gen);
+    state.ai_live.system(before.gen, "can", bank::live_verdict(&state, before.gen), update.values.as_ref(), std::time::Instant::now());
+    let _ = app.emit("system", update);
     if ok { Ok(()) } else { Err("no system values".into()) }
 }
 
@@ -883,6 +900,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
     let gen = step_link(link_now(&state), gen)?.gen;
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
     let running = register_poll(&state, gen)?;
+    state.ai_live.roster(gen, &addresses);
     std::thread::sleep(Duration::from_millis(50));
     let conn = state.conn.clone();
     let flashing = state.flashing.clone();
@@ -916,6 +934,8 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 if let (Ok(mut rec), Ok(v)) = (rec.lock(), serde_json::to_value(&update)) {
                     rec.system(history::now_ms(), &v);
                 }
+                ai_live_label(&state, gen);
+                state.ai_live.system(gen, "can", bank::live_verdict(&state, gen), update.values.as_ref(), std::time::Instant::now());
                 let _ = app.emit("system", update);
                 round += 1;
                 let inst = link_now(&state).installation.filter(|_| round >= master_at && control::pack_action(&ops, 0).is_none() && bank::can_master_unread(&state, gen));
@@ -1007,6 +1027,8 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 if let (Ok(mut rec), Ok(v)) = (rec.lock(), serde_json::to_value(&update)) {
                     rec.pack(history::now_ms(), address, &v);
                 }
+                ai_live_label(&state, gen);
+                state.ai_live.pack(gen, ai_live::kind_of(bus), bank::live_verdict(&state, gen), address, update.telemetry.as_ref(), update.status.as_ref(), None, std::time::Instant::now());
                 let _ = app.emit("pack", update);
             }
             turn = turn.wrapping_add(quiet_asked);
@@ -1382,6 +1404,8 @@ pub fn run() {
                 }
                 Err(e) => eprintln!("maintenance: {e}"),
             }
+            // the MCP server's live endpoint, while AI access is on
+            ai_access::policy_changed(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {

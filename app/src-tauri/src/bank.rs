@@ -417,6 +417,28 @@ pub(crate) fn foreign(state: &AppState, gen: u64) -> bool {
     state.bank.lock().map(|b| b.current(gen).is_some_and(|b| b.foreign())).unwrap_or(true)
 }
 
+/// What the live snapshot for the MCP server says about connection `gen`'s bank: on RS485-1/2 confirmed once the
+/// verdict records with a known pack and nothing is open, foreign while a pack of another installation is open; on the CAN
+/// socket and a feed (no BMS serial visible) unverifiable, foreign when the master's battery serial did not match.
+pub(crate) fn live_verdict(state: &AppState, gen: u64) -> openbms_read::live::Bank {
+    use openbms_read::live::Bank;
+    let Ok(b) = state.bank.lock() else { return Bank::Unconfirmed };
+    match b.current(gen) {
+        None => Bank::Unconfirmed,
+        Some(b) if b.pack_bus => {
+            if b.foreign() {
+                Bank::Foreign
+            } else if b.packs.values().any(|s| matches!(s, Seen::Unconfirmed(_))) || b.verdict() != Verdict::Record || !b.packs.values().any(|s| matches!(s, Seen::Known)) {
+                Bank::Unconfirmed
+            } else {
+                Bank::Confirmed
+            }
+        }
+        Some(b) if b.can_master == Some(false) => Bank::Foreign,
+        Some(_) => Bank::Unverifiable,
+    }
+}
+
 /// The pack at `address` is unconfirmed on connection `gen`.
 pub(crate) fn unconfirmed(state: &AppState, gen: u64, address: u8) -> bool {
     state.bank.lock().map(|b| b.current(gen).is_some_and(|b| matches!(b.packs.get(&address), Some(Seen::Unconfirmed(_))))).unwrap_or(true)

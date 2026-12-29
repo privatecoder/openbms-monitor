@@ -1,0 +1,379 @@
+//! Live values for the MCP server: the cache the poll thread and the MQTT worker write where they already emit `pack`
+//! and `system`, and the user-only local endpoint that hands out a sanitized, scoped copy (types and sanitizer from
+//! `openbms_read::live`). Design `docs/superpowers/specs/2026-12-29-mcp-server-design.md`, "Live values".
+//!
+//! The cache holds one `Generation` per link: every link change (`new_link`: connect, disconnect, MQTT take-over and
+//! boot, installation switch) and every new polling set replaces it. A write carries its producer's link generation and
+//! is applied only while that is still the cache's, checked under the write lock, so a late answer of an old link is
+//! dropped. The endpoint handler holds only the cache and the data folder (for the policy): it cannot cause a request,
+//! change polling or read anything else, and no identity read is ever made for it.
+
+use openbms_proto::{Status, SystemValues, Telemetry};
+use openbms_read::live::{Bank, Generation};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+#[derive(Default)]
+pub struct Cache {
+    gen: RwLock<Generation>,
+}
+
+impl Cache {
+    /// A copy of the generation (the endpoint's only access, under a short read lock).
+    pub fn copy(&self) -> Generation {
+        self.gen.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// A new link: everything before it is gone.
+    pub fn begin(&self, link: u64, installation: Option<String>, label: Option<usize>) {
+        if let Ok(mut g) = self.gen.write() {
+            *g = Generation { token: g.token + 1, link, installation, label, ..Default::default() };
+        }
+    }
+
+    /// The installation of link `link` while its label is not looked up yet.
+    pub fn needs_label(&self, link: u64) -> Option<String> {
+        let g = self.gen.read().ok()?;
+        (g.link == link && g.label.is_none()).then(|| g.installation.clone()).flatten()
+    }
+
+    /// The label number of link `link`'s installation, once known.
+    pub fn begin_label(&self, link: u64, label: Option<usize>) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link {
+                g.label = label;
+            }
+        }
+    }
+
+    /// A new polling set on the same link: the roster is seeded, so a silent pack shows as waiting.
+    pub fn roster(&self, link: u64, addresses: &[u8]) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link {
+                let (installation, label, kind, bank) = (g.installation.clone(), g.label, g.source_kind, g.bank);
+                *g = Generation { token: g.token + 1, link, installation, label, source_kind: kind, bank, roster: addresses.to_vec(), ..Default::default() };
+            }
+        }
+    }
+
+    /// A pack's answers of one poll (None: that read failed), from the link `link`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack(&self, link: u64, kind: &'static str, bank: Bank, address: u8, telemetry: Option<&Telemetry>, status: Option<&Status>, source_time: Option<i64>, at: Instant) {
+        let Ok(mut g) = self.gen.write() else { return };
+        if g.link != link || (!g.roster.is_empty() && !g.roster.contains(&address)) {
+            return;
+        }
+        g.source_kind = Some(kind);
+        g.bank = bank;
+        let p = g.packs.entry(address).or_default();
+        if telemetry.is_some() {
+            p.learn(at);
+        }
+        p.telemetry.attempt(at, telemetry.cloned());
+        p.status.attempt(at, status.cloned());
+        if source_time.is_some() {
+            p.source_time = source_time;
+        }
+    }
+
+    pub fn system(&self, link: u64, kind: &'static str, bank: Bank, values: Option<&SystemValues>, at: Instant) {
+        let Ok(mut g) = self.gen.write() else { return };
+        if g.link != link {
+            return;
+        }
+        g.source_kind = Some(kind);
+        g.bank = bank;
+        g.system.attempt(at, values.cloned());
+    }
+}
+
+/// The words a bus gives the source.
+pub fn kind_of(bus: openbms_transport::Bus) -> &'static str {
+    match bus {
+        openbms_transport::Bus::CanSocketBus => "can",
+        _ => "rs485",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// endpoint (macOS and other Unix: a socket in a private per-user folder)
+
+struct Running {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    dir: PathBuf,
+    #[cfg(unix)]
+    inode: u64,
+    // the owner lock, held while serving
+    _lock: std::fs::File,
+}
+
+static SERVER: Mutex<Option<Running>> = Mutex::new(None);
+const MAX_CLIENTS: usize = 4;
+const MAX_PER_SECOND: usize = 4;
+
+/// Serve while `on`, stop otherwise (`ai_access::policy_changed` decides from the policy file in `data`).
+pub fn serve_while(on: bool, cache: Arc<Cache>, data: PathBuf) {
+    let mut s = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    match (on, s.is_some()) {
+        (true, false) => match start(cache, data, openbms_read::live::endpoint_dir()) {
+            Ok(r) => *s = Some(r),
+            Err(e) => eprintln!("ai live: not serving ({e})"),
+        },
+        (false, true) => {
+            if let Some(r) = s.take() {
+                stop(r);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(unix)]
+fn start(cache: Arc<Cache>, data: PathBuf, dir: Option<PathBuf>) -> Result<Running, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = dir.ok_or("no endpoint folder")?;
+    if !dir.exists() {
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+    }
+    if !openbms_read::live::dir_ok(&dir) {
+        return Err("endpoint folder not private".into());
+    }
+    // one serving app at a time: an exclusive lock for the listener's lifetime
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(dir.join(openbms_read::live::LOCK)).map_err(|e| e.to_string())?;
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid open descriptor; LOCK_NB never blocks
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("another app serves".into());
+        }
+    }
+    let path = dir.join(openbms_read::live::SOCKET);
+    if path.exists() {
+        // a listener answers: another app serves; nothing answers: a stale socket of an earlier run
+        if UnixStream::connect(&path).is_ok() {
+            return Err("another app serves".into());
+        }
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    let inode = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?.ino();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    std::thread::spawn(move || accept_loop(listener, cache, data, flag));
+    Ok(Running { stop, dir, inode, _lock: lock })
+}
+
+#[cfg(not(unix))]
+fn start(_cache: Arc<Cache>, _data: PathBuf, _dir: Option<PathBuf>) -> Result<Running, String> {
+    // the Windows named pipe is not part of this delivery: live_state answers app_not_running there
+    Err("no live endpoint on this platform yet".into())
+}
+
+#[cfg(unix)]
+fn stop(r: Running) {
+    use std::os::unix::fs::MetadataExt;
+    r.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let path = r.dir.join(openbms_read::live::SOCKET);
+    // wake the accept loop, then remove only the socket this run created
+    let _ = std::os::unix::net::UnixStream::connect(&path);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.ino() == r.inode) {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(not(unix))]
+fn stop(_r: Running) {}
+
+#[cfg(unix)]
+fn accept_loop(listener: std::os::unix::net::UnixListener, cache: Arc<Cache>, data: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let active = Arc::new(AtomicUsize::new(0));
+    let recent: Arc<Mutex<std::collections::VecDeque<Instant>>> = Default::default();
+    for conn in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(conn) = conn else { continue };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (cache, data, active, recent) = (cache.clone(), data.clone(), active.clone(), recent.clone());
+        std::thread::spawn(move || {
+            let _ = handle(conn, &cache, &data, &recent);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
+
+/// One request: peer check, one line, the rate limit, then the snapshot (copied under the read lock, sanitized and
+/// serialized after releasing it).
+#[cfg(unix)]
+fn handle(mut conn: std::os::unix::net::UnixStream, cache: &Cache, data: &std::path::Path, recent: &Mutex<std::collections::VecDeque<Instant>>) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    if !openbms_read::live::peer_is_me(conn.as_raw_fd()) {
+        return Ok(());
+    }
+    conn.set_read_timeout(Some(Duration::from_secs(1)))?;
+    conn.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut buf = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    while buf.len() <= openbms_read::live::MAX_REQUEST {
+        if conn.read(&mut byte)? == 0 || byte[0] == b'\n' {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    if buf != openbms_read::live::REQUEST.as_bytes() {
+        return Ok(());
+    }
+    {
+        let mut r = recent.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while r.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1)) {
+            r.pop_front();
+        }
+        if r.len() >= MAX_PER_SECOND {
+            return Ok(());
+        }
+        r.push_back(now);
+    }
+    let body = response(cache, data);
+    conn.write_all(body.as_bytes())
+}
+
+/// The response for the policy now: an error word when access is off, else the snapshot.
+pub fn response(cache: &Cache, data: &std::path::Path) -> String {
+    let root = openbms_read::db::DataRoot::at(data);
+    match openbms_read::policy::load(root.as_ref()) {
+        Err(_) => "{\"error\":\"not_enabled\"}".to_string(),
+        Ok(p) => {
+            let g = cache.copy();
+            let body = openbms_read::live::snapshot(&g, &p, Instant::now()).to_string();
+            if body.len() > openbms_read::live::MAX_RESPONSE { "{\"error\":\"too_large\"}".to_string() } else { body }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openbms_read::policy::Policy;
+    use std::time::Duration;
+
+    fn telemetry(current: f64) -> Telemetry {
+        Telemetry {
+            address: 1,
+            cell_voltages: vec![3.30, 3.31],
+            cell_temperatures: vec![20.0],
+            ambient_temperature: 21.0,
+            power_temperature: 22.0,
+            current,
+            pack_voltage: 53.2,
+            remaining_capacity_ah: 100.0,
+            full_capacity_ah: 200.0,
+            soc: 50.0,
+            rated_capacity_ah: 200.0,
+            cycles: 10,
+            soh: 100.0,
+            port_voltage: 53.2,
+            current_offset_ma: None,
+            idle_current_ma: None,
+            energy_charged_kwh: None,
+            energy_discharged_kwh: None,
+        }
+    }
+
+    fn dir(name: &str, policy: &Policy) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("openbms-ai-live-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("ai-access.json"), policy.to_json()).unwrap();
+        d
+    }
+
+    /// A regression aid next to the type boundary: the endpoint side reaches nothing of the app's state, connection,
+    /// recorder or maintenance code.
+    #[test]
+    fn the_live_module_reaches_no_app_state() {
+        let src = include_str!("ai_live.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        for word in [concat!("App", "State"), concat!("crate::", "control"), concat!("crate::", "bms_memory"), concat!("crate::", "firmware"), concat!("crate::", "ccl"), concat!("crate::", "maint"), concat!("crate::", "history"), concat!("with_", "conn")] {
+            assert!(!code.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_late_answer_of_the_old_link_is_dropped() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), Some(1));
+        c.roster(1, &[1]);
+        c.begin(2, Some("b".into()), Some(2));
+        // the poll thread of link 1 still delivers bank A's answer
+        c.pack(1, "rs485", Bank::Confirmed, 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        let g = c.copy();
+        assert_eq!((g.link, g.installation.as_deref()), (2, Some("b")));
+        assert!(g.packs.is_empty());
+        // and an old polling set's pack outside the new roster too
+        c.roster(2, &[3]);
+        c.pack(2, "rs485", Bank::Confirmed, 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        assert!(c.copy().packs.is_empty());
+    }
+
+    #[test]
+    fn the_endpoint_answers_only_while_access_is_on_and_only_sanitized() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), Some(1));
+        c.roster(1, &[1, 2]);
+        c.pack(1, "rs485", Bank::Confirmed, 1, Some(&telemetry(5.0)), None, None, Instant::now());
+        let off = dir("off", &Policy::default());
+        assert_eq!(response(&c, &off), "{\"error\":\"not_enabled\"}");
+        let on = dir("on", &Policy { enabled: true, ..Policy::default() });
+        let v: serde_json::Value = serde_json::from_str(&response(&c, &on)).unwrap();
+        assert_eq!(v["installation_label"], "Installation 1");
+        assert_eq!(v["packs"][1]["state"], "waiting");
+        assert_eq!(v["packs"][0]["alarm_coverage"], "unknown", "the status read failed");
+        let only_b = dir("only-b", &Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["b".to_string()].into() }, ..Policy::default() });
+        let v: serde_json::Value = serde_json::from_str(&response(&c, &only_b)).unwrap();
+        assert_eq!(v["live"], "out_of_scope");
+        assert!(v.get("packs").is_none());
+    }
+
+    /// The endpoint never holds the cache lock while it writes: a stalled reader does not delay the poll thread.
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_reader_does_not_block_the_writer_and_a_request_changes_nothing() {
+        let data = dir("serve", &Policy { enabled: true, ..Policy::default() });
+        let ep = std::env::temp_dir().join(format!("oai-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ep);
+        let cache = Arc::new(Cache::default());
+        cache.begin(1, Some("a".into()), Some(1));
+        cache.roster(1, &[1]);
+        let r = start(cache.clone(), data.clone(), Some(ep.clone())).unwrap();
+        // a second start in the same folder does not serve
+        assert!(start(cache.clone(), data.clone(), Some(ep.clone())).is_err());
+        // a reader that connects and never sends
+        let stalled = std::os::unix::net::UnixStream::connect(ep.join("live.sock")).unwrap();
+        let t0 = Instant::now();
+        for i in 0..200 {
+            cache.pack(1, "rs485", Bank::Confirmed, 1, Some(&telemetry(i as f64)), None, None, Instant::now());
+        }
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        let before = cache.copy().token;
+        let v = openbms_read::live::fetch(Some(ep.clone()), &openbms_read::db::Deadline::after(Duration::from_secs(2))).unwrap();
+        assert_eq!(v["packs"][0]["values"]["current_a"], 199.0);
+        assert_eq!(cache.copy().token, before, "a snapshot request changes nothing");
+        drop(stalled);
+        stop(r);
+        assert!(!ep.join("live.sock").exists(), "its own socket removed on stop");
+        // a stale socket of a crashed run is replaced
+        let _stale = std::os::unix::net::UnixListener::bind(ep.join("live.sock")).map(drop);
+        let r = start(cache, data, Some(ep.clone())).unwrap();
+        stop(r);
+    }
+}
