@@ -288,6 +288,8 @@ export const ACCESS_HINTS = {
   "hs.hint": ["hard-stop"],
   "ccl.hint": ["read-ccl-step", "write-ccl-step"],
   "ccl.feedHint": ["write-ccl-step"],
+  "fd.hint": ["read-full-detect", "write-full-detect"],
+  "fdl.hint": ["read-soc-snapshot"],
   "maint.setup.controlHint": ["maint-start"],
   "fw.patch.update": ["flash"],
   "fw.soc.hint": ["read-soc-store"],

@@ -193,10 +193,34 @@ export type UiAction =
   | "ccl.recheck"
   /** the same section over the add-on's feed (MQTT): the add-on's reading of the master, shown read-only, while the
    *  feed's master reports capability bit 4 in its 64/03 (`offered`); no field, no save, no read */
-  | "ccl.feed";
+  | "ccl.feed"
+  /** Parameters, per pack: „EXT — Vollerkennung“, on a direct RS485 connection (either bus) where the chosen pack reports
+   *  capability bit 6 in its own 64/03 on this connection (`offered`); the preview shows it too */
+  | "fd.section"
+  /** the same place for a pack whose own capabilities are known (`available`) but lack bit 6: one short line instead */
+  | "fd.note"
+  /** RS485-1/2: the pack's 64/03 not answered on this link (`available`: its capabilities are known): ask again */
+  | "fd.recheck"
+  /** its read of the pack's setting */
+  | "fd.read"
+  /** its mode, threshold and spread controls: only with an installation */
+  | "fd.edit"
+  /** its own save: an installation, a confirmed read with the pack's serial (`available`, `target`), Group0 bit 0 not known
+   *  off on the CAN socket (`writeLocked`, before everything else that depends on the mode: the firmware checks it first, also
+   *  for OEM), a valid setting (`ready`); Monitor/Active (not `oem`) also no failed condition (`invalid`) and known fresh
+   *  limits (`unknownLimits`); a change (`same`) */
+  | "fd.save"
+  /** over the add-on's feed: a line that feed v1 carries neither the setting nor the snapshot, where the feed's identity of
+   *  the pack reports them (`offered`) */
+  | "fd.feed"
+  /** Pack view: the live diagnosis, where the pack's own 64/03 reports bit 5 (`offered`): values on a direct connection
+   *  (and in the preview), one read-only line over the feed */
+  | "fdl.panel"
+  /** its refresh (not over the feed) */
+  | "fdl.refresh";
 
 /** The writes of the Parameters view; one runs at a time. */
-export type WriteKind = "clock" | "can" | "cal" | "params" | "serial" | "name" | "ctl" | "marker" | "multi" | "hs" | "ccl";
+export type WriteKind = "clock" | "can" | "cal" | "params" | "serial" | "name" | "ctl" | "marker" | "multi" | "hs" | "ccl" | "fd";
 
 export interface UiFacts {
   /** the source of the open connection: "bus" (RS485), "mqtt" (the add-on's feed), null: none */
@@ -281,8 +305,14 @@ export interface UiFacts {
   answering?: boolean;
   /** the CCL step: the value typed equals the one read */
   same?: boolean;
-  /** the CCL step: the master's write release (Group0 bit 0) is known off */
+  /** the CCL step: the master's write release (Group0 bit 0) is known off; the full detection: the pack's */
   writeLocked?: boolean;
+  /** the full detection: the chosen mode is OEM (exempt from the limit checks, never from the write release) */
+  oem?: boolean;
+  /** the full detection: the client check found a failed firmware condition */
+  invalid?: boolean;
+  /** the full detection: the limits of a fresh read of this link are not known */
+  unknownLimits?: boolean;
 }
 
 export interface UiReason { key: string; params?: Record<string, unknown> }
@@ -594,6 +624,37 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       if (!f.chosen) return hide;
       if (f.busy) return lock("lock.busy");
       return f.held ? lock("lock.writeRunning") : show();
+    case "fd.section":
+      return (f.source === "bus" && (f.bus === "can" || f.bus === "pack") && f.connected && f.offered) || (f.demo && f.offered) ? show() : hide;
+    case "fd.note":
+      return (f.source === "bus" && f.connected) || f.demo ? (f.available && !f.offered ? show() : hide) : hide;
+    case "fd.recheck":
+      if (f.source !== "bus" || f.bus !== "pack" || !f.connected || f.demo || f.available) return hide;
+      return f.busy ? lock("lock.busy") : show();
+    case "fd.read":
+    case "fdl.refresh":
+      if (action === "fdl.refresh" && f.source === "mqtt") return hide;
+      if (f.busy) return lock("lock.busy");
+      return f.held ? lock("lock.writeRunning") : show();
+    case "fd.edit":
+      if (!f.chosen && !f.demo) return hide;
+      return f.busy ? lock("lock.busy") : show();
+    case "fd.save":
+      if (!f.chosen && !f.demo) return lock("lock.fdViewOnly");
+      if (f.busy) return lock("lock.busy");
+      if (f.held) return lock("lock.writeRunning");
+      if (!f.available) return lock("lock.fdUnread");
+      if (!f.target) return lock("lock.fdNoSerial");
+      if (f.writeLocked) return lock("lock.fdWriteLocked");
+      if (!f.ready) return lock("lock.fdBadValue");
+      if (!f.oem && f.invalid) return lock("lock.fdInvalid");
+      if (!f.oem && f.unknownLimits) return lock("lock.fdNoLimits");
+      return f.same ? lock("lock.fdSame") : show();
+    case "fd.feed":
+      return f.source === "mqtt" && f.offered && !f.demo ? show() : hide;
+    case "fdl.panel":
+      if (!f.offered) return hide;
+      return f.demo || (f.source === "bus" && f.connected) || f.source === "mqtt" ? show() : hide;
     case "ccl.save":
       if (!f.chosen) return lock("lock.cclViewOnly");
       if (f.busy) return lock("lock.busy");

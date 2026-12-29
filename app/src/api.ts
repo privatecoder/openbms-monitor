@@ -8,6 +8,7 @@ import { fromRaw, isSigned, toRaw, violations, type Wire } from "./paramWrite";
 import { noteUnchecked } from "./bank";
 import { setProfile } from "./profile";
 import { setSource } from "./source";
+import { demoFd } from "./demo/fullDetect";
 
 export type Bus = "pack" | "can";
 /** what answered at the other bus's baud rate (`pack_at_9600`: RS485-1/2 of firmware 16.04.06 `_9600`, not the CAN socket) */
@@ -458,6 +459,32 @@ export interface CclStep { down: number; up: number; min: number; max: number }
 export interface CclRead { step: CclStep; serial: string | null }
 /** A saved step: the separate read-back after the acknowledged set. */
 export interface CclSaved { step: CclStep; serial: string }
+/** The per-pack full detection (EMU1101-EXT Full 1.6.8, capability bit 6, 64/0A–0B): stored mode, threshold per cell (mV,
+ *  0 for OEM) and the extra cell-spread check (mV, 0 = off); `effective` is what the firmware applies (suspended: stored
+ *  Active, the live parameters do not fit). */
+export type FdMode = "oem" | "monitor" | "active";
+export type FdEffective = FdMode | "suspended";
+export interface FdSetting { mode: FdMode; threshold_mv: number; spread_mv: number }
+export interface FdPolicy { setting: FdSetting; effective: FdEffective }
+/** The live parameters the firmware checks, raw: P65 cells, P80 %, P2/P3/P4 mV, P14 cV. */
+export interface FdLimits { cells: number; p80: number; p2_mv: number; p3_mv: number; p4_mv: number; p14_cv: number }
+/** One failed firmware condition with the numbers it compared (`full_detect::Violation`). */
+export type FdViolation = { id: "cells"; n: number } | { id: "p80"; v: number } | { id: "not-below-p4"; mv: number; p4: number }
+  | { id: "not-above-p3"; mv: number; p3: number } | { id: "not-above-p2"; mv: number; p2: number }
+  | { id: "not-below-p14"; pack_cv: number; p14: number } | { id: "not-below-cvl"; pack_cv: number; cvl_dv: number };
+/** The identity a value was read under (the write checks the same build again). */
+export interface PackIdentity { version: string; build_id: string; read_caps: number; flags: number }
+/** A confirmed read of one pack's setting, with its String 2, fresh limits and Group0 of the same session. */
+export interface FdRead { address: number; gen: number; channel: Channel; identity: PackIdentity; policy: FdPolicy; serial: string | null;
+  limits: FdLimits | null; group0: number | null; violations: FdViolation[] }
+export interface FdSaved { address: number; gen: number; policy: FdPolicy; serial: string }
+/** Offsets 24–31 of a Full pack's snapshot, raw codes (`fullDetectLive.ts` names them). */
+export interface SocExt { high: number; low: number; extra_wait: number; candidate: number; blocker: number; mode: number }
+/** 0x64/09 (capability bit 5): live values of the full detection, not an atomic sample, no device time. */
+export interface SocSnapshot { status: number; native_flags: number; event6_raw: number; event1: number; event2: number; soc_tenths: number;
+  current_ca: number; pack_cv: number; cell_max_mv: number; cell_min_mv: number; native_target_cv: number; soc_rounded: number;
+  native_validity: number; native_low: number; native_high: number; ext: SocExt | null; ext_unexpected: boolean }
+export interface SnapshotRead { address: number; gen: number; at_ms: number; identity: PackIdentity; snapshot: SocSnapshot; policy: FdPolicy | null; limits: FdLimits | null }
 export interface SocStoreRead { store: SocStore; records: boolean; energy: boolean; checkpoint: boolean }
 export interface MemoryDiagnosis { params: [DiagRecord, DiagRecord]; params_compare: DiagCompare; soc: [DiagRecord, DiagRecord]; soc_compare: DiagCompare; lock: [boolean | null, boolean | null]; cache: number }
 export interface PackProbeView { gen: number; address: number; state: "proven" | "negative" | "undecided";
@@ -504,6 +531,8 @@ let linkGen = 0;
 /** The chosen installation and the last connection as one key: a series of writes or a late answer that began under
  *  another key belongs to another bank or connection. */
 export const linkNow = () => `${chosen ?? ""}|${linkGen}`;
+/** The backend's link generation of the last connect: a value read under another one is never written. */
+export const linkGenNow = () => linkGen;
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -560,6 +589,13 @@ const tauriApi = {
   cclStepRead: () => invoke<CclRead>("ccl_step_read"),
   /** one explicit save of the master's step; `expected`: the master's String 2 the shown value was read with */
   cclStepWrite: (installation: string | null, value: number, expected: string) => invoke<CclSaved>("ccl_step_write", { installation, value, expected }),
+  /** the live SOC snapshot of one pack (64/09); `detail`: also its setting and the limits (on open and on a refresh) */
+  socSnapshotRead: (address: number, detail: boolean) => invoke<SnapshotRead>("soc_snapshot_read", { address, detail }),
+  /** one pack's full detection setting (64/0A) with its fresh limits; never a stand-in value */
+  fullDetectRead: (address: number) => invoke<FdRead>("full_detect_read", { address }),
+  /** one explicit save of one pack's setting; `expected`, `buildId`, `gen`: those of the read the shown value came from */
+  fullDetectWrite: (installation: string | null, address: number, setting: FdSetting, expected: string, buildId: string, gen: number) =>
+    invoke<FdSaved>("full_detect_write", { installation, address, setting, expected, buildId, gen }),
   firmwareSocStore: (port: string, address: number) => invoke<SocStoreRead | null>("firmware_soc_store", { port, address }),
   /** „Erneut prüfen“: the pack's own 64/03 now (CAN socket, not the master) */
   packProbe: (address: number, gen: number) => invoke<PackProbeView>("pack_probe", { address, gen }),
@@ -857,6 +893,9 @@ function demoApi(): typeof tauriApi {
     packSocStore: async () => { throw new Error("demo"); },
     cclStepRead: async () => { throw new Error("demo"); },
     cclStepWrite: async () => { throw new Error("demo"); },
+    socSnapshotRead: async (address: number, detail: boolean) => demoFd.snapshot(address, detail),
+    fullDetectRead: async (address: number) => demoFd.read(address),
+    fullDetectWrite: async (_installation: string | null, address: number, setting: FdSetting) => demoFd.write(address, setting),
     packProbe: async () => { throw new Error("desktop app only"); },
     packProbes: async () => [],
     accessView: async () => ({ gen: 0, channel: null, decisions: [] }),
