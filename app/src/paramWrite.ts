@@ -250,20 +250,43 @@ export interface Requested {
   stale?: "otherBoard" | "unchecked";
 }
 
-export type Reconciled = { kind: "wait" } | { kind: "match"; notTaken: { params: Set<number>; switches: Set<number> } } | { kind: "otherBoard" } | { kind: "unchecked" };
+export type Reconciled = { kind: "wait" } | { kind: "match"; notTaken: { params: Set<number>; switches: Set<number> } } | { kind: "otherBoard" } | { kind: "unchecked" } | { kind: "noBoard" };
 
-/** What a read (`read`, taken on `link` at `at`) says about an open unconfirmed write. Same connection: the same board
- *  unless both serials are known and differ. Another connection: only a known, equal serial is the same board.
- *  „match“: compared; `notTaken` is what the read does not show as sent. */
+/** Whether a read (its String 2 `serial`, taken on `link`) is the board a write or an edit was bound to (`known`, on
+ *  `boundLink`). A known board needs the equal serial: a read without one proves nothing („unknown“), whatever the
+ *  connection. Without a known board only the same connection counts as the same board (the RS485 bus names none). */
+export function sameBoard(known: string | null, boundLink: string, serial: string | null | undefined, link: string | undefined): "same" | "other" | "unknown" {
+  if (known) return serial ? (serial === known ? "same" : "other") : "unknown";
+  return link === boundLink ? "same" : "unknown";
+}
+
+/** What a read (`read`, taken on `link` at `at`) says about an open unconfirmed write (`sameBoard`). „match“:
+ *  compared; `notTaken` is what the read does not show as sent. „noBoard“: on the write's connection, but the read named
+ *  no board where one was known; it stays open and held. */
 export function reconcile(req: Requested, read: Parameters, link: string | undefined, at: number | undefined): Reconciled {
   if (at === undefined || at <= req.at) return { kind: "wait" };
-  const serial = read.bms_serial ?? null;
-  const ownLink = link === req.link;
-  const same = ownLink ? !(req.serial && serial && serial !== req.serial) : !!req.serial && serial === req.serial;
-  if (!same) return { kind: ownLink || (req.serial && serial) ? "otherBoard" : "unchecked" };
+  const board = sameBoard(req.serial, req.link, read.bms_serial, link);
+  if (board === "other") return { kind: "otherBoard" };
+  if (board === "unknown") return { kind: link === req.link ? "noBoard" : "unchecked" };
   return { kind: "match", notTaken: notTaken(req.raws, req.switches, rawsOf(read), read.function_switches) };
 }
+
+/** The addresses of `bound` (an edit's or a run confirmation's boards) whose column on `link` now reads another board:
+ *  their draft or confirmation is void, a write from it would go to that other board. */
+export function replacedBoards(bound: { address: number; serial: string | null }[], sources: Source[], link: string): number[] {
+  return bound.filter(({ address, serial }) => {
+    const c = sources.find((x) => x.kind === "pack" && x.address === address);
+    return !!c?.read && !c.error && c.link === link && sameBoard(serial, link, c.read.bms_serial, c.link) === "other";
+  }).map((b) => b.address);
+}
+
+/** Open unconfirmed writes per address: one per board, so a write to a new board at the address never drops the open
+ *  one of the board before. A new request replaces only an earlier one of the same known board. */
+export const withRequest = (list: Requested[], r: Requested): Requested[] => [...list.filter((x) => !(r.serial && x.serial === r.serial)), r];
 
 /** An open unconfirmed write holds its pack (no edit, no copy, no target, no second write) on its own connection while
  *  no read showed another board there; otherwise it is a visible note that can be dismissed. */
 export const holds = (req: Requested | undefined, link: string): boolean => !!req && req.link === link && req.stale !== "otherBoard";
+/** Of an address's open writes, the one its column shows: the one holding the pack, else the newest. */
+export const shownRequest = (list: Requested[] | undefined, link: string): Requested | undefined =>
+  list?.find((r) => holds(r, link)) ?? list?.[list.length - 1];

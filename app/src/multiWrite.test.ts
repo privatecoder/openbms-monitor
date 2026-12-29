@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { attemptAgain, failure, needsPause, outcomeOf, retried, runSeries, summarize, unclearWrites, writePack, type Outcome, type PackResult } from "./multiWrite";
 import { KEYS, UNITS, type Parameters, type Source } from "./params";
-import { afterUart1Write, changeFor, changeOf, changes, planTarget, rawsOf, retained, scopeGrew, toRaw, SERIES_INDEX, type TargetPlan } from "./paramWrite";
+import { afterUart1Write, changeFor, changeOf, changes, planTarget, rawsOf, retained, sameBoard, scopeGrew, toRaw, SERIES_INDEX, type TargetPlan } from "./paramWrite";
 
 /** A synthetic read: every raw 100, P26 as given, switch bytes as given. */
 const block = (p26: number, switches: number[]): Parameters => ({ address: 1, device_name: "SYN", function_switches: switches,
@@ -390,6 +390,23 @@ describe("a CAN socket write confirmed by the fresh read", () => {
     expect(w.take(1)).toBeUndefined();
     w.sent(2, { kind: "written", read_back: p(2611), read_error: null });
     expect(w.take(2)).toBeUndefined();
+  });
+
+  it("a retry whose fresh read is another board (already at the values) stops before confirming or planning", async () => {
+    const change = changeOf(rawsOf(p(2631)), rawsOf(p(2611)), p(0).function_switches, p(0).function_switches);
+    const w = unclearWrites();
+    w.sent(1, unclearAnswer);
+    let calls = 0, sent = 0;
+    const boardB = { ...p(2611), bms_serial: "SYN-B" };
+    const ofA = (r: Parameters) => sameBoard("SYN-A", "L1", r.bms_serial, "L1") === "same";
+    const out = await attemptAgain(1, change, true, { read: async () => boardB, stop: () => false, board: ofA,
+      send: async () => { sent++; return { kind: "written" }; }, confirmed: () => { calls++; w.take(1); } });
+    expect([out, calls, sent]).toEqual([{ kind: "skipped", why: "board" }, 0, 0]);
+    // A's earlier block is still there, never attached to B
+    expect(w.take(1)).toEqual(unclearAnswer.before);
+    // a read that names no board where one was known stops the same way, and the outcome is not retried
+    const none = await attemptAgain(1, change, true, { read: async () => p(2611), stop: () => false, board: ofA, send: async () => { sent++; return { kind: "written" }; } });
+    expect([none, sent, retried(none)]).toEqual([{ kind: "skipped", why: "board" }, 0, false]);
   });
 
   it("the hook is called only when the read already shows the change", async () => {
