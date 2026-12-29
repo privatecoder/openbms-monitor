@@ -104,6 +104,13 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Diagnosis names pairs whose pack never answered, shows no current for packs without current values, and shows a stored outer finding with its measurement time next to the live status.
 - The dashboard compares the bank's cell limits only when the listed packs are exactly the ones the master polls.
 - Recording: the earlier pack filter moves to the installations that recorded by a database migration with a backup copy. The notice now says that installations that have not recorded yet record every pack.
+- Full detection discards edits when the board or firmware changes, keeps save warnings visible after read failures and shows each stored limit violation once.
+- Switching packs avoids an extra full-detection read. Parameter checks wait for a full-detection save to finish.
+- Previous parameter settings stay with the correct board. Earlier unresolved writes can be dismissed individually. A missing serial number now comes with instructions for releasing the write hold.
+- Serial-number adoption warnings survive leaving Parameters and clear when the installation confirms the change.
+- Post-flash checks and the installation log report conflicting firmware or board data even when another check is unavailable.
+- Scans and polling stay on the connection where they started. MQTT reconnects ask for confirmation when the previous route is unknown and show TLS and topic separately.
+- After reconnecting or restarting the MQTT feed, recording indicators wait for the current session.
 
 ## 0.4.6-beta — 2026-11-28
 

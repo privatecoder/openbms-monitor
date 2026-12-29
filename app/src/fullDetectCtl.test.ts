@@ -30,7 +30,7 @@ function backend(gen = { v: 4 }) {
     read: (a, g) => { const d = deferred<FdRead>(); reads.push({ address: a, gen: g, d }); return d.promise; },
     write: (_i, a, _s, _e, _b, g) => { const d = deferred<FdSaved>(); writes.push({ address: a, gen: g, d }); return d.promise; },
     errorText: (e) => String(e), violationsOf: () => undefined, preWrite: (e) => String(e) === "write-locked",
-    texts: { saved: "saved", otherBoard: "other", nothingWritten: "nothing written" }, onChange: (s) => states.push(s),
+    texts: { saved: "saved", otherBoard: "other", unidentified: "unidentified", nothingWritten: "nothing written" }, onChange: (s) => states.push(s),
   });
   return { reads, writes, states, gen, deps };
 }
@@ -51,7 +51,10 @@ describe("the section's requests", () => {
     expect(bound!.state.read?.address).toBe(1);
     // a switch to pack 00: the cleanup of 01, a setup of 00
     clean2();
-    const clean3 = sectionEffect(b.deps(0), bind);
+    const clean3 = sectionEffect(b.deps(0), bind, "new limits");
+    // The revision effect in the same commit as the pack switch must not issue a second read.
+    void bound!.refresh("new limits");
+    expect(b.reads).toHaveLength(3);
     b.reads[2].d.resolve(fdRead(0, 4));
     await flush();
     expect(bound!.state.read?.address).toBe(0);
@@ -103,6 +106,64 @@ describe("the section's requests", () => {
     b.reads[2].d.resolve(fdRead(1, 4));
     await flush();
     expect(c.state.note?.text).toBe("fd-persist");
+  });
+
+  it("discards the draft on a different or unidentified board or build at the same address", async () => {
+    for (const change of [{ serial: "SYN-B" }, { serial: null }, { identity: { ...FULL, build_id: "new" } }]) {
+      const b = backend();
+      const c = sectionCtl(b.deps(1));
+      void c.load();
+      b.reads[0].d.resolve(fdRead(1, 4));
+      await flush();
+      c.edit({ mode: "oem" });
+      void c.refresh("limits");
+      b.reads[1].d.resolve(fdRead(1, 4));
+      await flush();
+      expect(c.state.draft?.mode).toBe("oem");
+      void c.load();
+      b.reads[2].d.resolve(fdRead(1, 4, change));
+      await flush();
+      expect(c.state.draft?.mode).toBe("active");
+      c.edit({ mode: "monitor" });
+      void c.refresh("new");
+      b.reads[3].d.resolve(fdRead(1, 4));
+      await flush();
+      expect(c.state.draft?.mode).toBe("active");
+    }
+  });
+
+  it("pins the save through overlapping and later refreshes", async () => {
+    const b = backend();
+    const c = sectionCtl(b.deps(1));
+    void c.load();
+    b.reads[0].d.resolve(fdRead(1, 4));
+    await flush();
+    void c.save("A", OEM);
+    b.writes[0].d.resolve({ address: 1, gen: 4, serial: "SYN-1", policy: { setting: OEM, effective: "oem" } });
+    await flush();
+    void c.refresh("during");
+    expect([b.reads.length, c.state.busy]).toEqual([2, "save"]);
+    b.reads[1].d.resolve(fdRead(1, 4, { policy: { setting: OEM, effective: "oem" } }));
+    await flush();
+    expect(c.state.note?.text).toBe("saved");
+    void c.refresh("later");
+    b.reads[2].d.resolve(fdRead(1, 4, { serial: "SYN-C" }));
+    await flush();
+    expect(c.state.note).toMatchObject({ text: "other", tone: "error" });
+  });
+
+  it("keeps RTN 08 and its details if the follow-up cannot read String 2", async () => {
+    const b = backend();
+    const c = sectionCtl({ ...b.deps(1), violationsOf: () => [{ id: "p80", v: 42 }] });
+    void c.load();
+    b.reads[0].d.resolve(fdRead(1, 4));
+    await flush();
+    void c.save("A", OEM);
+    b.writes[0].d.reject("fd-persist");
+    await flush();
+    b.reads[1].d.resolve(fdRead(1, 4, { serial: null }));
+    await flush();
+    expect(c.state.note).toMatchObject({ text: "fd-persist unidentified", tone: "error", violations: [{ id: "p80", v: 42 }] });
   });
 
   it("confirms a save only for the same pack, connection, board and build", async () => {

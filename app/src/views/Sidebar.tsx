@@ -657,7 +657,7 @@ export function Sidebar({ userActions, connected, paused, lastUpdate, onConnecte
   const plan: ConnectPlan = { installation: maint.installation, name: maint.current?.name ?? t("conn.viewOnly"), way: src, kind, target, bus, mqtt: mqttRoute(mq), packs: src === "mqtt" ? t("conn.feedScope") : packsLine(packSel, t), facts: connectFacts };
   const planJson = JSON.stringify(plan);
   useEffect(() => { onPlan?.(plan); }, [planJson]); // eslint-disable-line react-hooks/exhaustive-deps
-  const connectRef = useRef({ facts: connectFacts, key: planKey(plan, t) }); connectRef.current = { facts: connectFacts, key: planKey(plan, t) };
+  const connectRef = useRef({ facts: connectFacts, key: planKey(plan) }); connectRef.current = { facts: connectFacts, key: planKey(plan) };
   // the post-flash check's „Wieder verbinden“: the same connect as the button, with the form as it stands, under the
   // same decision (refused there with its reason, never dropped silently), and only for the plan it showed and confirmed
   useEffect(() => {

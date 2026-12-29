@@ -1,10 +1,40 @@
 import { describe, expect, it } from "vitest";
-import { settleNote, type Note } from "./components/SerialWrite";
-import type { SerialRead } from "./api";
+import { serialWarnings, settleNote, type Note } from "./components/SerialWrite";
+import type { SerialRead, SerialSet } from "./api";
 
 const set = (value: string) => ({ kind: "set" as const, value, truncated: false });
 const read = (bms: string, extra: Partial<SerialRead> = {}): SerialRead => ({ battery: set("SYN-BAT"), bms: set(bms), ...extra });
 const text = (res: "done" | "mismatch") => res;
+
+describe("installation warnings outside the serial editor", () => {
+  const missed: SerialSet = { value: null, master_unchecked: true, master_updated: [], board_unchecked: false, read_error: "timeout" };
+
+  it("keeps a late warning after unmount and checks adoption on the first read back", async () => {
+    const store = serialWarnings();
+    let resolve!: (r: SerialSet) => void;
+    const unmount = store.subscribe(() => { throw Error("unmounted"); });
+    const writing = store.write("A", "bms", new Promise((ok) => { resolve = ok; }));
+    unmount();
+    resolve(missed);
+    await writing;
+    expect(store.at("B").bms).toBeUndefined();
+    expect(store.at("A").bms?.master).toBe(true);
+    await store.reconcile("A", store.at("A"), read("SYN-NEW"), async () => "SYN-OLD");
+    expect(store.at("A").bms?.master).toBe(true);
+    // Adoption while away: the first automatic read on remount already knows to ask the installation.
+    await store.reconcile("A", store.at("A"), read("SYN-NEW"), async () => "SYN-NEW");
+    expect(store.at("A").bms).toBeUndefined();
+  });
+
+  it("does not settle a newer warning with a read started before the write", async () => {
+    const store = serialWarnings();
+    await store.write("A", "bms", Promise.resolve(missed));
+    const old = store.at("A");
+    await store.write("A", "bms", Promise.resolve(missed));
+    await store.reconcile("A", old, read("SYN-OLD"), async () => "SYN-OLD");
+    expect(store.at("A").bms?.master).toBe(true);
+  });
+});
 
 describe("a serial write's note after a later read", () => {
   // the master's String 2 written, its read-back lost: the installation's stored master serial was not moved

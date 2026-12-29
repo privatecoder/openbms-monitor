@@ -455,7 +455,7 @@ enum ImageResult {
 }
 
 /// Evaluate the actual selected image for both normal flashes and recovery.
-fn image_result(info: &ImageInfo, reported: &str, found: &crate::marker::Found) -> ImageResult {
+fn image_result(info: &ImageInfo, reported: Option<&str>, found: &crate::marker::Found) -> ImageResult {
     let build = known::patch_by_code(&info.sha256).map(|b| (b.build_id, b.info().uart0));
     let other = found.info.is_none() && found.kind == "unknown-patch";
     let answered = image_answered(info.kind, build, found.info.as_ref(), other);
@@ -467,6 +467,8 @@ fn image_result(info: &ImageInfo, reported: &str, found: &crate::marker::Found) 
             return ImageResult::Mismatch("?".into());
         }
     }
+    // A missing 0x51 leaves the version open, but cannot undo a contradiction from 64/03.
+    let Some(reported) = reported else { return ImageResult::Unchecked };
     if info.kind != "custom" && !version_fits(reported, info) {
         return ImageResult::Mismatch(reported.to_owned());
     }
@@ -496,15 +498,12 @@ fn log_result(done: &FirmwareDone, info: &ImageInfo) -> &'static str {
     if done.mismatch.is_some() {
         return "differs";
     }
-    if !proof_kept(&done.evidence) {
-        return "unverified";
-    }
     if done.recovery {
         return "unverified";
     }
     match (done.comparison.as_ref().map(|c| c.verdict), done.after.as_ref()) {
         (Some("differs"), _) => "differs",
-        (Some("same"), Some(a)) if info.kind == "custom" || version_fits(&a.firmware_version, info) => "ok",
+        (Some("same"), Some(a)) if info.kind == "custom" || version_fits(&a.firmware_version, info) => if proof_kept(&done.evidence) { "ok" } else { "unverified" },
         (Some("same"), Some(_)) => "differs",
         _ => "unverified",
     }
@@ -826,10 +825,7 @@ pub async fn firmware_recheck(app: AppHandle, state: State<'_, AppState>, instal
     let now = session::PackState { parameters: link.parameters(address).ok(), telemetry: link.telemetry(address).ok() };
     let name = now.parameters.as_ref().map(|p| p.device_name.clone());
     let was = attempt.and_then(|a| pinned(&installation, &key, address, a));
-    let checked = was.as_ref().map(|w| match &info {
-        Some(i) => image_result(&w.image, &i.firmware_version, &found),
-        None => ImageResult::Unchecked,
-    });
+    let checked = was.as_ref().map(|w| image_result(&w.image, info.as_ref().map(|i| i.firmware_version.as_str()), &found));
     let after = flash_check::Side::new(serial, Some(&found), None, &now);
     let comparison = was.map(|w| flash_check::compare(w.side, after, &w.state, &now));
     maint::event(&state, Some(&installation), &format!("post-flash check address={address} compare={} identity={}", comparison.as_ref().map_or("-", |c| c.verdict), checked.as_ref().map_or("-", ImageResult::key)));
@@ -1065,7 +1061,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         if let Ok(Ok(r)) = &result {
             let serial_after = if in_series.is_some() { maint::canonical_string2(&mut link, address) } else { maint::string2(&mut link, address) };
             let found_after = crate::bench::rs485_marker(&mut link, address);
-            let checked = image_result(&info, &r.after.firmware_version, &found_after);
+            let checked = image_result(&info, Some(&r.after.firmware_version), &found_after);
             answered = checked == ImageResult::Match;
             identity = checked.key();
             if let ImageResult::Mismatch(reported) = checked {
@@ -1209,7 +1205,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
             if let Some((address, app_info)) = &r.found {
                 let serial = maint::string2(&mut link, *address);
                 let found = crate::bench::rs485_marker(&mut link, *address);
-                let checked = image_result(&info, &app_info.firmware_version, &found);
+                let checked = image_result(&info, Some(&app_info.firmware_version), &found);
                 identity = checked.key();
                 let release = match checked {
                     ImageResult::Match => known::patch_image(&info.sha256),
@@ -1657,9 +1653,21 @@ mod tests {
         assert!(!image_answered("maintenance", id(light7), Some(&reported(light)), false));
         let silent = crate::marker::of_master(&Master::Unknown);
         let found = crate::marker::Found { info: Some(full.info()), ..silent };
-        assert_eq!(image_result(&orig, "16.06", &found), ImageResult::Mismatch(format!("{} ({})", full.name, full.build_id)));
-        assert_eq!(image_result(&orig, "16.05", &silent), ImageResult::Mismatch("16.05".into()));
-        assert_eq!(image_result(&orig, "16.06", &silent), ImageResult::Match);
+        assert_eq!(image_result(&orig, Some("16.06"), &found), ImageResult::Mismatch(format!("{} ({})", full.name, full.build_id)));
+        assert_eq!(image_result(&orig, Some("16.05"), &silent), ImageResult::Mismatch("16.05".into()));
+        assert_eq!(image_result(&orig, Some("16.06"), &silent), ImageResult::Match);
+    }
+
+    #[test]
+    fn wrong_build_is_conclusive_even_without_device_info() {
+        let build = |name| known::PATCH_BUILDS.iter().find(|b| b.name == name).unwrap();
+        let full = build("EMU1101-EXT Full 1.6.8");
+        let light = build("EMU1101-EXT Light 1.5.7");
+        let image = ImageInfo { release: full.name.into(), device: "EMU1101".into(), bytes: 0, blocks: 0, sha256: full.code_sha256.into(), kind: "maintenance", custom: false, power_rtc: true, pack_cutoff: true, positive: true, base: Some("16.06.13".into()) };
+        let found = |b: &known::PatchBuild| crate::marker::Found { info: Some(b.info()), ..crate::marker::of_master(&Master::Unknown) };
+        assert_eq!(image_result(&image, None, &found(light)), ImageResult::Mismatch(format!("{} ({})", light.name, light.build_id)));
+        assert_eq!(image_result(&image, None, &found(full)), ImageResult::Unchecked);
+        assert_eq!(image_result(&image, Some("16.06"), &found(full)), ImageResult::Match);
     }
 
     #[test]
@@ -1698,6 +1706,11 @@ mod tests {
         assert_eq!(log_result(&done(Some("same"), "16.05"), &orig), "differs");
         assert_eq!(log_result(&FirmwareDone { mismatch: Some("?".into()), ..done(Some("same"), "16.06") }, &orig), "differs");
         assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { ambiguous: false, error: Some("x".into()), proof: "failed" }, ..done(Some("same"), "16.06") }, &orig), "unverified");
+        // A changed String 2 prevents storing proof and is itself a conclusive difference.
+        let mut changed = done(Some("differs"), "16.06");
+        changed.comparison.as_mut().unwrap().identity = "changed";
+        changed.evidence.proof = "absent";
+        assert_eq!(log_result(&changed, &orig), "differs");
         // an owed proof that was not stored never reads as ok
         assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { proof: "absent", ..Default::default() }, ..done(Some("same"), "16.06") }, &orig), "unverified");
         assert_eq!(log_result(&FirmwareDone { evidence: ImageEvidence { proof: "stored", ..Default::default() }, ..done(Some("same"), "16.06") }, &orig), "ok");

@@ -64,6 +64,11 @@ export function savedHere(s: HistoryStatus, site: string | null, target: number[
   };
 }
 
+/** A reconnect or add-on reboot starts a new recorder even for the same installation. */
+export function currentRecording(status: HistoryStatus | null, gen: number): HistoryStatus | null {
+  return status?.recorder_gen === gen ? status : null;
+}
+
 /** The post-flash check's line on the recording since this connection began: still loading, off, connected for
  *  another installation, set to record nothing here, waiting for its first row, or the time of that first row (the
  *  recorder's own, kept across leaving the view). `systemAvailable`: the source's master values (`systemCapability`). */

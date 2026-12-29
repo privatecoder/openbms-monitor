@@ -10,6 +10,17 @@ function later<T>() {
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe("settingsSync", () => {
+  it("drops a late status from the session before a reconnect", async () => {
+    const shown: number[] = [];
+    const sync = settingsSync<number>((gen) => shown.push(gen));
+    const old = later<number>();
+    const pending = sync.poll(() => old.promise);
+    await sync.poll(async () => 8);
+    old.resolve(7);
+    await pending;
+    expect(shown).toEqual([8]);
+  });
+
   it("drops a poll answer that was asked before a write", async () => {
     const shown: string[] = [];
     const sync = settingsSync<string>((s) => shown.push(s));

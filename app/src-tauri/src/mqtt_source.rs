@@ -233,6 +233,8 @@ pub(crate) fn forget(app: &AppHandle, installation: &str) {
 /// What the UI shows of the feed (event "feed").
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FeedView {
+    /// Set when emitting the event, after the new boot has started its recorder session.
+    pub gen: u64,
     /// "waiting" (no measurement of this boot yet), "live", "off" (switched off in the add-on), "offline" (the add-on
     /// reports itself gone), "broker" (the connection to the broker failed; the client reconnects), "denied" (the broker
     /// refused the feed subscription)
@@ -334,6 +336,7 @@ impl Feeder {
             "waiting"
         };
         FeedView {
+            gen: 0,
             state,
             boot: self.source.boot().map(str::to_owned),
             boot_changed,
@@ -605,7 +608,7 @@ pub(crate) fn take_over(state: &AppState, installation: Option<&str>) -> u64 {
     bank::begin(state, gen, false, None);
     notifications::begin(state, gen, installation);
     if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
-        h.connected(id, "mqtt");
+        h.connected_on(id, "mqtt", gen);
     }
     if let Ok(mut s) = state.source.lock() {
         *s = Some(SourceKind::Mqtt);
@@ -722,7 +725,7 @@ fn new_boot(state: &AppState, installation: Option<&str>) -> u64 {
     bank::begin(state, gen, false, None);
     notifications::begin(state, gen, installation);
     if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
-        h.connected(id, "mqtt");
+        h.connected_on(id, "mqtt", gen);
     }
     gen
 }
@@ -749,7 +752,7 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             let _ = app.emit("system", ui);
         }
         Effect::Feed(v) => {
-            let _ = app.emit("feed", v);
+            let _ = app.emit("feed", FeedView { gen: *gen, ..v });
         }
         Effect::NewBoot => *gen = new_boot(state, installation),
         Effect::MasterSerial(serial) => {

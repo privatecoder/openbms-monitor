@@ -399,14 +399,6 @@ pub(crate) fn set_connection(state: &AppState, gen: u64) {
     state.connection.store(gen, Ordering::SeqCst);
 }
 
-/// A step the UI began for connection `gen` (a search, the polling after it): refused once another one is current.
-fn same_link(state: &AppState, gen: Option<u64>) -> Result<(), String> {
-    match gen {
-        Some(g) if link_now(state).gen != g => Err(LINK_CHANGED.into()),
-        _ => Ok(()),
-    }
-}
-
 #[tauri::command]
 fn link_timing(state: State<'_, AppState>) -> Option<LinkTiming> {
     let gen = link_now(&state).gen;
@@ -581,7 +573,7 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     bank::set_profile(&state, gen, found.clone());
     notifications::begin(&state, gen, installation.as_deref());
     if let (Some(id), Ok(mut h)) = (&installation, state.history.lock()) {
-        h.connected(id, if can { "can" } else { "pack" });
+        h.connected_on(id, if can { "can" } else { "pack" }, gen);
         // RS485-1/2: nothing is recorded until a serial read shows no pack of another installation (`bank.rs`)
         h.hold_for((!can).then_some("pending"));
     }
@@ -698,15 +690,16 @@ async fn disconnect(state: State<'_, AppState>, lost: Option<bool>) -> Result<()
 
 /// The link a step of the UI belongs to: the one it began on (`gen`), else the one current now. Every exchange of the
 /// step is bound to it (`with_link`).
-fn step_link(state: &AppState, gen: Option<u64>) -> Result<Link, String> {
-    same_link(state, gen)?;
-    Ok(link_now(state))
+fn step_link(at: Link, gen: Option<u64>) -> Result<Link, String> {
+    // Validate and return the very same snapshot, even if a reconnect races dispatch.
+    if gen.is_some_and(|g| g != at.gen) { return Err(LINK_CHANGED.into()); }
+    Ok(at)
 }
 
 #[tauri::command]
 async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting: Option<bool>, gen: Option<u64>) -> Result<Vec<(u8, DeviceInfo)>, String> {
     // every address is asked on the link the search began on: a reconnect between two addresses refuses the rest
-    let at = step_link(&state, gen)?;
+    let at = step_link(link_now(&state), gen)?;
     // without addresses every DIP address 0..=15 is asked; with a fixed pack count only those
     let addresses = addresses.unwrap_or_else(|| openbms_proto::address::DIP.collect());
     // only the search of a connect stops on its „Abbrechen“ (not e.g. the calibration's device query)
@@ -723,7 +716,7 @@ async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting
         found.extend(with_link(&state.conn, &state.flashing, &state.link, &at, |c| c.scan([a]))?);
     }
     // a search that ended on another connection is not that connection's answer
-    same_link(&state, Some(at.gen))?;
+    step_link(link_now(&state), Some(at.gen))?;
     Ok(found)
 }
 
@@ -888,7 +881,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
     if state.flashing.load(Ordering::SeqCst) {
         return Err(FLASHING.into());
     }
-    let gen = step_link(&state, gen)?.gen;
+    let gen = step_link(link_now(&state), gen)?.gen;
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
     let running = register_poll(&state, gen)?;
     std::thread::sleep(Duration::from_millis(50));
@@ -1421,17 +1414,30 @@ mod port_reservation_tests {
     use super::*;
 
     #[test]
+    fn dispatch_checks_and_returns_one_link_snapshot() {
+        let state = AppState::default();
+        new_link(&state, Some("A".into()));
+        let snapshot = link_now(&state);
+        let gen = snapshot.gen;
+        new_link(&state, Some("B".into()));
+        let checked = step_link(snapshot, Some(gen)).unwrap();
+        assert_eq!((checked.gen, checked.installation.as_deref()), (gen, Some("A")));
+        assert_eq!(register_poll(&state, checked.gen).unwrap_err(), LINK_CHANGED);
+        assert_eq!(step_link(link_now(&state), Some(gen)).unwrap_err(), LINK_CHANGED);
+    }
+
+    #[test]
     fn a_search_and_a_poll_stay_on_the_link_they_began_on() {
         let state = AppState::default();
         new_link(&state, Some("inst-a".into()));
-        let at = step_link(&state, None).unwrap();
+        let at = step_link(link_now(&state), None).unwrap();
         // the first address: the same link reaches the connection (none in a test)
         assert_eq!(with_link(&state.conn, &state.flashing, &state.link, &at, |_| Ok(())).unwrap_err(), "not connected");
         // a disconnect and reconnect between two addresses: the rest of the search is refused, never sent
         new_link(&state, None);
         new_link(&state, Some("inst-a".into()));
         assert_eq!(with_link(&state.conn, &state.flashing, &state.link, &at, |_| Ok(())).unwrap_err(), LINK_CHANGED);
-        assert_eq!(step_link(&state, Some(at.gen)).unwrap_err(), LINK_CHANGED);
+        assert_eq!(step_link(link_now(&state), Some(at.gen)).unwrap_err(), LINK_CHANGED);
         // a poll asked for the old link: not registered, the running flag stays
         let flag = state.polling.lock().unwrap().clone();
         assert_eq!(register_poll(&state, at.gen).unwrap_err(), LINK_CHANGED);

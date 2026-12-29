@@ -1782,8 +1782,15 @@ impl Store {
 
     /// The last write at a place and the block it replaced (the read right before it), for „Vorherigen Stand“. Blocks
     /// of an earlier board at the place do not count.
-    pub fn last_write(&self, inst: &str, address: u8) -> Result<LastWrite, String> {
-        let rows: Vec<StoredSnapshot> = self.snapshots_at(inst, address, "")?.into_iter().filter(|x| x.board != "previous").collect();
+    /// A CAN column identifies its board explicitly. Until it matches the stored board, no history belongs to it.
+    pub fn last_write(&self, inst: &str, address: u8, expected: Option<&str>) -> Result<LastWrite, String> {
+        if let Some(serial) = expected {
+            if self.current_board(inst, address)?.is_none_or(|b| b.bms_serial != serial) {
+                return Ok(LastWrite::default());
+            }
+        }
+        let rows: Vec<StoredSnapshot> = self.snapshots_at(inst, address, "")?.into_iter()
+            .filter(|x| x.board == "current" || (expected.is_none() && x.board == "unclear")).collect();
         let Some(w) = rows.iter().position(|x| x.kind == "written") else { return Ok(LastWrite::default()) };
         // the newest read before the write that no refused write follows: after RTN 06 a read shows the refused
         // block's switches live in RAM, not the stored state
@@ -2562,7 +2569,7 @@ mod tests {
         // the fresh read before the send, then (`AfterLost::snapshot`) only the block sent; the comparison read is none
         s.add_param_snapshot(&a.id, 2, SnapshotKind::Read, &[60], 10).unwrap();
         s.add_param_snapshot(&a.id, 2, crate::bms_memory::AfterLost::Written.snapshot().unwrap(), &[50], 11).unwrap();
-        assert_eq!(s.last_write(&a.id, 2).unwrap(), LastWrite { at: Some(11), previous: Some(vec![60]) });
+        assert_eq!(s.last_write(&a.id, 2, None).unwrap(), LastWrite { at: Some(11), previous: Some(vec![60]) });
     }
 
     #[test]
@@ -2570,26 +2577,29 @@ mod tests {
         let s = Store::open(&temp("lastwrite")).unwrap();
         let a = s.create_installation("A", None, vec![]).unwrap();
         let snap = |at: i64, kind: SnapshotKind, b: u8| s.add_param_snapshot(&a.id, 3, kind, &[b], at).unwrap();
-        assert_eq!(s.last_write(&a.id, 3).unwrap(), LastWrite::default());
+        assert_eq!(s.last_write(&a.id, 3, None).unwrap(), LastWrite::default());
         snap(10, SnapshotKind::Read, 1);
         snap(11, SnapshotKind::Read, 2);
         snap(13, SnapshotKind::Refused, 3);
         snap(14, SnapshotKind::Written, 4);
-        assert_eq!(s.last_write(&a.id, 3).unwrap(), LastWrite { at: Some(14), previous: Some(vec![2]) }, "the read before the refused write");
+        assert_eq!(s.last_write(&a.id, 3, None).unwrap(), LastWrite { at: Some(14), previous: Some(vec![2]) }, "the read before the refused write");
         // refused, read (switches live), written: the read before the refusal
         snap(17, SnapshotKind::Read, 6);
         snap(18, SnapshotKind::Refused, 7);
         snap(19, SnapshotKind::Read, 8);
         snap(20, SnapshotKind::Written, 9);
-        assert_eq!(s.last_write(&a.id, 3).unwrap(), LastWrite { at: Some(20), previous: Some(vec![6]) });
+        assert_eq!(s.last_write(&a.id, 3, None).unwrap(), LastWrite { at: Some(20), previous: Some(vec![6]) });
         // blocks moved in later (older time, higher id) sort by time
         s.import_snapshots(&a.id, &[(3, 5, "written".into(), vec![0])]).unwrap();
-        assert_eq!(s.last_write(&a.id, 3).unwrap().at, Some(20));
+        assert_eq!(s.last_write(&a.id, 3, None).unwrap().at, Some(20));
         // another board at the place: the earlier board's write is no previous state of this one
         s.board_seen(&a.id, 3, &set("SYN-A"), &SerialValue::NoAnswer, 30).unwrap();
         snap(31, SnapshotKind::Written, 10);
+        assert_eq!(s.last_write(&a.id, 3, Some("SYN-A")).unwrap().at, Some(31));
+        assert_eq!(s.last_write(&a.id, 3, Some("SYN-B")).unwrap(), LastWrite::default());
         s.board_seen(&a.id, 3, &set("SYN-B"), &SerialValue::NoAnswer, 40).unwrap();
-        assert_eq!(s.last_write(&a.id, 3).unwrap().at, Some(20), "unclear blocks count, the other board's do not");
+        assert_eq!(s.last_write(&a.id, 3, Some("SYN-B")).unwrap(), LastWrite::default());
+        assert_eq!(s.last_write(&a.id, 3, None).unwrap().at, Some(20), "unclear blocks count, the other board's do not");
         let latest = s.latest_snapshots(&a.id).unwrap();
         assert_eq!(latest.iter().map(|x| (x.at, x.board)).collect::<Vec<_>>(), vec![(31, "previous")], "no block of the current board: the newest");
         snap(41, SnapshotKind::Read, 11);

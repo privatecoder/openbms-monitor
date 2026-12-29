@@ -462,14 +462,16 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
   const missing = connected ? rows.map((r) => r.address).filter((a) => !answering.includes(a)) : [];
   // „Wieder verbinden“: what the sidebar would open, decided as its own button; another port than last time is
   // confirmed first
-  const [confirmed, setConfirmed] = useState(false);
+  const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
   const changed = plan ? planChanged(plan, lastConn(post.installation), lastWay(post.installation), t, lastMqtt(post.installation)) : null;
   // the confirmation and the connect it sends belong to exactly this plan: any change asks again
-  const key = plan ? planKey(plan, t) : "";
-  useEffect(() => { setConfirmed(false); }, [key]);
+  const key = plan ? planKey(plan) : "";
+  const confirmed = confirmedKey === key;
+  useEffect(() => { setConfirmedKey(null); }, [key]);
   const again = plan ? decideUi("firmware.reconnect", { ...plan.facts, subject: post.installation, targetChanged: !!changed, confirmed }) : null;
   // the recording since this connection began, from the recorder itself (its first row stays when leaving the view)
-  const rec = recordingSince(useHistoryStatus().status, post.installation, connected, systemCapability(useSource(), bus ?? "pack", useFeed()?.bus));
+  const history = useHistoryStatus();
+  const rec = recordingSince(connected ? history.current : history.status, post.installation, connected, systemCapability(useSource(), bus ?? "pack", useFeed()?.bus));
   const end = () => { postEnd(); void api.firmwarePostEnd(post.installation, post.port).catch(() => {}); };
   return (
     <section className="space-y-3 rounded-md border border-line p-4 text-sm">
@@ -516,7 +518,7 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
           <p className="text-muted">{t("fw.post.plan", { name: plan.name, way: planRoute(plan, t), packs: plan.packs })}</p>
           {changed && (
             <label className="flex items-start gap-2 text-discharge">
-              <input type="checkbox" className="mt-0.5" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+              <input type="checkbox" className="mt-0.5" checked={confirmed} onChange={(e) => setConfirmedKey(e.target.checked ? key : null)} />
               <span>{t("fw.post.planChanged", { last: changed })} {t("fw.post.planConfirm")}</span>
             </label>
           )}

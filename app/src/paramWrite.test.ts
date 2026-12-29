@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { RULES, afterUart1Write, keepProof, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, reconcile, holds, replacedBoards, sameBoard, shownRequest, withRequest, violations, fullRequests, type Requested } from "./paramWrite";
+import i18n from "./i18n";
+import { RULES, afterUart1Write, keepProof, replacePack, updateRequest, applyChange, blockers, capacityEffects, changeOf, planTarget, sameBlock, capacityResets, changes, fromRaw, notTaken, outOfRange, ratedFor, rawsOf, switchDiff, takeOver, toRaw, toWire, reconcile, holds, replacedBoards, sameBoard, shownRequest, withRequest, violations, fullRequests, type Requested } from "./paramWrite";
 import { KEYS, UNITS, type Parameters, type Source } from "./params";
 
 /** A synthetic, plausible configuration (display values, P0..P86). */
@@ -323,6 +324,16 @@ describe("pack column re-read after a write", () => {
   const p = (extra: Partial<Parameters> = {}): Parameters => ({ address: 1, device_name: "SYN", function_switches: [0xef, 0, 0, 0, 0, 0, 0, 0],
     parameters: KEYS.map((key, index) => ({ index, key, raw: 1, value: 1, unit: "" })), ...extra });
   const col = (read: Parameters, link = "L1"): Source => ({ id: "pack-1", kind: "pack", address: 1, label: "01", read, values: [1], link });
+  it("drops previous and lastWritten on a retry naming B or missing String 2", () => {
+    const a: Source = { ...col(p({ patch, bms_serial: "SYN-A" })), path: "uart1", previous: p(), lastWritten: 12 };
+    const next = (extra: Partial<Parameters>) => replacePack(a, { ...col(p(extra)), path: "uart1" });
+    for (const bms_serial of ["SYN-B", null]) {
+      const b = next({ bms_serial });
+      expect([b.previous, b.lastWritten, b.read?.patch]).toEqual([undefined, undefined, undefined]);
+    }
+    expect(next({ bms_serial: "SYN-A" }).previous).toBe(a.previous);
+    expect(next({}).previous).toBe(a.previous); // checked write response omits identity
+  });
   it("keeps the patch proof and board identity the read-back does not carry", () => {
     const r = keepProof(col(p({ patch, bms_serial: "SYN-0001" })), col(p()));
     expect([r.read?.patch, r.read?.bms_serial]).toEqual([patch, "SYN-0001"]);
@@ -395,6 +406,23 @@ describe("a write whose read-back failed", () => {
     expect(withRequest(both, { ...a, at: 400 }).map((r) => [r.serial, r.at])).toEqual([["SYN-B", 300], ["SYN-A", 400]]);
     // without a known board nothing is replaced
     expect(withRequest([req()], req()).length).toBe(2);
+  });
+  it("explains in both languages how to release a held CAN write with unreadable String 2", () => {
+    const pending = req("SYN-A"), missing = withSerial(read(sent, SW), null);
+    expect(reconcile(pending, missing, "L1", 200).kind).toBe("noBoard");
+    expect(holds(pending, "L1")).toBe(true);
+    expect(holds(pending, "L2")).toBe(false);
+    expect(reconcile(pending, missing, "L2", 200).kind).toBe("unchecked");
+    expect(i18n.getFixedT("de")("pw.noBoard")).toContain("Neu verbinden hebt die Sperre auf, bestätigt das Schreiben aber nicht");
+    expect(i18n.getFixedT("en")("pw.noBoard")).toContain("Reconnecting releases the hold without confirming the write");
+  });
+  it("dismisses only the displayed request after reconnecting with two unresolved boards", () => {
+    const both = [req("SYN-A"), req("SYN-B")];
+    const shown = shownRequest(both, "L2")!;
+    expect(shown).toBe(both[1]);
+    const rest = updateRequest(both, shown, null);
+    expect(shownRequest(rest, "L2")).toBe(both[0]);
+    expect(updateRequest(rest, shown, null)).toEqual(rest);
   });
   it("it holds the pack only on its own connection and board", () => {
     expect(holds(req(), "L1")).toBe(true);

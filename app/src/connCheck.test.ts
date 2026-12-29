@@ -344,6 +344,18 @@ describe("the post-flash check's reconnect plan", () => {
     expect(planChanged({ ...plan, way: "mqtt" }, last, "serial", de)).toContain("/dev/x");
     expect(planChanged(plan, last, "mqtt", de)).not.toBeNull();
   });
+  it("confirms a legacy MQTT route and distinguishes TLS from topic text", async () => {
+    const { planChanged, planKey, planRoute } = await import("./connCheck");
+    const plan = { installation: "inst-a", packs: "feed", way: "mqtt" as const, kind: "serial" as const, target: "", bus: "can" as const,
+      mqtt: { host: "broker.invalid", user: "", port: 1883, tls: true, base: "bank" } };
+    const other = { ...plan, mqtt: { ...plan.mqtt, tls: false, base: "TLS · bank" } };
+    expect(planKey(plan)).not.toBe(planKey(other));
+    for (const lang of ["de", "en"]) {
+      const t = i18n.getFixedT(lang);
+      expect(planChanged(other, null, "mqtt", t, null)).toBe(t("conn.unknownMqtt"));
+      expect(planRoute(plan, t)).not.toBe(planRoute(other, t));
+    }
+  });
   it("over MQTT every route field counts: host, port, TLS, user and the topic base can reach another bank", async () => {
     const { planChanged, planKey, planRoute } = await import("./connCheck");
     const de = i18n.getFixedT("de");
@@ -354,9 +366,9 @@ describe("the post-flash check's reconnect plan", () => {
       const moved = { ...plan, mqtt: { ...mqtt, ...change } };
       expect(planChanged(moved, null, "mqtt", de, mqtt), JSON.stringify(change)).toBe(planRoute(plan, de));
       // the confirmation's key moves with it: a confirmed plan never sends another route
-      expect(planKey(moved, de)).not.toBe(planKey(plan, de));
+      expect(planKey(moved)).not.toBe(planKey(plan));
     }
-    expect(planRoute({ ...plan, mqtt: { ...mqtt, tls: true } }, de)).toContain("u@broker.local:1883 · TLS · seplos");
+    expect(planRoute({ ...plan, mqtt: { ...mqtt, tls: true } }, de)).toContain("u@broker.local:1883 · TLS an · Topic seplos");
   });
 });
 

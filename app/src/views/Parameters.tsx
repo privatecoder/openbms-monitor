@@ -10,7 +10,7 @@ import { InfoIcon, helpTitle, useHelpEntry } from "../help";
 import { GuideButton } from "../guides";
 import { cn } from "../lib/utils";
 import { BM_NAMES, GROUPS, KEYS, SWITCH_BITS, UNITS, decimals, deviating, exportName, fmtParam, fromPack, otherBank, unlinked, parseExport, refreshedStored, takeNewer, toExport, withFile, withHistory, withPlaceholders, type Parameters, type Source } from "../params";
-import { afterUart1Write, reconcile, holds, replacedBoards, sameBoard, shownRequest, withRequest, capacityResets, blockers, keepProof, capacityEffects, changeFor, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, retained, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Change, type Raws, type Requested, type TargetPlan, type Wire } from "../paramWrite";
+import { afterUart1Write, replacePack, updateRequest, reconcile, holds, replacedBoards, sameBoard, shownRequest, withRequest, capacityResets, blockers, keepProof, capacityEffects, changeFor, changeOf, changes, fromRaw, fullRequests, notTaken, planTarget, rawsOf, retained, sameBlock, switchDiff, takeOver, toWire, RATED_INDEX, SERIES_INDEX, type Change, type Raws, type Requested, type TargetPlan, type Wire } from "../paramWrite";
 import { attemptAgain, failure, outcomeOf, runSeries, unclearWrites, RETRY_PAUSE_MS, type Outcome, type PackResult, type SeriesEnd } from "../multiWrite";
 import { EditBar, EditCell, EditSwitch, RefusedPanel, badInput, type Edit, type Full, type Note, type Refused } from "../components/ParamEdit";
 import { MultiConfirm, SeriesPanel, TargetPicker, type Row } from "../components/MultiWrite";
@@ -39,11 +39,11 @@ import { accessHint, factsOf, EXT_MIN, offerable, positiveBuild } from "../acces
 import { MasterHead, PackPicker, PackScope, StatusLine } from "../components/Section";
 import { FullDetectFeedLine, FullDetectSection } from "../components/FullDetectSection";
 import { fdRevision } from "../fullDetect";
+import { cellName, config } from "./CellAssign";
+import { confirmIdentity } from "../identity";
 
 /** The writes after which the full detection's section reads again. */
 const FD_RELEVANT = ["params", "multi", "hs", "serial"] as const;
-import { cellName, config } from "./CellAssign";
-import { confirmIdentity } from "../identity";
 
 const packNo = (a: number) => String(a).padStart(2, "0");
 
@@ -236,12 +236,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   const requestOf = (a: number | undefined) => shownRequest(requestsOf(a), linkNow());
   // one request of the address replaced (`next`) or settled (null); the others (other boards) stay
   const setRequested = (a: number, req: Requested, next: Requested | null) => {
-    const rest = requestsOf(a).flatMap((x) => (x === req ? (next ? [next] : []) : [x]));
-    if (rest.length) keptRequested.set(`${site}|${a}`, rest); else keptRequested.delete(`${site}|${a}`);
-    rerender((n) => n + 1);
-  };
-  const dismissRequests = (a: number) => {
-    const rest = requestsOf(a).filter((x) => holds(x, linkNow()));
+    const rest = updateRequest(requestsOf(a), req, next);
     if (rest.length) keptRequested.set(`${site}|${a}`, rest); else keptRequested.delete(`${site}|${a}`);
     rerender((n) => n + 1);
   };
@@ -284,13 +279,18 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     } else if (confirm && confirm.plans.some((p) => replaced(p.address, p.serial))) cancelPrepare();
   }, [sources]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const replace = (next: Source) => setSources((s) => s.map((x) => (x.id === next.id ? { ...keepProof(x, next), lastWritten: x.lastWritten, previous: x.previous } : x)));
+  const replace = (next: Source) => {
+    setSources((s) => s.map((x) => (x.id === next.id ? replacePack(x, next) : x)));
+    if (next.path === "uart1" && next.address !== undefined && next.read?.bms_serial &&
+        next.read.bms_serial !== sources.find((c) => c.id === next.id)?.read?.bms_serial) void loadHistory(next.address, next.read);
+  };
   // last write and the parameters it replaced, kept per installation and pack in the history database
   // the answer belongs to the link it was asked on (`withHistory`): a late one after a change is dropped
-  const loadHistory = (address: number) => {
+  const loadHistory = (address: number, read = sources.find((x) => x.id === `pack-${address}`)?.read) => {
+    if (!read || (path && !read.bms_serial)) return;
     const l = linkNow();
-    return api.paramHistory(address).then(
-      (h) => { if (linkNow() === l) setSources((s) => withHistory(s, address, l, h)); },
+    return api.paramHistory(address, read.bms_serial ?? null).then(
+      (h) => { if (linkNow() === l) setSources((s) => withHistory(s, address, l, read, h)); },
       () => {},
     );
   };
@@ -308,7 +308,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
       const p = await api.parameters(address);
       if (linkNow() !== l) return null;
       // over the CAN socket only a block of an identified board is stored (EMU1101-EXT), so only then is there a last write
-      const next = packCol(p, address, l, path); seen(address, p); if (!path || p.bms_serial) void loadHistory(address);
+      const next = packCol(p, address, l, path); seen(address, p); void loadHistory(address, p);
       // the name as the pack reports it now: also the pack view's header
       confirmIdentity(address, { name: p.device_name }, l);
       return next;
@@ -356,13 +356,14 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
   const rereadPack = (address: number) => {
     if (!sources.some((x) => x.id === `pack-${address}`)) return;
     const l = linkNow();
+    setReading({ address, n: 1, of: 1 });
     // an open edit of this pack moves onto the state now (bit 5 after ein/aus), the user's changes stay on top of it
     api.parameters(address).then((p) => { if (linkNow() === l) { replace(packCol(p, address, l, path)); seen(address, p); rebaseEdit(address, p); refreshStored(); } },
       (e) => {
         // the column (and an open edit of it) shows the lock state before the action: marked unclear until a read
         if (linkNow() === l) setSources((s) => s.map((x) => (x.id === `pack-${address}` ? { ...x, lockUnclear: true } : x)));
         setNote({ address, note: { text: t("ctl.reread", { pack: packNo(address), err: errorText(e, t) }), error: true } });
-      });
+      }).finally(() => setReading(null));
   };
   /** A read after a name write: the pack's column (a read of this link), an open edit moves onto it. */
   const nameRead = (address: number, p: Parameters | null, written: boolean) => {
@@ -370,7 +371,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
     if (!sources.some((x) => x.id === `pack-${address}` && x.link === l)) return;
     if (p) { replace(packCol(p, address, l, path)); seen(address, p); rebaseEdit(address, p); }
     // the name's A1 is the pack's newest write: „Vorheriger Stand“ and „zuletzt geschrieben“ follow it
-    if (written) void loadHistory(address);
+    if (written) void loadHistory(address, p ?? undefined);
     if (p || written) refreshStored();
   };
   // P79 (SOC protection) and P58 of the chosen pack for „Steuern“: only from its read on this connection (a column of
@@ -474,7 +475,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
         const before = r.before, read = r.read_back, written = r.kind === "written";
         setSources((s) => s.map((x) => (x.id === `pack-${a}` ? afterUart1Write(x, read ? keepProof(x, col(read)) : null, written, before, Date.now()) : x)));
       } else if (r.kind === "written") {
-        void loadHistory(a);
+        void loadHistory(a, r.read_back ?? undefined);
         if (r.read_back) replace(col(r.read_back));
       }
     }
@@ -985,7 +986,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                     <ColumnHead key={c.id} c={c} onRead={c.kind === "pack" && c.address !== undefined && canRead && packs.includes(c.address) ? () => void readOne(c.address!) : undefined}
                       requested={c.kind === "pack" ? requestOf(c.address) : undefined} holding={c.kind === "pack" && held(c.address)}
                       onVerify={c.kind === "pack" && held(c.address) && packs.includes(c.address!) && !lockedFor("params.readTarget") ? () => void readOne(c.address!) : undefined}
-                      onDismiss={c.kind === "pack" && requestOf(c.address) && !held(c.address) ? () => dismissRequests(c.address!) : undefined} twin={c.kind === "pack" && !!c.read && !c.lockUnclear && c.link === linkNow() && cols.some((x) => x.kind === "stored" && x.address === c.address)} busy={lockedFor("params.reread")} onSave={() => save(c)} onRemove={() => setSources((s) => s.filter((x) => x.id !== c.id))}
+                      onDismiss={c.kind === "pack" && requestOf(c.address) && !held(c.address) ? (req) => setRequested(c.address!, req, null) : undefined} twin={c.kind === "pack" && !!c.read && !c.lockUnclear && c.link === linkNow() && cols.some((x) => x.kind === "stored" && x.address === c.address)} busy={lockedFor("params.reread")} onSave={() => save(c)} onRemove={() => setSources((s) => s.filter((x) => x.id !== c.id))}
                       onTakeNewer={c.newer ? () => { setSources((s) => takeNewer(s, c.id)); setStoredNote(null); } : undefined}
                       onConfirmPatch={c.kind === "pack" && c.path === "uart1" && !c.read?.patch && c.read?.bms_serial && installation && c.link === linkNow() ? () => void confirmPatch(c) : undefined}
                       onRevokePatch={c.kind === "pack" && installation && (c.read?.patch?.source === "flash" || c.read?.patch?.source === "user") ? () => void revokePatch(c) : undefined}
@@ -1066,7 +1067,7 @@ export function ParametersView({ connected, bus, packs, installation, onMarkerCh
                                   <ValueCell key={c.id} c={c} off={false} title={t("par.lockUnclearTip")}>
                                     <span className="text-discharge">{t("par.lockUnclear")}</span>{" "}
                                     {c.address !== undefined && c.link === linkNow() && (
-                                      <button className="text-xs underline disabled:opacity-40" disabled={lockedFor("params.reread")} onClick={() => rereadPack(c.address!)}>{t("par.lockReread")}</button>
+                                      <button className="text-xs underline disabled:opacity-40" {...lockProps(decideUi("params.reread", pf), t)} onClick={() => rereadPack(c.address!)}>{t("par.lockReread")}</button>
                                     )}
                                   </ValueCell>
                                 );
@@ -1110,7 +1111,7 @@ function ColumnHead({ c, twin, busy, requested, holding, onSave, onRemove, onRea
   /** a write whose read-back failed (`requested`); `holding`: on this connection and board, „Erneut lesen und
    *  vergleichen“ (nothing is sent again); otherwise a note that can be dismissed */
   requested?: Requested; holding?: boolean;
-  onVerify?: () => void; onDismiss?: () => void;
+  onVerify?: () => void; onDismiss?: (req: Requested) => void;
 }) {
   const { t, i18n } = useTranslation();
   const pending = c.kind === "pack" && !c.values && !c.error && !c.notRead;
@@ -1175,7 +1176,7 @@ function ColumnHead({ c, twin, busy, requested, holding, onSave, onRemove, onRea
           title={t(holding ? "pw.unverifiedHint" : requested.stale === "otherBoard" ? "pw.unverifiedOtherBoard" : "pw.unverifiedUnchecked")}>
           {t(holding ? "pw.unverified" : "pw.unverifiedOld")}
           {onVerify && <button className="underline" onClick={onVerify}>{t("pw.verify")}</button>}
-          {onDismiss && <button className="underline" onClick={onDismiss}>{t("pw.dismiss")}</button>}
+          {onDismiss && <button className="underline" onClick={() => onDismiss(requested)}>{t("pw.dismiss")}</button>}
         </div>
       )}
       {c.stored?.unconfirmed && (

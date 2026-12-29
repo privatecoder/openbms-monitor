@@ -505,13 +505,13 @@ export function decideUi(action: UiAction, f: UiFacts): UiDecision {
       return otherWrite(f, ...(f.address != null && f.pausedAt === f.address ? ["params", "multi"] as WriteKind[] : ["params"] as WriteKind[])) ? lock("lock.writeRunning") : show();
     case "params.reread":
       if (f.reading) return lock("lock.reading");
-      return paramsWrite(f) ? lock("lock.writeRunning") : show();
+      return paramsWrite(f) || f.writes?.fd ? lock("lock.writeRunning") : show();
     // an open edit does not hold it: the target is another pack, the draft stays (the backend compares fresh before
     // every write anyway)
     case "params.readTarget":
       if (!f.canReadParams) return lock("lock.notConnected");
       if (f.reading) return lock("lock.reading");
-      return paramsWrite(f) || f.writes?.ctl ? lock("lock.writeRunning") : show();
+      return paramsWrite(f) || f.writes?.ctl || f.writes?.fd ? lock("lock.writeRunning") : show();
     case "params.section":
       if (f.section === undefined) return otherWrite(f) ? lock("lock.writeRunning") : show();
       if (otherWrite(f, f.section)) return lock("lock.writeRunning");

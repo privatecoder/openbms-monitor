@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { decideUi, lockProps, type UiDecision, type UiFacts } from "../locks";
 import { useTranslation } from "react-i18next";
 import { ChartLine, FolderOpen, HardDrive } from "lucide-react";
-import { api, isDemo, type HistorySettings, type HistoryStatus, type NotifyStatus } from "../api";
+import { useFeed, useSource } from "../source";
+import { api, isDemo, linkGeneration, type HistorySettings, type HistoryStatus, type NotifyStatus } from "../api";
 import { Sheet, SheetContent } from "../components/ui/sheet";
 import { Button } from "../components/ui/button";
 import { PackPicker, Segmented, Switch, packSections } from "../components/PackPicker";
@@ -13,7 +14,7 @@ import { settingsSync } from "../history/settingsSync";
 import { useSettings } from "../installData";
 import { errorKey } from "../maint";
 import { LOST_RANGE, SPREAD_RANGE, notifySettings, type NotifySettings } from "../notifications";
-import { matchesNone, modeOf, recordsNothing, savedHere, systemOf, targetOf, toggled, withTarget } from "../history/target";
+import { currentRecording, matchesNone, modeOf, recordsNothing, savedHere, systemOf, targetOf, toggled, withTarget } from "../history/target";
 
 const INTERVALS = [0, 60, 300] as const;
 const FULL_DAYS = [7, 30, 90, 365] as const;
@@ -23,6 +24,9 @@ const MINUTE_DAYS = [0, 365, 90] as const;
 export function useHistoryStatus() {
   const [status, setStatus] = useState<HistoryStatus | null>(null);
   const alive = useRef(true);
+  const source = useSource(), feed = useFeed();
+  // Feed restarts advance the generation without another connect. Ignore older feed events on reconnect.
+  const gen = source === "mqtt" ? Math.max(linkGeneration(), feed?.gen ?? 0) : linkGeneration();
   const [sync] = useState(() => settingsSync<HistoryStatus>((s) => { if (alive.current) setStatus(s); }));
   useEffect(() => {
     alive.current = true;
@@ -30,9 +34,9 @@ export function useHistoryStatus() {
     tick();
     const id = window.setInterval(tick, 2000);
     return () => { alive.current = false; window.clearInterval(id); };
-  }, [sync]);
+  }, [sync, gen]);
   const save = (next: HistorySettings) => sync.write(() => api.setHistorySettings(next));
-  return { status, setStatus, save };
+  return { status, current: isDemo ? status : currentRecording(status, gen), setStatus, save };
 }
 
 export const size = (bytes: number) =>
@@ -94,7 +98,7 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, answering, syst
   const mode = modeOf(target, system);
   const chosen = target === null ? packs : target.filter((a) => packs.includes(a));
   // what this connection saved, only when the status is of this installation's connection
-  const here = savedHere(s, scope, target, packs, answering, system && systemAvailable);
+  const here = rec.current && savedHere(rec.current, scope, target, packs, answering, system && systemAvailable);
   const list = (xs: number[]) => xs.map((a) => String(a).padStart(2, "0")).join(", ");
 
   const update = async (next: HistorySettings) => {

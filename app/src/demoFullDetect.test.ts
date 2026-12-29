@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { draftViolations, sameSetting, validate } from "./fullDetect";
 import { demoFd } from "./demo/fullDetect";
 import { lagging, whyNotFull } from "./fullDetectLive";
 
@@ -34,6 +35,16 @@ describe("the preview's mixed bank", () => {
     // the original setting again: the running scenario
     await demoFd.write(1, { mode: "active", threshold_mv: 3520, spread_mv: 20 });
     expect((await demoFd.snapshot(1, false)).snapshot.ext!.blocker).toBe(6);
+  });
+  it("lists stored violations once until a different invalid draft is entered", async () => {
+    for (const address of [5, 6]) {
+      const r = await demoFd.read(address);
+      const stored = r.policy.setting;
+      const lines = (s: typeof stored) => draftViolations(validate(s, r, r.gen), sameSetting(s, stored));
+      expect(r.violations).toHaveLength(address === 5 ? 2 : 1);
+      expect(lines(stored)).toEqual([]);
+      expect(lines({ ...stored, spread_mv: 1 })).toEqual(r.violations);
+    }
   });
   it("shows the requirement's packs: Light without a setting, Full 1.6.7 and the original without the functions", async () => {
     expect((await demoFd.snapshot(2, true)).policy).toBeNull();

@@ -1,4 +1,5 @@
-import type { FdLimits, FdPolicy, FdRead, FdSaved, FdSetting, FdViolation, SnapshotRead } from "./api";
+import { sameSetting } from "./fullDetect";
+import type { FdMode, FdLimits, FdPolicy, FdRead, FdSaved, FdSetting, FdViolation, SnapshotRead } from "./api";
 import { CAP } from "./access";
 import { lagging, SNAPSHOT_POLL_MS } from "./fullDetectLive";
 
@@ -13,11 +14,14 @@ export type Note = { text: string; tone: "ok" | "error"; violations?: FdViolatio
 
 // ---------------------------------------------------------------- the section (Parameters)
 
-export interface SectionState { read: FdRead | null; busy: "read" | "save" | null; note: Note }
+/** Draft controls retain incomplete numeric inputs only for the same identified board and stored setting. */
+interface Draft { mode: FdMode; mv: number | null; spread: number | null }
+export interface SectionState { read: FdRead | null; draft: Draft | null; busy: "read" | "save" | null; note: Note }
 export interface SectionTexts {
   saved: string;
   /** the save's reply or the read after it came from another board, build or connection */
   otherBoard: string;
+  unidentified: string;
   /** a write refused before anything was sent */
   nothingWritten: string;
 }
@@ -34,32 +38,44 @@ export interface SectionDeps {
   onChange: (s: SectionState) => void;
 }
 
-export function sectionCtl(d: SectionDeps) {
+export function sectionCtl(d: SectionDeps, revision?: string) {
   const address = d.address;
   const gen0 = d.gen();
   let seq = 0;
   let disposed = false;
   let saving = false;
-  let state: SectionState = { read: null, busy: null, note: null };
+  let state: SectionState = { read: null, draft: null, busy: null, note: null };
+  let base: FdRead | null = null;
+  let result: { origin: FdRead; note: NonNullable<Note> } | null = null;
+  const same = (a: FdRead, b: FdRead) => !!a.serial && a.serial === b.serial && a.identity.build_id === b.identity.build_id;
   const live = () => !disposed && d.gen() === gen0;
   const emit = (p: Partial<SectionState>) => { state = { ...state, ...p }; if (live()) d.onChange(state); };
 
-  /** `keep`: the note to show with the read (a save's outcome survives the refresh); "same": the note shown now. */
-  async function load(keep: Note | "same" = null, expect?: FdRead): Promise<void> {
-    if (!live() || saving) return;
+  async function load(afterSave = false): Promise<void> {
+    if (!live() || (saving && !afterSave)) return;
     const n = ++seq;
-    const note = keep === "same" ? state.note : keep;
-    emit({ busy: "read", read: null, note });
+    const note = result?.note ?? null;
+    // Do not display a successful save against a new read until its identity is known.
+    emit({ busy: afterSave ? "save" : "read", read: null, note: note?.tone === "error" ? note : null });
     try {
       const r = await d.read(address, gen0);
       if (!live() || seq !== n || r.address !== address || r.gen !== gen0) return;
-      // after a save: the read must still be the board and build the save was made for
-      const other = expect && (r.serial !== expect.serial || r.identity.build_id !== expect.identity.build_id);
-      emit({ read: r, ...(other ? { note: { text: d.texts.otherBoard, tone: "error" as const } } : {}) });
+      const s = r.policy.setting;
+      const draft = base && same(base, r) && sameSetting(base.policy.setting, s) ? state.draft : {
+        mode: s.mode, mv: s.mode === "oem" ? null : s.threshold_mv, spread: s.mode === "oem" ? null : s.spread_mv,
+      };
+      base = r;
+      let shown = note;
+      if (result && !same(result.origin, r)) {
+        const warning = r.serial ? d.texts.otherBoard : d.texts.unidentified;
+        // Never revive an old success on a later refresh. Keep write errors (especially RTN 08) intact.
+        if (result.note.tone === "ok") result.note = { text: warning, tone: "error" };
+        shown = result.note.text === warning ? result.note : { ...result.note, text: result.note.text + " " + warning };
+      }
+      emit({ read: r, draft, note: shown });
     } catch (e) {
       if (!live() || seq !== n) return;
-      // a confirmed outcome stays what it is; the failed refresh is said after it
-      emit({ note: note?.tone === "ok" ? { ...note, after: d.errorText(e) } : { text: [note?.text, d.errorText(e)].filter(Boolean).join(" "), tone: "error", violations: note?.violations } });
+      emit({ note: note ? { ...note, after: d.errorText(e) } : { text: d.errorText(e), tone: "error" } });
     } finally {
       if (live() && seq === n) emit({ busy: null });
     }
@@ -68,11 +84,15 @@ export function sectionCtl(d: SectionDeps) {
   return {
     get state() { return state; },
     get gen() { return gen0; },
-    /** The explicit read (no note kept). */
-    load: () => load(null),
-    /** The pack's parameters, switches or board may have changed: read again, keeping the note; during a save its own
-     *  read after it covers this. */
-    refresh: () => load("same"),
+    edit(change: Partial<Draft>) {
+      if (live() && state.read && state.draft && !state.busy) emit({ draft: { ...state.draft, ...change } });
+    },
+    load: () => { if (!saving) result = null; return load(); },
+    refresh: (next?: string) => {
+      if (next !== undefined && next === revision) return Promise.resolve();
+      revision = next;
+      return load();
+    },
     /** One explicit save; its outcome is shown only after a fresh read of the same board (never merged into older facts). */
     async save(installation: string | null, setting: FdSetting): Promise<void> {
       const r0 = state.read;
@@ -80,17 +100,16 @@ export function sectionCtl(d: SectionDeps) {
       saving = true;
       ++seq;
       emit({ busy: "save", note: null });
-      let outcome: Note;
+      let outcome: NonNullable<Note>;
       try {
         const s = await d.write(installation, address, setting, r0.serial, r0.identity.build_id, gen0);
         outcome = s.address === address && s.gen === gen0 && s.serial === r0.serial ? { text: d.texts.saved, tone: "ok" } : { text: d.texts.otherBoard, tone: "error" };
       } catch (e) {
         outcome = { text: [d.errorText(e), d.preWrite(e) ? d.texts.nothingWritten : ""].filter(Boolean).join(" "), tone: "error", violations: d.violationsOf(e) };
-      } finally {
-        saving = false;
       }
-      // refused, open or done: read again on this connection only, with the outcome kept
-      if (live()) await load(outcome, r0);
+      result = { origin: r0, note: outcome };
+      // Keep the save lock through its identity check. A simultaneous refresh cannot supersede it.
+      try { await load(true); } finally { saving = false; }
     },
     dispose() { disposed = true; seq += 1; },
   };
@@ -98,8 +117,8 @@ export function sectionCtl(d: SectionDeps) {
 
 /** The section's effect setup: a new controller, bound for the buttons, reading at once; the cleanup disposes exactly it
  *  and unbinds it. React StrictMode runs setup, cleanup, setup: the second setup gets a live controller of its own. */
-export function sectionEffect(d: SectionDeps, bind: (c: ReturnType<typeof sectionCtl> | null) => void): () => void {
-  const c = sectionCtl(d);
+export function sectionEffect(d: SectionDeps, bind: (c: ReturnType<typeof sectionCtl> | null) => void, revision?: string): () => void {
+  const c = sectionCtl(d, revision);
   bind(c);
   void c.load();
   return () => { c.dispose(); bind(null); };

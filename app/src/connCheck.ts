@@ -303,18 +303,22 @@ export interface ConnectPlan {
 }
 type Route = Pick<ConnectPlan, "way" | "kind" | "target" | "bus" | "mqtt">;
 
-/** The plan's route as one short text: „USB /dev/x · CAN-Buchse“ or „Home Assistant · user@host:1883 · TLS · seplos“. */
+/** The plan's route as one short text: „USB /dev/x · CAN-Buchse“ or „Home Assistant · user@host:1883 · TLS on · Topic seplos“. */
 export function planRoute(p: Route, t: TFunction): string {
   if (p.way === "mqtt") {
     const m = p.mqtt;
-    return [t("conn.source.mqtt"), `${m.user ? `${m.user}@` : ""}${m.host}:${m.port}`, m.tls ? "TLS" : "", m.base].filter(Boolean).join(" · ");
+    return [t("conn.source.mqtt"), `${m.user ? `${m.user}@` : ""}${m.host}:${m.port}`, t(m.tls ? "conn.tlsOn" : "conn.tlsOff"), t("conn.topicBase", { base: m.base })].filter(Boolean).join(" · ");
   }
   return `${t(`conn.${p.kind}`)} ${p.target.trim()} · ${t(p.bus === "can" ? "conn.busCan" : "conn.busPack")}`;
 }
 
 /** The whole plan as one key: route, installation and pack selection. A confirmation and the connect it sends belong to
  *  exactly this key; any change asks again. */
-export const planKey = (p: Pick<ConnectPlan, "installation" | "packs"> & Route, t: TFunction) => JSON.stringify([p.installation, planRoute(p, t), p.packs]);
+export function planKey(p: Pick<ConnectPlan, "installation" | "packs"> & Route): string {
+  const { host, port, user, tls, base } = p.mqtt;
+  const route = p.way === "mqtt" ? [host, port, user, tls, base] : [p.kind, p.target, p.bus];
+  return JSON.stringify([p.installation, p.way, route, p.packs]);
+}
 
 /** The plan's route when it differs from the one this installation last connected with (`last`, `way`, the broker
  *  `lastMq`): its text, so the change is named and confirmed before connecting; null when it is the same or nothing
@@ -324,7 +328,7 @@ export function planChanged(p: Route, last: LastConn | null, way: Way | null, t:
   const busRoute = (l: LastConn) => planRoute({ ...l, way: "bus", mqtt: p.mqtt }, t);
   if (p.way === "mqtt") {
     if (way !== "mqtt") return last ? busRoute(last) : t(`conn.${way}`);
-    if (!lastMq) return null;
+    if (!lastMq) return t("conn.unknownMqtt");
     const a = mqttRoute({ ...lastMq, password: "" }), b = mqttRoute({ ...p.mqtt, password: "" });
     const same = a.host === b.host && a.port === b.port && a.tls === b.tls && a.base === b.base && a.user === b.user;
     return same ? null : planRoute({ ...p, mqtt: lastMq }, t);

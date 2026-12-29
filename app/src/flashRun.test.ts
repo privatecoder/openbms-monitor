@@ -153,6 +153,16 @@ describe("the post-flash check", () => {
     }
     expect(getRun().post!.rows[0].reread?.error).toBe("timeout");
   });
+  it("a conflicting build without 0x51 overrides the flash match even with equal data", () => {
+    flash(1, { comparison: cmp("incomplete"), evidence: { ambiguous: false, error: null, proof: "stored" } });
+    const id = getRun().post!.id;
+    postReread(id, 1, 1, read({ version: null, identity: "mismatch", mismatch: "different build" }));
+    expect(states()).toEqual([[1, "changed"]]);
+    postReread(id, 1, 1, read({ version: null, identity: "unchecked" }));
+    expect(states()).toEqual([[1, "changed"]]);
+    postReread(id, 1, 1, read());
+    expect(states()).toEqual([[1, "verified"]]);
+  });
   it("a quiet but partial re-read keeps a known difference: a wrong build, or changed data", () => {
     flash(2, { identity: "mismatch", mismatch: "16.05", comparison: cmp("differs") });
     flash(3, { comparison: cmp("differs") });

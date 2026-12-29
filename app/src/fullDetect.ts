@@ -90,6 +90,11 @@ export function fdRevision(read: { parameters: { raw: number }[]; function_switc
   return `${writeEnds}|${r}`;
 }
 
+/** The stored violations already appear above the editor. Only a different draft needs its own list. */
+export function draftViolations(v: FdValidation | null, same: boolean): FdViolation[] {
+  return !same && v?.state === "invalid" ? v.violations : [];
+}
+
 /** Whether a result that just arrived still belongs to the section: the same pack, the same link generation, and the
  *  request was the last one started (`seq`). A late answer for another pack or an earlier connection is dropped. */
 export const accept = (r: { address: number; gen: number }, now: { address: number | null; gen: number; seq: number; mine: number }): boolean =>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HistorySettings, HistoryStatus } from "../api";
-import { matchesNone, modeOf, recordingSince, recordsNothing, savedHere, systemCapability, systemOf, targetOf, toggled, withTarget } from "./target";
+import { currentRecording, matchesNone, modeOf, recordingSince, recordsNothing, savedHere, systemCapability, systemOf, targetOf, toggled, withTarget } from "./target";
 
 const base: HistorySettings = { enabled: true, targets: {}, system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 };
 
@@ -84,6 +84,14 @@ describe("the master's values come from the active source", () => {
 
 describe("the post-flash check's recording line", () => {
   const st = (x: Partial<HistoryStatus>): HistoryStatus => ({ settings: { ...base, enabled: true }, active: true, path: null, bytes: 0, rows: 0, error: null, last_site: "inst-a", ...x });
+  it("waits for this connection after reconnecting to the same installation or restarting the feed", () => {
+    const line = (recorder_gen: number | null, first_row: number | null) =>
+      recordingSince(currentRecording(st({ recorder_gen, first_row }), 8), "inst-a", true, true);
+    expect(line(null, 1000)).toBe("loading");
+    expect(line(7, 1000)).toBe("loading");
+    expect(line(8, null)).toBe("waiting");
+    expect(line(8, 2000)).toEqual({ first: 2000 });
+  });
   it("says loading, off, another installation, nothing here, waiting or the recorder's first row", () => {
     expect(recordingSince(null, "inst-a", true, true)).toBe("loading");
     expect(recordingSince(st({ settings: { ...base, enabled: false } }), "inst-a", true, true)).toBe("off");

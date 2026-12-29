@@ -325,8 +325,10 @@ export const SWITCH_BITS: Record<number, number[]> = {
 /** A parameter history answer (last write, the block it replaced) asked for pack `address` on `link`: only that pack's
  *  column of the same link takes it. A late answer after a change of connection or installation, whose column was read
  *  again on the new link meanwhile, changes nothing. */
-export function withHistory(sources: Source[], address: number, link: string, h: { last_written: number | null; previous: Parameters | null }): Source[] {
-  return sources.map((x) => (x.id === `pack-${address}` && x.link === link ? { ...x, lastWritten: h.last_written, previous: h.previous } : x));
+export function withHistory(sources: Source[], address: number, link: string, read: Parameters, h: { last_written: number | null; previous: Parameters | null }): Source[] {
+  // The array identifies the originating read even when the column gains a patch proof, or two reads share a timestamp.
+  return sources.map((x) => (x.id === `pack-${address}` && x.link === link && x.read && x.read.parameters === read.parameters
+    && (x.read.bms_serial ?? null) === (read.bms_serial ?? null) ? { ...x, lastWritten: h.last_written, previous: h.previous } : x));
 }
 
 /** The empty columns („nicht gelesen“) of the packs on the bus: one per pack without a column, in pack order before the

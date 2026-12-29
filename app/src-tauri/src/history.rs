@@ -275,6 +275,8 @@ pub struct Status {
     pub last_site: Option<String>,
     /// the first row written on that connection (the post-flash check names it, also after leaving the view)
     pub first_row: Option<i64>,
+    /// Generation of the active recorder connection. A disconnected status retains rows for display only.
+    pub recorder_gen: Option<u64>,
     /// the packs with a row written on that connection, and whether a master row was
     pub saved_packs: Vec<u8>,
     pub saved_system: bool,
@@ -314,6 +316,7 @@ pub struct History {
     rows: u64,
     last_row: Option<i64>,
     first_row: Option<i64>,
+    recorder_gen: Option<u64>,
     /// what the current (or last) connection saved: its site, packs and whether master values
     saved: Option<(String, std::collections::BTreeSet<u8>, bool)>,
     error: Option<String>,
@@ -434,6 +437,7 @@ impl History {
             rows: self.rows,
             last_row: self.last_row,
             first_row: self.first_row,
+            recorder_gen: self.recorder_gen,
             last_site: self.saved.as_ref().map(|s| s.0.clone()),
             saved_packs: self.saved.as_ref().map_or(vec![], |s| s.1.iter().copied().collect()),
             saved_system: self.saved.as_ref().is_some_and(|s| s.2),
@@ -459,10 +463,16 @@ impl History {
         Ok(self.status())
     }
 
-    /// A connection is up: rows from now on belong to a new session (created with its first row).
+    #[cfg(test)]
     pub fn connected(&mut self, site: &str, bus: &str) {
+        self.connected_on(site, bus, 1);
+    }
+
+    /// A connection is up: rows from now on belong to a new session (created with its first row).
+    pub fn connected_on(&mut self, site: &str, bus: &str, gen: u64) {
         self.end_session(now_ms());
         self.link = Some((site.to_string(), bus.to_string()));
+        self.recorder_gen = Some(gen);
         // the last save shown is this connection's (none yet)
         self.last_row = None;
         self.first_row = None;
@@ -474,6 +484,7 @@ impl History {
     pub fn disconnected(&mut self) {
         self.end_session(now_ms());
         self.link = None;
+        self.recorder_gen = None;
         self.held = false;
         self.held_reason = None;
     }
@@ -2316,6 +2327,9 @@ mod tests {
         h.pack(13_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
         assert_eq!((h.status().first_row, h.status().last_row), (Some(1000), Some(13_000)));
         h.disconnected();
+        assert_eq!(h.status().recorder_gen, None);
+        h.connected_on("inst-a", "can", 3);
+        assert_eq!((h.status().first_row, h.status().recorder_gen), (None, Some(3)));
         // B connected, no answer yet: nothing of A's is shown as B's
         h.connected("inst-b", "can");
         let s = h.status();

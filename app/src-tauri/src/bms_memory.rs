@@ -722,10 +722,10 @@ pub struct ParamHistory {
 }
 
 #[tauri::command]
-pub fn param_history(state: State<AppState>, address: u8) -> Result<ParamHistory, String> {
+pub fn param_history(state: State<AppState>, address: u8, expected: Option<String>) -> Result<ParamHistory, String> {
     let l = link_now(&state);
     let Some(inst) = l.installation else { return Ok(ParamHistory { last_written: None, previous: None }) };
-    let w = crate::maint::with_store(&state, |s| s.last_write(&inst, address)).map_err(|e| format!("{e:?}"))?;
+    let w = crate::maint::with_store(&state, |s| s.last_write(&inst, address, expected.as_deref())).map_err(|e| format!("{e:?}"))?;
     Ok(ParamHistory { last_written: w.at, previous: w.previous.and_then(|b| Parameters::parse(&b).ok()) })
 }
 

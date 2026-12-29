@@ -207,7 +207,7 @@ export interface HistoryStatus { settings: HistorySettings; active: boolean; pat
    *  rows of and whether it saved master values */
   last_row?: number | null; last_site?: string | null; saved_packs?: number[]; saved_system?: boolean; preparing?: boolean; held?: boolean;
   /** the first row written on that connection (kept until it ends) */
-  first_row?: number | null;
+  first_row?: number | null; recorder_gen?: number | null;
   /** why it waits: no read decided yet, only boards this installation does not know yet (until „Übernehmen“), a pack of another installation */
   held_reason?: "pending" | "confirm" | "foreign" | null; error: string | null }
 /** the frame capture under Diagnosis; `full`: it stopped itself at that limit */
@@ -578,7 +578,7 @@ export interface FeedPack { address: number; device: DeviceInfo | null; battery_
 /** The add-on's feed (event "feed"): "waiting" for the first measurement, "live", "off" (switched off in the add-on),
  *  "offline" (the add-on reports itself gone), "broker" (the broker connection failed, `link_error`; it reconnects), "denied" (the broker refused the subscription).
  *  `skew_ms`: its clock minus the Monitor's. */
-export interface FeedState { state: "waiting" | "live" | "off" | "offline" | "broker" | "denied"; boot: string | null; boot_changed: boolean; skew_ms: number | null;
+export interface FeedState { gen?: number; state: "waiting" | "live" | "off" | "offline" | "broker" | "denied"; boot: string | null; boot_changed: boolean; skew_ms: number | null;
   /** the bus the add-on polls (its meta): "uart1" the CAN socket (with the master's values), "uart0" RS485-1/2 */
   bus?: string | null;
   version_error: string | null; link_error?: string | null; packs: FeedPack[] }
@@ -746,7 +746,7 @@ const tauriApi = {
   writeParameters: (address: number, base: Wire, edited: Wire, restore: boolean, serial?: string | null, hardStop = false) => written(address, invoke<{ value: ParamWrite; unchecked: boolean }>("write_parameters", { address, base, edited, restore, serial: serial ?? null, hardStop, installation: chosen })),
   /** After the user confirmed it: the board row at `address` a CAN socket write found still listed is no longer there. */
   bankMarkGone: (address: number, board: number, at: number | null, gen: number) => invoke<boolean>("bank_mark_gone", { installation: chosen, address, board, at, gen }),
-  paramHistory: (address: number) => invoke<ParamHistory>("param_history", { address }),
+  paramHistory: (address: number, expected: string | null) => invoke<ParamHistory>("param_history", { address, expected }),
   /** RS485-1/2 only: 0xA3 (battery) / 0xA5 (BMS), read back; a refusal fails like `bmsCalibrate` */
   writeName: (address: number, expected: string, name: string) => written(address, invoke<{ value: NameWrite; unchecked: boolean }>("write_name", { address, expected, name, installation: chosen })),
   setSerial: (address: number, which: "battery" | "bms", text: string) => written(address, invoke<{ value: SerialSet; unchecked: boolean }>("set_serial", { address, which, text, installation: chosen })),

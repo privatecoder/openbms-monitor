@@ -105,15 +105,24 @@ describe("deviating", () => {
 });
 
 describe("a late parameter history", () => {
+  it("accepts a serial omitted on the same RS485 read as null", () => {
+    const read = { address: 1, parameters: [], device_name: "", function_switches: [] };
+    const col: Source = { id: "pack-1", kind: "pack", label: "01", link: "L", read: { ...read, bms_serial: null } };
+    expect(withHistory([col], 1, "L", read, { last_written: 5, previous: null })[0].lastWritten).toBe(5);
+  });
   it("only the pack's column of the link it was asked on takes it", () => {
     const prev = { address: 1 } as unknown as Parameters;
+    const read = { ...prev, parameters: [], bms_serial: "SYN-B" };
     const cols: Source[] = [
-      { id: "pack-1", kind: "pack", label: "01", link: "inst-b|2" },
+      { id: "pack-1", kind: "pack", label: "01", link: "inst-b|2", read },
       { id: "pack-2", kind: "pack", label: "02", link: "inst-a|1" },
     ];
     // asked for pack 1 on A's link; pack 1 meanwhile read on B's: nothing changes
-    expect(withHistory(cols, 1, "inst-a|1", { last_written: 5, previous: prev })).toEqual(cols);
-    const same = withHistory(cols, 1, "inst-b|2", { last_written: 5, previous: prev });
+    expect(withHistory(cols, 1, "inst-a|1", read, { last_written: 5, previous: prev })).toEqual(cols);
+    for (const old of [{ ...read, bms_serial: "SYN-A" }, { ...read, parameters: [] }]) {
+      expect(withHistory(cols, 1, "inst-b|2", old, { last_written: 5, previous: prev })).toEqual(cols);
+    }
+    const same = withHistory(cols, 1, "inst-b|2", read, { last_written: 5, previous: prev });
     expect(same[0].previous).toBe(prev);
     expect(same[1].previous).toBeUndefined();
   });

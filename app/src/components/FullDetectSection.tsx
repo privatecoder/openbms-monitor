@@ -3,10 +3,10 @@ import { useTranslation } from "react-i18next";
 import { BatteryFull } from "lucide-react";
 import { api, isDemo, linkGeneration, type Bus, type FdMode, type FdViolation } from "../api";
 import { accessHint } from "../access";
-import { FD_SPREADS, FD_THRESHOLDS, effectiveView, fdKey, localCvlDv, offerOf, packCv, sameSetting, settingOf, validSetting, validate, violationText } from "../fullDetect";
+import { FD_SPREADS, FD_THRESHOLDS, draftViolations, effectiveView, fdKey, localCvlDv, offerOf, packCv, sameSetting, settingOf, validSetting, validate, violationText } from "../fullDetect";
 import { sectionEffect, type sectionCtl, type SectionState } from "../fullDetectCtl";
 
-const EMPTY: SectionState = { read: null, busy: null, note: null };
+const EMPTY: SectionState = { read: null, draft: null, busy: null, note: null };
 /** The backend's refusals after its 64/0B left (everything else from a write came before sending). */
 const AFTER_SEND = new Set(["fd-denied", "fd-invalid-fw", "fd-persist", "fd-unknown", "fd-readback-differs", "fd-readback-failed"]);
 const preWrite = (e: unknown) => { const k = uart1Error(e)?.error; return k !== undefined && !AFTER_SEND.has(k); };
@@ -56,41 +56,21 @@ export function FullDetectSection({ address, known, connected, bus, installation
     return sectionEffect({
       address, gen: linkGeneration, read: (a, gen) => api.fullDetectRead(a, gen), write: api.fullDetectWrite,
       errorText: (e) => errorText(e, t), violationsOf: (e) => uart1Error(e)?.violations, preWrite: (e) => preWrite(e),
-      texts: { saved: t("fd.saved"), otherBoard: t("fd.otherBoard"), nothingWritten: t("fd.nothingWritten") },
+      texts: { saved: t("fd.saved"), otherBoard: t("fd.otherBoard"), unidentified: t("fd.unidentified"), nothingWritten: t("fd.nothingWritten") },
       onChange: (s) => setHeld({ key, s }),
-    }, (c) => { ctl.current = c; });
+    }, (c) => { ctl.current = c; }, revision);
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
   // the pack's parameters, switches or board changed, or a write ended: read again (the draft stays)
-  const lastRevision = useRef(revision);
-  useEffect(() => {
-    if (lastRevision.current === revision) return;
-    lastRevision.current = revision;
-    void ctl.current?.refresh();
-  }, [revision]);
+  useEffect(() => { void ctl.current?.refresh(revision); }, [revision]);
   // shown only for the subject it was read for: nothing of the previous pack during a switch
   const st = held.key === key ? held.s : EMPTY;
   const { read, busy, note } = st;
-  const [mode, setMode] = useState<FdMode>("oem");
-  const [mv, setMv] = useState<number | null>(null);
-  const [spread, setSpread] = useState<number | null>(null);
+  const { mode, mv, spread } = st.draft ?? { mode: "oem", mv: null, spread: null };
   useEffect(() => onBusy?.(busy === "save"), [busy]); // eslint-disable-line react-hooks/exhaustive-deps
   const n = (x: number, d: number) => new Intl.NumberFormat(i18n.language, { minimumFractionDigits: d, maximumFractionDigits: d }).format(x);
   const volts = (mvx: number) => `${n(mvx / 1000, 3)} V`;
   const cv = (c: number) => `${n(c / 100, 2)} V`;
 
-  // the controls start from each confirmed read, never from defaults; a draft stays while the stored setting is the one it
-  // started from (a re-read after an unrelated write), and is checked again against the new limits
-  const base = useRef<{ key: string; s: string } | null>(null);
-  useEffect(() => {
-    if (!read) return;
-    const s = read.policy.setting;
-    const id = `${s.mode}|${s.threshold_mv}|${s.spread_mv}`;
-    if (base.current?.key === key && base.current.s === id) return;
-    base.current = { key, s: id };
-    setMode(s.mode);
-    setMv(s.mode !== "oem" ? s.threshold_mv : null);
-    setSpread(s.mode !== "oem" ? s.spread_mv : null);
-  }, [read, key]);
   const load = () => void ctl.current?.load();
 
   if (address === null) return null;
@@ -125,9 +105,11 @@ export function FullDetectSection({ address, known, connected, bus, installation
   // Group0 bit 0 gates only the CAN socket's way (the firmware checks it before the setting, also for OEM)
   const writeLocked = !isDemo && read?.channel === "uart1" && read.group0 !== null && (read.group0 & 1) === 0;
   const edit = decideUi("fd.edit", { ...facts, busy: busy !== null });
+  const same = !!read && ready && sameSetting(setting, read.policy.setting);
+  const violations = draftViolations(v, same);
   const save = decideUi("fd.save", {
     ...facts, busy: busy !== null, held: !!locked, available: !!read, target: !!read?.serial, writeLocked, ready, oem: mode === "oem",
-    invalid: v?.state === "invalid", unknownLimits: v?.state === "unknown", same: !!read && ready && sameSetting(setting, read.policy.setting),
+    invalid: v?.state === "invalid", unknownLimits: v?.state === "unknown", same,
   });
   const reread = decideUi("fd.read", { ...facts, busy: busy !== null, held: !!locked });
   const run = () => { if (read?.serial && ready) void ctl.current?.save(installation, setting); };
@@ -147,7 +129,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
     <div className="space-y-2 border-t border-line pt-3 text-sm">
       <SectionHead icon={BatteryFull} title={t("fd.title")} help="topic.fullDetect" onReload={load} reloading={busy === "read"}
         reloadDisabled={reread.locked} reloadLabel={t("fd.read")} />
-      {busy === "read" ? <StatusLine>{t("fd.reading")}</StatusLine>
+      {busy && !read ? <StatusLine>{t("fd.reading")}</StatusLine>
         : read && eff ? (
           <>
             <StatusLine>{stored} <span className="text-muted">· {read.identity.version}</span></StatusLine>
@@ -165,7 +147,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
       {read && edit.visible && (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <Segmented value={mode} onChange={(x) => setMode(x as FdMode)} disabled={edit.locked} title={edit.locked ? t(edit.reason?.key ?? "") : undefined}
+            <Segmented value={mode} onChange={(x) => ctl.current?.edit({ mode: x as FdMode })} disabled={edit.locked} title={edit.locked ? t(edit.reason?.key ?? "") : undefined}
               items={(["oem", "monitor", "active"] as const).map((m) => [m, t(`fd.mode.${m}`)] as [string, string])} />
             <span className="text-muted">{t(`fd.modeHint.${mode}`)}</span>
           </div>
@@ -173,7 +155,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
             <label className="flex items-center gap-2">
               <span>{t("fd.threshold")}</span>
               <select className={select} value={mode === "oem" || mv === null ? "" : String(mv)} disabled={edit.locked || mode === "oem"}
-                onChange={(e) => setMv(e.target.value ? Number(e.target.value) : null)} aria-invalid={mode !== "oem" && mv === null}>
+                onChange={(e) => ctl.current?.edit({ mv: e.target.value ? Number(e.target.value) : null })} aria-invalid={mode !== "oem" && mv === null}>
                 <option value="">—</option>
                 {FD_THRESHOLDS.map((x) => <option key={x} value={x}>{volts(x)}</option>)}
               </select>
@@ -181,7 +163,7 @@ export function FullDetectSection({ address, known, connected, bus, installation
             <label className="flex items-center gap-2">
               <span>{t("fd.spread")}</span>
               <select className={select} value={mode === "oem" || spread === null ? "" : String(spread)} disabled={edit.locked || mode === "oem"}
-                onChange={(e) => setSpread(e.target.value ? Number(e.target.value) : null)} aria-invalid={mode !== "oem" && spread === null}>
+                onChange={(e) => ctl.current?.edit({ spread: e.target.value ? Number(e.target.value) : null })} aria-invalid={mode !== "oem" && spread === null}>
                 <option value="">—</option>
                 {FD_SPREADS.map((x) => <option key={x} value={x}>{x === 0 ? t("fd.off") : `${x} mV`}</option>)}
               </select>
@@ -191,8 +173,8 @@ export function FullDetectSection({ address, known, connected, bus, installation
           {mode !== "oem" && mv !== null && lim && cells !== null && (
             <StatusLine>{t("fd.pack", { n: cells, v: volts(mv), pack: cv(packCv(cells, mv)), p14: cv(lim.p14_cv), cvl: cv(localCvlDv(lim.p14_cv) * 10) })}</StatusLine>
           )}
-          {mode !== "oem" && ready && v?.state === "invalid" && (
-            <ul className="ml-5 max-w-3xl list-disc text-alarm">{v.violations.map((x, i) => <li key={i}>{vt(x)}</li>)}</ul>
+          {mode !== "oem" && ready && violations.length > 0 && (
+            <ul className="ml-5 max-w-3xl list-disc text-alarm">{violations.map((x, i) => <li key={i}>{vt(x)}</li>)}</ul>
           )}
           {mode !== "oem" && v?.state === "unknown" && <StatusLine tone="warn">{t("fd.noLimits")}</StatusLine>}
         </div>

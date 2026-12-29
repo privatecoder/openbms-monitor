@@ -223,10 +223,18 @@ export function fullRequests() {
  *  They stay from the column as it was unless the new read brings its own. */
 export function keepProof(prev: Source | undefined, next: Source): Source {
   if (!prev?.read || !next.read || prev.link !== next.link || prev.address !== next.address) return next;
+  if (next.read.bms_serial !== undefined && next.read.bms_serial !== prev.read.bms_serial) return next;
   const read = { ...next.read };
   if (read.patch === undefined && prev.read.patch !== undefined) read.patch = prev.read.patch;
   if (read.bms_serial === undefined && prev.read.bms_serial !== undefined) read.bms_serial = prev.read.bms_serial;
   return { ...next, read };
+}
+
+/** A fresh CAN read carries its own String 2 (null when missing). Checked write replies omit it. */
+export function replacePack(prev: Source, next: Source): Source {
+  const col = keepProof(prev, next);
+  if (prev.link !== next.link || (next.path === "uart1" && (!col.read?.bms_serial || col.read.bms_serial !== prev.read?.bms_serial))) return col;
+  return { ...col, lastWritten: prev.lastWritten, previous: prev.previous };
 }
 
 /** A pack column after a write over the CAN socket (the answer carries the block before it): a read-back becomes the
@@ -283,6 +291,10 @@ export function replacedBoards(bound: { address: number; serial: string | null }
 /** Open unconfirmed writes per address: one per board, so a write to a new board at the address never drops the open
  *  one of the board before. A new request replaces only an earlier one of the same known board. */
 export const withRequest = (list: Requested[], r: Requested): Requested[] => [...list.filter((x) => !(r.serial && x.serial === r.serial)), r];
+
+/** Settle or dismiss exactly the shown request. A newer answer may have replaced it meanwhile. */
+export const updateRequest = (list: Requested[], req: Requested, next: Requested | null): Requested[] =>
+  list.flatMap((x) => (x === req ? (next ? [next] : []) : [x]));
 
 /** An open unconfirmed write holds its pack (no edit, no copy, no target, no second write) on its own connection while
  *  no read showed another board there; otherwise it is a visible note that can be dismissed. */
