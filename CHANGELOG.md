@@ -45,6 +45,35 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - Installations: a failed wiring save is shown with "Save again".
 - Installations: opening another installation (or its stored parameter states) while one is connected asks once to disconnect it.
 - Installations: the ZIP export re-checks the recording and names the rows and span it took; the import result names every setting kept from the destination and points to its ports.
+- Post-flash check: a pack is confirmed only when its image's identity and version, its stored values and the stored proof all check out; a re-read checks the identity again and never settles a row from an equal comparison alone.
+- Post-flash check: a pack that went silent stays listed, each row compares against its own flash and image, and an open bootloader record shows as its own state.
+- Post-flash check: reads never stop a running monitor, stop when the check ends or the monitor connects, and a failed bus listen is no longer shown as traffic.
+- Post-flash check: „Connect again“ shows the installation, port and pack selection it will use, asks before using another port than last time, and shows why it cannot connect.
+- Post-flash check: clock, access ways, hard stop and CCL step are listed as not checked, and the recording shows its first new row after reconnecting.
+- Firmware: after a bench flash or a recovery the result points to a new search instead of the post-flash check; the result stays after leaving the view.
+- Firmware: a recovery with a custom image names its file, digest and port at the confirmation.
+- Firmware: progress and results always belong to the run that was started, also when its end arrives before the start's answer.
+- Pack bus panel: a pack search never stops the monitor, and „Stop monitoring and check the bus“ applies only to the monitor that was running when it was clicked.
+- Connection: a fixed pack selection polls only its packs, also over the CAN socket; packs found elsewhere are only offered.
+- Connection: „Poll them too“ keeps the values of the polled packs and stays in the current view; it changes nothing when the connection ended meanwhile.
+- Connection: a failed reconnect to a broker no longer shows the running Home Assistant feed as disconnected.
+- Connection: a failed firmware profile check shows the error and marks the line as the last known state.
+- BMS history: original firmware on the CAN socket shows the history read as not offered instead of asking again forever.
+- Parameters: the clock buttons and the sidebar's bus search say why they are locked.
+- Recording: the links to History and storage say why they wait while a flash holds the port.
+- A parameter write whose read-back failed stays marked "Write unconfirmed" through failed and full reads. Only a read of the same board confirms it, and until then the pack is not edited, copied or written again.
+- "Read target now" in the multi-pack picker only reads; tick the pack yourself. Writing waits while a read runs.
+- The multi-pack confirmation lists each pack's own changes and shows kept Group0 bits with that pack's value.
+- Parameter columns of an earlier connection keep their "before" label and read time, also in "Take values from".
+- Retrying a serial number or name read after a write without read-back confirms the write and updates the pack view.
+- Recording: the master values are chosen per installation, and "Master only" is not offered on a connection without master values.
+- Recording: the earlier pack filter for all installations now applies to each installation that has recorded. New installations record every pack. A notice in the recording says so once.
+- Recording shows the last save and the saved packs of the current connection's installation only, and names chosen packs that are polled but not yet stored.
+- Diagnosis compares only packs with current values. Pairs left out are named, and a pack left out of a zeroing shows its older zero time. Zero and measure say why they wait.
+- The installation export names the rows and span it actually exported.
+- "View only" no longer offers a broker that an earlier version kept for it, and that broker and its password are removed.
+- The dashboard compares the bank's cell limits when all packs the master polls are listed (from its slave count). Without that count it falls back to the capacity check.
+- The prompt to disconnect and open another installation names "View only" when no installation is connected.
 
 ## 0.4.6-beta — 2026-11-28
 
