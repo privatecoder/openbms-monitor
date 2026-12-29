@@ -444,6 +444,59 @@ fn the_newest_block_is_the_newest_by_time() {
 }
 
 #[test]
+fn sessions_tell_live_from_imported_by_the_writers_without_any_file_name() {
+    let dir = crate::fixture::temp_dir("tools-sessions");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    // an import file literally named "live", one with an empty name, a live RS485 session, an unknown combination
+    h.execute_batch(&format!(
+        "INSERT INTO sessions(id, site, bus, source, first, last) VALUES (10, 'inst-a', '', 'live', {b}, {b}), (11, 'inst-a', '', '', {b1}, {b1}),
+           (12, 'inst-a', 'pack', 'live', {b2}, NULL), (13, 'inst-a', 'can', 'Private name.jsonl', {b3}, {b3}), (14, 'inst-a', 'pack', 'live', NULL, NULL);",
+        b = base + 1, b1 = base + 2, b2 = base + 3, b3 = base + 4
+    ))
+    .unwrap();
+    let mut c = ctx(&dir, 10);
+    let args = json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 86_400_000), "limit": 2 });
+    let p1 = rec::recording_sessions(&c, &args).unwrap().value;
+    assert_eq!(p1["sessions_total"], 5, "the session without rows is not counted");
+    assert!(p1["last_event_t"].is_string());
+    let mut all = p1["sessions"].as_array().unwrap().clone();
+    // a session written after the first page stays out (the high-water mark)
+    h.execute(&format!("INSERT INTO sessions(id, site, bus, source, first, last) VALUES (20, 'inst-a', 'mqtt', 'live', {}, {})", base + 2, base + 2), []).unwrap();
+    let mut a = args.clone();
+    let mut cursor = p1["cursor"].clone();
+    while cursor.is_string() {
+        a["cursor"] = cursor;
+        let p = rec::recording_sessions(&c, &a).unwrap().value;
+        assert!(p.get("sessions_total").is_none(), "counted on the first page only");
+        all.extend(p["sessions"].as_array().unwrap().iter().cloned());
+        cursor = p["cursor"].clone();
+    }
+    let kinds: Vec<(Value, Value)> = all.iter().map(|s| (s["bus"].clone(), s["source"].clone())).collect();
+    assert_eq!(kinds, vec![(json!("unknown"), json!("unknown")), (Value::Null, json!("import")), (Value::Null, json!("import")), (json!("rs485"), json!("live")), (json!("can"), json!("unknown"))]);
+    assert!(!serde_json::to_string(&all).unwrap().contains("Private"));
+    // a cursor is not taken over by a narrowed scope
+    a["cursor"] = p1["cursor"].clone();
+    c.policy.scope = crate::policy::Scope::Only { installations: ["inst-a".to_string()].into() };
+    assert_eq!(rec::recording_sessions(&c, &a).err().unwrap().code, Code::UnknownInstallation, "the scope narrowed: refused like an unknown installation");
+}
+
+#[test]
+fn system_rows_page_through_at_most_two_days() {
+    let dir = crate::fixture::temp_dir("tools-system-rows");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 10);
+    let mut args = json!({ "installation": "inst-a", "from": t(base), "to": t(base + 7_200_000), "limit": 300 });
+    let p1 = rec::system_rows(&c, &args).unwrap().value;
+    let rows = p1["rows"].as_array().unwrap();
+    assert_eq!((rows.len(), rows[0]["ccl_a"].as_f64(), rows[0]["cell_max_v"].as_f64(), rows[0]["resolution"].as_str()), (300, Some(100.0), Some(3.31), Some("raw_or_minute")));
+    args["cursor"] = p1["cursor"].clone();
+    let p2 = rec::system_rows(&c, &args).unwrap().value;
+    assert!(p2["rows"][0]["t_ms"].as_i64() > rows[299]["t_ms"].as_i64());
+    assert_eq!(rec::system_rows(&c, &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 3 * 86_400_000) })).err().unwrap().code, Code::InvalidArgument);
+}
+
+#[test]
 fn the_new_series_are_reduced_like_the_rows_and_the_defaults_stay() {
     let dir = crate::fixture::temp_dir("tools-series");
     let base = crate::fixture::rich(&dir, POLICY);

@@ -275,6 +275,9 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert_eq!(fw["places"][1]["observed"]["ext"]["build_ref"], "unlisted-1", "an unlisted build only by reference");
     assert_eq!(fw["places"][2]["bootloader_pending"]["board"], "current");
     assert_eq!(fw["master"]["release"], "EMU1101-EXT Full 1.6.8");
+    let sessions = m.ok("recording_sessions", json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 7_200_000) }));
+    assert_eq!((sessions["sessions"][0]["bus"].as_str(), sessions["sessions"][0]["source"].as_str()), (Some("unknown"), Some("unknown")), "no bus text, no file name");
+    assert!(m.ok("system_rows", json!({ "installation": "inst-a", "from": t(base), "to": t(base + 600_000) }))["rows"].as_array().unwrap().len() > 10);
     let ds = m.ok("cell_datasheet", json!({}));
     assert!(ds["models"].as_array().unwrap().iter().any(|x| x["id"] == "User model 1" && x["capacity"]["nominal_ah"] == 100));
     assert!(m.ok("help_topic", json!({ "id": "topic.healthReport", "lang": "de" }))["page"].is_string());

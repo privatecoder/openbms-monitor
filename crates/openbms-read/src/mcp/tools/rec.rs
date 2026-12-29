@@ -274,6 +274,114 @@ pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out { value: json!({ "pack": pack, "rows": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
+/// The master's stored rows over at most 2 days, oldest first. A row with more than one sample is a minute row; one
+/// sample may be either (this layout does not tell).
+pub fn system_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
+    let inst = installation(ctx, args)?;
+    let (from, to) = range(args, None)?;
+    if to - from > 2 * DAY_MS {
+        return Err(Fail::arg("to"));
+    }
+    let limit = opt_u64(args, "limit", 100, 300)? as usize;
+    let filter = filter_hash(args, &["from", "to"]);
+    let resume = Cursor::resume(super::cursor_arg(args)?, "system_rows", &inst.id, ctx.policy.scope_tag(), filter, 1..=1)?;
+    let h = ctx.history()?;
+    let Some(sid) = site_id(&h, &inst.id)? else { return Ok(Out { value: json!({ "rows": [], "cursor": null }), insts: vec![inst.id], live: false }) };
+    let hwm = match &resume {
+        Some(c) => c.hwm,
+        None => h.conn.query_row("SELECT IFNULL(MAX(t), 0) FROM system WHERE site = ?1 AND t >= ?2 AND t <= ?3", params![sid, from, to], |r| r.get(0)).or_fail()?,
+    };
+    let after = match &resume {
+        Some(c) if (from - 1..=to).contains(&c.key[0]) => c.key[0],
+        Some(_) => return Err(Fail::arg("cursor")),
+        None => from - 1,
+    };
+    let mut st = h
+        .conn
+        .prepare("SELECT t, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE site = ?1 AND t > ?2 AND t >= ?6 AND t <= ?3 AND t <= ?4 ORDER BY t LIMIT ?5")
+        .or_fail()?;
+    let mut rows = st.query(params![sid, after, to, hwm, limit as i64 + 1, from]).or_fail()?;
+    let mut budget = Budget::new(1024);
+    let (mut items, mut next, mut last) = (vec![], None, after);
+    while let Some(r) = rows.next().or_fail()? {
+        let g = |i: usize| r.get::<_, Option<i64>>(i).or_fail();
+        let t: i64 = r.get(0).or_fail()?;
+        let n: i64 = r.get(1).or_fail()?;
+        let item = json!({ "t": out::t(t), "t_ms": t, "n": n, "resolution": if n > 1 { "minute" } else { "raw_or_minute" },
+            "current_a": out::a(g(2)?), "soc_pct": out::pct_permille(g(3)?), "voltage_v": out::v_10mv(g(4)?), "ccl_a": out::a(g(5)?), "dcl_a": out::a(g(6)?), "cvl_v": out::v_10mv(g(7)?),
+            "cell_max_v": out::v_mv(g(8)?), "cell_min_v": out::v_mv(g(9)?) });
+        if items.len() == limit || !budget.take(&item) {
+            if items.is_empty() {
+                return Err(Fail::new(Code::RangeTooLarge, 143));
+            }
+            next = Some(Cursor { tool: "system_rows".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![last], hwm }.encode());
+            break;
+        }
+        last = t;
+        items.push(item);
+    }
+    Ok(Out { value: json!({ "rows": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
+}
+
+/// The bus a session was recorded on, as the only words that leave: the pack bus, the CAN socket, the feed; empty (an
+/// import) is none.
+fn session_bus(bus: &str) -> Value {
+    match bus {
+        "pack" => json!("rs485"),
+        "can" => json!("can"),
+        "mqtt" => json!("mqtt"),
+        "" => Value::Null,
+        _ => json!("unknown"),
+    }
+}
+
+/// Recording sessions overlapping [from, to], oldest first: their span, bus and whether recorded live or imported
+/// (classified in SQL by the writers' combinations, so no file name is read). The first page also counts them and
+/// gives the newest event start.
+pub fn recording_sessions(ctx: &Ctx, args: &Value) -> Res<Out> {
+    let inst = installation(ctx, args)?;
+    let (from, to) = range(args, None)?;
+    let limit = opt_u64(args, "limit", 100, 100)? as usize;
+    let filter = filter_hash(args, &["from", "to"]);
+    let resume = Cursor::resume(super::cursor_arg(args)?, "recording_sessions", &inst.id, ctx.policy.scope_tag(), filter, 2..=2)?;
+    let h = ctx.history()?;
+    const SPAN: &str = "site = ?1 AND first IS NOT NULL AND first <= ?3 AND COALESCE(last, first) >= ?2";
+    let hwm: i64 = match &resume {
+        Some(c) => c.hwm,
+        None => h.conn.query_row(&format!("SELECT IFNULL(MAX(id), 0) FROM sessions WHERE {SPAN}"), params![inst.id, from, to], |r| r.get(0)).or_fail()?,
+    };
+    let after = resume.as_ref().map_or((i64::MIN, i64::MIN), |c| (c.key[0], c.key[1]));
+    let mut st = h
+        .conn
+        .prepare(&format!(
+            "SELECT id, first, last, bus, CASE WHEN bus = '' THEN 'import' WHEN source = 'live' THEN 'live' ELSE 'unknown' END FROM sessions
+             WHERE {SPAN} AND id <= ?4 AND (first > ?5 OR (first = ?5 AND id > ?6)) ORDER BY first, id LIMIT ?7"
+        ))
+        .or_fail()?;
+    let mut rows = st.query(params![inst.id, from, to, hwm, after.0, after.1, limit as i64 + 1]).or_fail()?;
+    let (mut items, mut next, mut last) = (vec![], None, after);
+    while let Some(r) = rows.next().or_fail()? {
+        let (id, first, end, bus, source): (i64, i64, Option<i64>, String, String) = (r.get(0).or_fail()?, r.get(1).or_fail()?, r.get(2).or_fail()?, r.get(3).or_fail()?, r.get(4).or_fail()?);
+        if items.len() == limit {
+            next = Some(Cursor { tool: "recording_sessions".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![last.0, last.1], hwm }.encode());
+            break;
+        }
+        last = (first, id);
+        items.push(json!({ "first_t": out::t(first), "last_t": out::t_opt(end), "bus": session_bus(&bus), "source": catalog::known(Some(&source), &["live", "import"]) }));
+    }
+    let mut v = json!({ "sessions": items, "cursor": next, "time_zone": out::time_zone() });
+    if resume.is_none() {
+        let total: i64 = h.conn.query_row(&format!("SELECT COUNT(*) FROM sessions WHERE {SPAN} AND id <= ?4"), params![inst.id, from, to, hwm], |r| r.get(0)).or_fail()?;
+        let last_event: Option<i64> = h
+            .conn
+            .query_row("SELECT MAX(start) FROM events WHERE session IN (SELECT id FROM sessions WHERE site = ?1) AND start >= ?2 AND start <= ?3", params![inst.id, from, to], |r| r.get(0))
+            .or_fail()?;
+        v["sessions_total"] = json!(total);
+        v["last_event_t"] = out::t_opt(last_event);
+    }
+    Ok(Out { value: v, insts: vec![inst.id], live: false })
+}
+
 pub fn events(ctx: &Ctx, args: &Value) -> Res<Out> {
     let inst = installation(ctx, args)?;
     let (from, to) = range(args, None)?;

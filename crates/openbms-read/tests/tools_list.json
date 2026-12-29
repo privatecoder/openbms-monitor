@@ -329,6 +329,98 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "Stored rows of the master's values (current, SOC, voltage, CCL, DCL, CVL, cell extremes); at most 2 days per call.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "system_rows",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Recording sessions overlapping a period: span, bus, live or imported; the first page counts them and gives the newest event start.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "recording_sessions",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Alarms and states with start and end (catalog keys, severity, help id and title).",
       "inputSchema": {
         "additionalProperties": false,
