@@ -1,0 +1,12 @@
+---
+title: KI-Zugriff (MCP)
+short: Lässt ein KI-Programm die gespeicherten Daten und die Live-Werte der App lesen. Standardmäßig aus.
+related: topic.storage, topic.recording, topic.healthReport, topic.installations
+---
+- **Was es ist:** Ein KI-Programm wie Claude Code oder Claude Desktop startet die installierte App mit `--mcp` und fragt über das Model Context Protocol (MCP) nach Daten: Anlagen, Aufzeichnung, Gesundheitsbericht, Zellanalyse, Meldungen, gespeicherte Parameterstände, das Archiv der Packs, Firmware-Protokolle, Zelldatenblätter und die Hilfe. Die Live-Werte kommen aus dem Speicher der laufenden App.
+- **Nur lesen:** Der Zugriff ändert keine Datei der App, schreibt nichts auf ein Pack und löst keine Abfrage am Bus aus. Die Live-Werte sind das, was die App ohnehin gerade abfragt.
+- **Was die KI sieht:** Die Antworten gehen an den Anbieter des KI-Programms. Anlagen, Gruppen, Geräte und eigene Zellmodelle heißen dort neutral (`Installation 2`, `Group 1`, `Device 1`, `User model 1`); Namen, Adressen von Gateways, Dateinamen und Notizen gehen nicht hinaus. Welche Bezeichnung zu welcher Anlage gehört, zeigt dieser Abschnitt. Seriennummern erscheinen nur mit ihren letzten 4 Zeichen, außer du schaltest volle Seriennummern ein.
+- **Schalter:** **Zugriff erlauben** (aus: das KI-Programm bekommt nichts). **Freigegeben:** alle Anlagen oder nur gewählte; mit „Nur ansehen“ verbundene Live-Werte nur bei allen Anlagen. Eine gelöschte oder zusammengeführte Anlage verliert ihre Freigabe. **SQL-Abfragen (Experte):** freie, nur lesende Abfragen auf die Zahlen der Aufzeichnung; nur mit allen Anlagen freigegeben. Nach dem Umschalten das KI-Programm neu verbinden.
+- **Einrichten:** Den Eintrag aus diesem Abschnitt kopieren (er enthält den Pfad zur App) und im KI-Programm eintragen: in Claude Code in `.mcp.json` oder mit `claude mcp add`, in Claude Desktop in `claude_desktop_config.json`. Unter macOS die App zuerst in den Programme-Ordner verschieben. **Prüfen** startet die App so, wie das KI-Programm es tut, und zeigt, was erreichbar ist.
+- **Nach einem Update** der App das KI-Programm neu starten; bis dahin meldet es „restart the MCP client“. Unter Windows kann ein laufendes KI-Programm das Update blockieren: KI-Programme schließen und das Update erneut starten.
+- **Typische Fragen:** „Warum läuft Pack B oben beim Laden auseinander?“, „Wie hat sich die Ruhespreizung in den letzten 90 Tagen entwickelt?“, „Wie viele Ah hat jedes Pack gestern geladen?“, „Welche Meldungen gab es letzte Woche?“
