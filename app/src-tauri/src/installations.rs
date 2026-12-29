@@ -264,6 +264,9 @@ pub async fn installation_merge(state: State<'_, AppState>, source: String, targ
     if with_store(&state, |s| s.devices_differ(&source, &target))? {
         return Err(maint::refused("merge-devices-differ"));
     }
+    // the source's AI access grant goes first (under the policy lock until the merge is done), never to the target
+    let _policy = crate::ai_access::hold();
+    crate::ai_access::revoke_in(&_policy, state.app.get(), &source)?;
     let merged = {
         let mut h = state.history.lock().map_err(text)?;
         h.merge_site(&source, &target).map_err(text)?;
@@ -273,8 +276,6 @@ pub async fn installation_merge(state: State<'_, AppState>, source: String, targ
     let done = with_store(&state, |s| s.merge(&source, &target, serde_json::to_value(&merged).unwrap_or_default(), history::now_ms())).map_err(maint::store_refusal)?;
     // the target may be connected and have taken the source's notification settings
     crate::notifications::reload(&state, &target);
-    // the source is gone; its AI access grant is never carried over to the target
-    crate::ai_access::revoke_in(state.app.get(), &source);
     Ok(done)
 }
 
@@ -301,6 +302,10 @@ pub async fn installation_delete(state: State<'_, AppState>, installation: Strin
         return Err(maint::refused("installation-connected"));
     }
     with_store(&state, |s| s.may_delete(&installation)).map_err(maint::store_refusal)?;
+    // its AI access grant goes before its rows (a failed write refuses the delete); the lock is held until the end, so a
+    // save validated before the delete cannot bring the grant back
+    let _policy = crate::ai_access::hold();
+    crate::ai_access::revoke_in(&_policy, state.app.get(), &installation)?;
     // the recording first: an installation without its store rows but with its recording would come back at the next
     // start as moved-in old data
     {
@@ -320,8 +325,6 @@ pub async fn installation_delete(state: State<'_, AppState>, installation: Strin
     if let Some(app) = state.app.get() {
         crate::mqtt_source::forget(app, &installation);
     }
-    // and its AI access grant: a later import of the same id is not granted
-    crate::ai_access::revoke_in(state.app.get(), &installation);
     Ok(())
 }
 
@@ -360,7 +363,7 @@ fn bundle_error(err: String) -> MaintError {
         return maint::refused("disk-full");
     }
     let key = err.split(':').next().unwrap_or_default();
-    if KEYS.contains(&key) || ["unknown-installation", "installation-busy", "history-preparing"].contains(&key) {
+    if KEYS.contains(&key) || ["unknown-installation", "installation-busy", "history-preparing", "ai-access-unsaved"].contains(&key) {
         maint::refused(key)
     } else {
         text(err)
@@ -418,8 +421,17 @@ pub async fn installation_import_apply(app: AppHandle, state: State<'_, AppState
     let logs = crate::firmware::logs_dir(&app).map_err(text)?;
     // its target is decided inside: all installations wait
     let held = crate::control::reserve_installations(&state.ops, &[crate::control::ALL], "import")?;
+    let app2 = app.clone();
     let applied = tauri::async_runtime::spawn_blocking(move || {
         let _held = held;
+        // an import may create an installation under an id that existed before: no old AI access grant for it
+        let policy = crate::ai_access::hold();
+        if let Ok(id) = crate::installation_bundle::bundle_installation(&imports, &export_id) {
+            let exists = crate::maint::with_store_arc(&store, |s| Ok(s.installation(&id).is_ok())).unwrap_or(true);
+            if !exists {
+                crate::ai_access::revoke_in(&policy, Some(&app2), &id).map_err(|_| "ai-access-unsaved".to_string())?;
+            }
+        }
         crate::installation_bundle::apply(&store, &hist, &imports, &logs, &export_id, &into)
     })
         .await

@@ -153,6 +153,11 @@ pub struct Preview {
     pub open_into: Option<Named>,
 }
 
+/// The installation id an unpacked bundle carries (the id an import into a new installation reuses).
+pub fn bundle_installation(imports: &Path, export_id: &str) -> Result<String, String> {
+    Ok(read_data(&bundle::unpack_dir(imports, export_id)?)?.id)
+}
+
 fn read_data(dir: &Path) -> Result<InstallationData, String> {
     serde_json::from_slice(&std::fs::read(dir.join(INSTALLATION)).map_err(|e| e.to_string())?).map_err(|e| format!("bundle-manifest: {e}"))
 }

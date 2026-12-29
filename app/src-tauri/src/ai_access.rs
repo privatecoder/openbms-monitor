@@ -2,8 +2,10 @@
 //! same folder, fsync, rename), the label → name mapping the user needs to tell the LLM which installation is which,
 //! the executable for the client snippet, and the self-check (`--mcp --check`, the client's exact path).
 //!
-//! Grants follow installations: a deleted or merged-away installation loses its grant, a merge never carries one over,
-//! and an import that re-creates a deleted id is not granted (its grant is gone).
+//! Grants follow installations: a deleted or merged-away installation loses its grant before its rows go (a failed write
+//! refuses the delete), a merge never carries one over, and an import clears any grant of the id it creates. All of it
+//! runs under one lock (`hold`): a save checks the existing installations and writes the file without a delete or import
+//! in between, and every change is a read-modify-write of the file under that lock.
 
 use crate::{maint, AppState};
 use openbms_read::policy::{self, Policy, Scope};
@@ -20,11 +22,18 @@ pub fn current(dir: &Path) -> Policy {
     policy::current(openbms_read::db::DataRoot::at(dir).as_ref())
 }
 
-/// Write the policy atomically; the folder must exist (the app created it at start).
-pub fn write(dir: &Path, p: &Policy) -> Result<(), String> {
+static LIFECYCLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The policy lock, held across a save (check + write) and across an installation's delete, merge or import.
+pub struct Held(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+pub fn hold() -> Held {
+    Held(LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Write the policy atomically (under the lock); the folder must exist (the app created it at start).
+pub fn write(_held: &Held, dir: &Path, p: &Policy) -> Result<(), String> {
     use std::io::Write;
-    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = WRITE.lock().map_err(|e| e.to_string())?;
     let path = dir.join(openbms_read::schema::POLICY_FILE);
     let tmp = dir.join(format!("{}.{}.tmp", openbms_read::schema::POLICY_FILE, std::process::id()));
     let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
@@ -47,23 +56,24 @@ pub fn normalized(mut p: Policy, existing: &[String]) -> Policy {
     p
 }
 
-/// The installation is gone (deleted, or merged into another): its grant goes with it.
-pub fn revoke(dir: &Path, installation: &str) -> Result<(), String> {
+/// The installation goes (deleted, merged into another) or comes back by import: no grant for its id. Read and written
+/// under the lock; a file that cannot be read stays off (nothing to remove).
+pub fn revoke(held: &Held, dir: &Path, installation: &str) -> Result<(), String> {
     let p = current(dir);
     let without = p.without(installation);
     if without != p {
-        write(dir, &without)?;
+        write(held, dir, &without)?;
     }
     Ok(())
 }
 
-/// `revoke` from a command; a failure is logged, the installation's own operation stands.
-pub fn revoke_in(app: Option<&AppHandle>, installation: &str) {
-    if let Some(dir) = app.and_then(|a| data_dir(a).ok()) {
-        if let Err(e) = revoke(&dir, installation) {
-            eprintln!("ai access: grant not removed: {e}");
-        }
-    }
+/// `revoke` before an installation's rows change: on failure the caller refuses its operation (fail closed).
+pub fn revoke_in(held: &Held, app: Option<&AppHandle>, installation: &str) -> Result<(), maint::MaintError> {
+    let dir = app.ok_or_else(|| maint::refused("ai-access-unsaved")).and_then(|a| data_dir(a).map_err(|_| maint::refused("ai-access-unsaved")))?;
+    revoke(held, &dir, installation).map_err(|e| {
+        eprintln!("ai access: grant not removed: {e}");
+        maint::refused("ai-access-unsaved")
+    })
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -84,21 +94,31 @@ pub fn snippet_refusal(exe: &Path) -> Option<&'static str> {
 pub struct AccessView {
     policy: Policy,
     labels: Vec<Label>,
+    /// the installation data could not be read: only switching off (or narrowing) can be saved now
+    labels_unavailable: bool,
     executable: Option<String>,
     executable_refused: Option<&'static str>,
 }
 
 fn view(app: &AppHandle, state: &AppState) -> Result<AccessView, maint::MaintError> {
     let dir = data_dir(app).map_err(maint::store_err)?;
-    let insts = maint::with_store(state, |s| s.installations())?;
+    // the policy shows without the store too, so access can always be switched off
+    let insts = maint::with_store(state, |s| s.installations()).ok();
     let labels = insts
         .iter()
+        .flatten()
         .enumerate()
         .map(|(i, x)| Label { label: openbms_read::sanitize::installation_label(i + 1), id: x.id.clone(), name: x.name.clone(), archived: x.archived })
         .collect();
     let exe = std::env::current_exe().ok();
     let refused = exe.as_deref().and_then(snippet_refusal);
-    Ok(AccessView { policy: current(&dir), labels, executable: exe.filter(|_| refused.is_none()).map(|e| e.display().to_string()), executable_refused: refused })
+    Ok(AccessView { policy: current(&dir), labels, labels_unavailable: insts.is_none(), executable: exe.filter(|_| refused.is_none()).map(|e| e.display().to_string()), executable_refused: refused })
+}
+
+/// What may be saved without the installation list: only a policy that widens nothing (access off, or the same or a
+/// narrower scope with no new switch on).
+pub fn narrows(new: &Policy, old: &Policy) -> bool {
+    !new.enabled || (old.enabled && old.scope.covers(&new.scope) && (!new.full_serials || old.full_serials) && (!new.sql || old.sql))
 }
 
 #[tauri::command]
@@ -109,8 +129,17 @@ pub async fn ai_access(app: AppHandle, state: State<'_, AppState>) -> Result<Acc
 #[tauri::command]
 pub async fn set_ai_access(app: AppHandle, state: State<'_, AppState>, policy: Policy) -> Result<AccessView, maint::MaintError> {
     let dir = data_dir(&app).map_err(maint::store_err)?;
-    let existing: Vec<String> = maint::with_store(&state, |s| s.installations())?.into_iter().map(|i| i.id).collect();
-    write(&dir, &normalized(policy, &existing)).map_err(maint::store_err)?;
+    {
+        // the check of the existing installations and the write without a delete or import in between
+        let held = hold();
+        let next = match maint::with_store(&state, |s| s.installations()) {
+            Ok(list) => normalized(policy, &list.into_iter().map(|i| i.id).collect::<Vec<_>>()),
+            // without the store: switching off and narrowing only (never a grant that might name a deleted id)
+            Err(_) if narrows(&policy, &current(&dir)) => Policy { version: openbms_read::policy::VERSION, ..policy },
+            Err(e) => return Err(e),
+        };
+        write(&held, &dir, &next).map_err(maint::store_err)?;
+    }
     policy_changed(&app);
     view(&app, &state)
 }
@@ -160,7 +189,7 @@ mod tests {
         let d = dir("write");
         assert_eq!(current(&d), Policy::default(), "missing = off");
         let p = Policy { enabled: true, ..Policy::default() };
-        write(&d, &p).unwrap();
+        write(&hold(), &d, &p).unwrap();
         assert_eq!(current(&d), p);
         let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["ai-access.json".to_string()], "no temp file left");
@@ -169,14 +198,15 @@ mod tests {
     #[test]
     fn a_deleted_installation_loses_its_grant_and_is_not_granted_again() {
         let d = dir("revoke");
-        write(&d, &Policy { enabled: true, scope: only(&["a", "b"]), ..Policy::default() }).unwrap();
-        revoke(&d, "a").unwrap();
+        let h = hold();
+        write(&h, &d, &Policy { enabled: true, scope: only(&["a", "b"]), ..Policy::default() }).unwrap();
+        revoke(&h, &d, "a").unwrap();
         assert_eq!(current(&d).scope, only(&["b"]));
         // an import that re-creates "a" changes nothing about the grants
         assert!(!current(&d).scope.allows("a"));
         // the unrestricted scope has no grant to remove
-        write(&d, &Policy { enabled: true, ..Policy::default() }).unwrap();
-        revoke(&d, "a").unwrap();
+        write(&h, &d, &Policy { enabled: true, ..Policy::default() }).unwrap();
+        revoke(&h, &d, "a").unwrap();
         assert_eq!(current(&d).scope, Scope::all());
     }
 
@@ -187,6 +217,31 @@ mod tests {
         assert!(!p.sql);
         let p = normalized(Policy { enabled: true, sql: true, ..Policy::default() }, &[]);
         assert!(p.sql);
+    }
+
+    #[test]
+    fn without_the_store_only_switching_off_or_narrowing_is_saved() {
+        let on = Policy { enabled: true, ..Policy::default() };
+        assert!(narrows(&Policy::default(), &on), "off always");
+        assert!(narrows(&Policy { scope: only(&["a"]), ..on.clone() }, &on), "narrower");
+        assert!(!narrows(&on, &Policy::default()), "switching on needs the store");
+        assert!(!narrows(&Policy { full_serials: true, ..on.clone() }, &on));
+        assert!(!narrows(&on, &Policy { scope: only(&["a"]), ..on.clone() }), "wider");
+    }
+
+    /// A failed write refuses the revoke (the caller then refuses its delete): the grant is never left behind silently.
+    #[cfg(unix)]
+    #[test]
+    fn a_revoke_that_cannot_be_written_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dir("revoke-fails");
+        let h = hold();
+        write(&h, &d, &Policy { enabled: true, scope: only(&["a"]), ..Policy::default() }).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let r = revoke(&h, &d, "a");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(r.is_err());
+        assert!(current(&d).scope.allows("a"), "unchanged, and the delete is refused");
     }
 
     #[test]
