@@ -173,7 +173,8 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
         let current = boards.iter().find(|b| b.address == s.address && b.current);
         let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
         let item = json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
-            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?, "switches_unconfirmed": unconfirmed });
+            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?, "switches_unconfirmed": unconfirmed,
+            "read_under": read_under(store::snapshot_patch(&m.conn, &inst.id, s.id)?) });
         if i == limit || !budget.take(&item) {
             if i == 0 {
                 return Err(Fail::new(Code::RangeTooLarge, 86));
@@ -207,6 +208,11 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
     };
     // the rule on the requested block's own predecessors at its place
     let unconfirmed = store::unconfirmed(&m.conn, &inst.id, &snap)?;
+    let under = read_under(store::snapshot_patch(&m.conn, &inst.id, snap.id)?);
+    let other_under = match (&other, &other_inst) {
+        (Some(o), Some(oi)) => read_under(store::snapshot_patch(&m.conn, &oi.id, o.id)?),
+        _ => Value::Null,
+    };
     drop(m);
     let p = openbms_proto::Parameters::parse(&snap.block).map_err(|_| Fail::new(Code::LayoutUnknown, 73))?;
     let q = match &other {
@@ -249,12 +255,20 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
             switches.push(v);
         }
     }
-    let head = |s: &store::Snap, token: &str| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) });
+    let head = |s: &store::Snap, token: &str, under: &Value| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS), "read_under": under });
     Ok(Out {
-        value: json!({ "snapshot": head(&snap, id), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
+        value: json!({ "snapshot": head(&snap, id, &under), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token, &other_under)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
             "note": "Group0 bits 3..7 depend on the firmware the block was read under; no name is given for them." }),
         insts,
         live: false,
+    })
+}
+
+/// The patch a block was read under, as the app kept it with the read (`read_under`); Group0 bits 3..7 stay raw.
+fn read_under(r: Option<store::ReadUnder>) -> Value {
+    r.map_or(Value::Null, |r| {
+        json!({ "source": r.source, "role": r.role, "release": r.release, "patch_version": format!("{}.{}", r.patch_version[0], r.patch_version[1]),
+            "image_flags": r.image_flags, "read_caps": r.read_caps, "t": out::t_opt(r.at) })
     })
 }
 

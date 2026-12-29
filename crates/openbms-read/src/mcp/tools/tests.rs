@@ -443,6 +443,30 @@ fn the_newest_block_is_the_newest_by_time() {
     assert_ne!(detail["snapshot"]["t_ms"], 1);
 }
 
+#[test]
+fn a_snapshot_names_the_patch_it_was_read_under() {
+    let dir = crate::fixture::temp_dir("tools-read-under");
+    crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    // the fixture's patch text is not in the writer's shape: nothing of it
+    let list = inst::parameter_snapshots(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert!(list["snapshots"].as_array().unwrap().iter().all(|s| s["read_under"].is_null()));
+    let ok = json!({ "source": "master", "role": "master", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 }, "at": 5 });
+    let old = json!({ "source": "flash", "role": "pack", "release": "EMU1101-EXT Light 1.5.4", "caps": { "version": [1, 5] } });
+    m.execute("UPDATE param_snapshots SET patch = ?1 WHERE address = 0", [ok.to_string()]).unwrap();
+    m.execute("UPDATE param_snapshots SET patch = ?1 WHERE address = 1", [old.to_string()]).unwrap();
+    let list = inst::parameter_snapshots(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let items = list["snapshots"].as_array().unwrap();
+    let zero = items.iter().find(|s| s["address"] == 0).unwrap();
+    assert_eq!(zero["read_under"]["release"], "EMU1101-EXT Full 1.6.8");
+    assert_eq!(zero["read_under"]["image_flags"], 254);
+    let one = items.iter().find(|s| s["address"] == 1).unwrap();
+    assert_eq!((one["read_under"]["patch_version"].as_str(), one["read_under"]["image_flags"].is_null()), (Some("1.5"), true), "an old proof without flags");
+    let cmp = inst::parameter_snapshot(&c, &json!({ "installation": "inst-a", "id": zero["id"], "compare_to": one["id"] })).unwrap().value;
+    assert_eq!((cmp["snapshot"]["read_under"]["source"].as_str(), cmp["compare_to"]["read_under"]["source"].as_str()), (Some("master"), Some("flash")));
+}
+
 mod firmware_state {
     use super::*;
     use crate::mcp::tools::firmware;
