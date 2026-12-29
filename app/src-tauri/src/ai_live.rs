@@ -164,6 +164,21 @@ struct Running {
 #[cfg(windows)]
 struct Running {
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// the loop ended by itself (an instance could not be created): the next policy check starts it again
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Running {
+    #[cfg(windows)]
+    fn alive(&self) -> bool {
+        !self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(windows))]
+    fn alive(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -176,6 +191,12 @@ const MAX_PER_SECOND: usize = 4;
 /// Serve while `on`, stop otherwise (`ai_access::policy_changed` decides from the policy file in `data`).
 pub fn serve_while(on: bool, cache: Arc<Cache>, data: PathBuf) {
     let mut s = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+    // a listener that ended by itself is no listener: it is cleared and started again while access is on
+    if s.as_ref().is_some_and(|r| !r.alive()) {
+        if let Some(r) = s.take() {
+            stop(r);
+        }
+    }
     match (on, s.is_some()) {
         (true, false) => match start(cache, data, openbms_read::live::endpoint_dir()) {
             Ok(r) => *s = Some(r),
@@ -278,31 +299,67 @@ fn pipe_instance(first: bool) -> Result<windows_sys::Win32::Foundation::HANDLE, 
 
 #[cfg(windows)]
 fn start(cache: Arc<Cache>, data: PathBuf, _dir: Option<PathBuf>) -> Result<Running, String> {
-    let first = pipe_instance(true)? as usize;
+    // an instance of the run before may still be closing (stop waits for it, a crash does not): try for 3 s
+    let mut first = pipe_instance(true);
+    for _ in 0..30 {
+        if first.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        first = pipe_instance(true);
+    }
+    let first = first? as usize;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
-    std::thread::spawn(move || pipe_loop(first, cache, data, flag));
-    Ok(Running { stop })
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (flag, end, act) = (stop.clone(), ended.clone(), active.clone());
+    let thread = std::thread::spawn(move || {
+        pipe_loop(first, cache, data, flag, act);
+        end.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    Ok(Running { stop, ended, active, thread: Some(thread) })
 }
 
+/// Stop and wait until the loop and every handler have closed their instances, so a start right after can create
+/// the first instance again.
 #[cfg(windows)]
-fn stop(r: Running) {
-    r.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    // wake the pending instance: the loop sees the flag and ends
-    let _ = openbms_read::live_win::connect_raw();
+fn stop(mut r: Running) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    r.stop.store(true, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(3);
+    if let Some(t) = r.thread.take() {
+        // wake the pending instance (again, until the loop has seen the flag: a stop between an accept and the next
+        // instance is not missed)
+        while !t.is_finished() && Instant::now() < until {
+            let _ = openbms_read::live_win::connect_raw();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if t.is_finished() {
+            let _ = t.join();
+        }
+    }
+    let until = Instant::now() + Duration::from_secs(4);
+    while r.active.load(Ordering::SeqCst) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// One instance pending at all times: connect, hand the connected instance to a handler, create the next.
 #[cfg(windows)]
-fn pipe_loop(mut pending: usize, cache: Arc<Cache>, data: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>) {
+fn pipe_loop(mut pending: usize, cache: Arc<Cache>, data: PathBuf, stop: Arc<std::sync::atomic::AtomicBool>, active: Arc<std::sync::atomic::AtomicUsize>) {
     use std::os::windows::io::FromRawHandle;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED};
     use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, GetNamedPipeClientProcessId};
-    let active = Arc::new(AtomicUsize::new(0));
     let recent: Arc<Mutex<std::collections::VecDeque<Instant>>> = Default::default();
     loop {
         let h = pending as windows_sys::Win32::Foundation::HANDLE;
+        if stop.load(Ordering::SeqCst) {
+            // SAFETY: ours
+            unsafe { CloseHandle(h) };
+            return;
+        }
         // SAFETY: a pipe instance we own; blocks until a client connects
         let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if stop.load(Ordering::SeqCst) {
@@ -341,37 +398,64 @@ fn pipe_loop(mut pending: usize, cache: Arc<Cache>, data: PathBuf, stop: Arc<std
     }
 }
 
-/// One request on a connected pipe. Pipe I/O has no timeouts: a supervisor cancels the handler's blocking I/O after
-/// three seconds (1 s for the request, 2 s for the answer, as on the socket).
+/// Cancel the worker's blocking pipe I/O until it has ended (an operation started after one cancellation is cancelled
+/// by the next), then join it: its instance is closed when this returns.
+#[cfg(windows)]
+pub(crate) fn cancel_and_join(worker: std::thread::JoinHandle<()>, abort: &std::sync::atomic::AtomicBool) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    abort.store(true, std::sync::atomic::Ordering::SeqCst);
+    while !worker.is_finished() {
+        // SAFETY: the worker thread's handle, alive while it is not joined
+        unsafe { CancelSynchronousIo(worker.as_raw_handle() as _) };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = worker.join();
+}
+
+/// One request on a connected pipe, with the socket's phase limits: the request line within 1 s, the answer within
+/// 2 s more. Pipe I/O has no timeouts: the supervisor cancels the worker's I/O when a phase runs out, and the worker
+/// starts no I/O once aborted (a request completed after its second is not answered).
 #[cfg(windows)]
 fn serve_pipe(file: std::fs::File, cache: &Arc<Cache>, data: &std::path::Path, recent: &Arc<Mutex<std::collections::VecDeque<Instant>>>) {
     use std::io::{Read, Write};
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     let (cache, data, recent) = (cache.clone(), data.to_path_buf(), recent.clone());
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let abort = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<u8>();
+    let stop = abort.clone();
     let worker = std::thread::spawn(move || {
         let mut f = file;
         let mut buf = vec![];
         let mut chunk = [0u8; 64];
         while !buf.contains(&b'\n') && buf.len() <= openbms_read::live::MAX_REQUEST {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
             match f.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
             }
         }
-        if buf.strip_suffix(b"\n").unwrap_or(&buf) == openbms_read::live::REQUEST.as_bytes() {
-            let body = if rate_full(&recent) { "{\"error\":\"busy\"}".to_string() } else { response(&cache, &data) };
-            let _ = f.write_all(body.as_bytes());
-            let _ = f.flush();
+        if stop.load(Ordering::SeqCst) || buf.strip_suffix(b"\n").unwrap_or(&buf) != openbms_read::live::REQUEST.as_bytes() {
+            return;
         }
-        let _ = tx.send(());
+        let _ = tx.send(1);
+        let body = if rate_full(&recent) { "{\"error\":\"busy\"}".to_string() } else { response(&cache, &data) };
+        if !stop.load(Ordering::SeqCst) {
+            let _ = f.write_all(body.as_bytes());
+        }
+        let _ = tx.send(2);
     });
-    if rx.recv_timeout(std::time::Duration::from_secs(3)).is_err() {
-        // SAFETY: the handler thread's handle, alive while `worker` is not joined
-        unsafe { CancelSynchronousIo(worker.as_raw_handle() as _) };
+    let phase = |limit: Duration| rx.recv_timeout(limit).is_ok();
+    // the request within 1 s, then the answer within 2 s; a worker that ended early ends the wait at once
+    let ok = phase(Duration::from_secs(1)) && phase(Duration::from_secs(2));
+    if ok {
+        let _ = worker.join();
+    } else {
+        cancel_and_join(worker, &abort);
     }
-    let _ = worker.join();
 }
 
 #[cfg(unix)]

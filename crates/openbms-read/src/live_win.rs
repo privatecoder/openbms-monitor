@@ -85,6 +85,18 @@ pub fn same_user(pid: u32) -> bool {
     unsafe { EqualSid(theirs.sid(), mine.sid()) != 0 }
 }
 
+/// Cancel a thread's blocking pipe I/O until it has ended, then join it.
+pub fn cancel_and_join(worker: std::thread::JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::IO::CancelSynchronousIo;
+    while !worker.is_finished() {
+        // SAFETY: the worker thread's handle, alive while it is not joined
+        unsafe { CancelSynchronousIo(worker.as_raw_handle() as _) };
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = worker.join();
+}
+
 /// Open the pipe without checks (the app's own stop wakes its pending instance with it).
 pub fn connect_raw() -> Option<std::fs::File> {
     use std::os::windows::io::FromRawHandle;

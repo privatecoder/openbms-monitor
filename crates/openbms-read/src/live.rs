@@ -383,9 +383,10 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
         use std::io::{Read, Write};
         let _ = dir;
         let mut f = crate::live_win::connect().ok_or(Fail::new(Code::AppNotRunning, 100))?;
-        // pipe I/O has no timeouts: the exchange runs on its own thread, bounded by the deadline here
+        // pipe I/O has no timeouts: the exchange runs on its own thread; past the deadline its I/O is cancelled until
+        // it ends, so nothing keeps the pipe after this returns
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let r = (|| -> std::io::Result<Vec<u8>> {
                 f.write_all(format!("{REQUEST}\n").as_bytes())?;
                 let mut buf = vec![];
@@ -397,7 +398,10 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
         let buf = match rx.recv_timeout(deadline.remaining()) {
             Ok(Ok(b)) => b,
             Ok(Err(_)) => return Err(Fail::new(Code::AppNotRunning, 108)),
-            Err(_) => return Err(Fail::new(Code::Deadline, 102)),
+            Err(_) => {
+                crate::live_win::cancel_and_join(worker);
+                return Err(Fail::new(Code::Deadline, 102));
+            }
         };
         if buf.len() > MAX_RESPONSE {
             return Err(Fail::new(Code::Internal, 103));
