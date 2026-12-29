@@ -194,7 +194,7 @@ describe("access facts as text (help and hints)", async () => {
     expect(accessText(tr("en"), ["read-serials"])).toMatch(/30 characters each.*String 1 only, 22 characters/);
     // the help keeps the scope too
     const page = Object.values(import.meta.glob("../../help/de/topic.buses.md", { query: "?raw", import: "default", eager: true }))[0] as string;
-    expect(page).toMatch(/16\.06\.11; nur am Master, Adresse 0; liefert nur die Batterie-Seriennummer \(String 1\), die ersten 22 Zeichen/);
+    expect(page).toMatch(/16\.06\.11; nur am Master, Adresse 00; liefert nur die Batterie-Seriennummer \(String 1\), die ersten 22 Zeichen/);
   });
   it("reads the clock over the CAN socket without the bit 3 release, sets it only with it", () => {
     const light = { patch: { kind: "version", version: [1, 5] }, flags: 0x3a, caps: 0x0f, group0: 0xf7, installation: true, address: 2 } as Partial<Facts>;
