@@ -183,10 +183,14 @@ export interface SerialSet { value: SerialValue | null; read_error: string | nul
 /** Recording into the history database. Off by default; changes apply at once. */
 export interface HistorySettings {
   enabled: boolean;
-  /** per installation id: `packs` null = every polled pack (also ones found later), a list = only these (empty: the
-   *  master's values only); an installation without an entry records every pack */
-  targets: Record<string, { packs: number[] | null }>;
+  /** per installation id: `packs` null = every polled pack (also ones found later), a list = only these (empty: no
+   *  pack); `system` its master values (absent: the global `system`); an installation without an entry records every
+   *  pack */
+  targets: Record<string, { packs: number[] | null; system?: boolean | null }>;
+  /** master values of an installation without its own choice */
   system: boolean;
+  /** an earlier build's one pack list, given to the installations that had recorded (shown until dismissed) */
+  moved?: { packs: number[]; sites: string[] } | null;
   /** minimum seconds between two rows per pack (0 = every poll) */
   interval_s: number;
   /** days every answer is kept; older ones become minute values */
@@ -196,8 +200,9 @@ export interface HistorySettings {
 }
 /** `held`: connected, but recording waits until the bank is checked (right bank before writing) */
 export interface HistoryStatus { settings: HistorySettings; active: boolean; path: string | null; bytes: number; rows: number;
-  /** the time of the latest row written since the app started */
-  last_row?: number | null; preparing?: boolean; held?: boolean;
+  /** the latest row written on the current (or last) connection, that connection's installation, the packs it saved
+   *  rows of and whether it saved master values */
+  last_row?: number | null; last_site?: string | null; saved_packs?: number[]; saved_system?: boolean; preparing?: boolean; held?: boolean;
   /** why it waits: no read decided yet, only boards this installation does not know yet (until „Übernehmen“), a pack of another installation */
   held_reason?: "pending" | "confirm" | "foreign" | null; error: string | null }
 /** the frame capture under Diagnosis; `full`: it stopped itself at that limit */

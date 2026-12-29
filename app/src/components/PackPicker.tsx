@@ -53,12 +53,13 @@ export function PackPicker({ sections, chosen, onToggle, count, note }: {
   );
 }
 
-export function Segmented({ value, onChange, items }: { value: string; onChange: (v: string) => void; items: [string, string][] }) {
+/** `items`: value, label and optionally the item's lock (`lockProps`). */
+export function Segmented({ value, onChange, items }: { value: string; onChange: (v: string) => void; items: ([string, string] | [string, string, { disabled: boolean; title?: string }])[] }) {
   return (
     <div role="radiogroup" className="inline-flex rounded-md bg-sunken p-0.5">
-      {items.map(([v, label]) => (
-        <button type="button" role="radio" aria-checked={value === v} key={v} onClick={() => onChange(v)}
-          className={cn("rounded px-3 py-1 text-sm transition-colors", value === v ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink")}>
+      {items.map(([v, label, lock]) => (
+        <button type="button" role="radio" aria-checked={value === v} key={v} onClick={() => onChange(v)} {...lock}
+          className={cn("rounded px-3 py-1 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40", value === v ? "bg-surface text-ink shadow-sm" : "text-muted hover:text-ink")}>
           {label}
         </button>
       ))}
@@ -76,9 +77,9 @@ export function Tick({ state }: { state: "none" | "some" | "all" }) {
   );
 }
 
-export function Switch({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+export function Switch({ checked, onChange, disabled, title }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; title?: string }) {
   return (
-    <button type="button" role="switch" aria-checked={checked} disabled={disabled} onClick={() => onChange(!checked)}
+    <button type="button" role="switch" aria-checked={checked} disabled={disabled} title={title} onClick={() => onChange(!checked)}
       className={cn("relative mt-0.5 h-5 w-9 shrink-0 rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40", checked ? "bg-ink" : "bg-line")}>
       <span className={cn("absolute left-0 top-0.5 h-4 w-4 rounded-full bg-surface shadow transition-transform", checked ? "translate-x-4.5" : "translate-x-0.5")} />
     </button>

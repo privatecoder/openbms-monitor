@@ -176,10 +176,11 @@ pub fn now_ms() -> i64 {
 pub struct Settings {
     /// Record while connected. Off by default.
     pub enabled: bool,
-    /// What to record, per installation id; one without an entry records every polled pack. (An earlier global
-    /// `packs` list is no longer read: a second bank would have inherited it.)
+    /// What to record, per installation id; one without an entry records every polled pack and the master's values
+    /// as `system` says.
     pub targets: BTreeMap<String, Target>,
-    /// Also record the master's Modbus system values (CAN socket bus only).
+    /// The master's Modbus system values (CAN socket bus only) for an installation without its own choice
+    /// (`Target::system`).
     pub system: bool,
     /// Minimum seconds between two rows of the same pack (0 = every poll).
     pub interval_s: u64,
@@ -187,26 +188,65 @@ pub struct Settings {
     pub keep_full_days: u32,
     /// Days minute values are kept after that; 0 = forever.
     pub keep_minutes_days: u32,
+    /// An earlier build's one pack list for every installation (empty: all). Only read: `attach` gives it to every
+    /// installation that has recorded (`upgrade_legacy`), so the upgrade never widens what one of them records.
+    #[serde(rename = "packs", skip_serializing)]
+    pub legacy_packs: Vec<u8>,
+    /// That move, shown in the recording until dismissed: the list and the installations that got it.
+    pub moved: Option<MovedTargets>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct MovedTargets {
+    pub packs: Vec<u8>,
+    pub sites: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: false, targets: BTreeMap::new(), system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0 }
+        Settings { enabled: false, targets: BTreeMap::new(), system: true, interval_s: 0, keep_full_days: 30, keep_minutes_days: 0, legacy_packs: vec![], moved: None }
     }
 }
 
 /// The packs to record of one installation: None = every polled pack, also ones found later; a list = only these
-/// (empty: none, only the master's values).
+/// (empty: none, only the master's values). `system`: the master's values for this installation (None: the global
+/// `Settings::system`), kept with the packs so „only the master“ of one bank never switches another one.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Target {
     pub packs: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<bool>,
 }
 
 impl Settings {
     /// Whether a pack of installation `site` is recorded.
     pub fn records(&self, site: &str, address: u8) -> bool {
         self.targets.get(site).and_then(|t| t.packs.as_ref()).is_none_or(|list| list.contains(&address))
+    }
+
+    /// Whether the master's values of installation `site` are recorded.
+    pub fn records_system(&self, site: &str) -> bool {
+        self.targets.get(site).and_then(|t| t.system).unwrap_or(self.system)
+    }
+
+    /// An earlier build's global pack list goes to every installation in `sites` (those that recorded under it) that
+    /// has no choice of its own; installations added later record every pack. True when something moved.
+    pub fn upgrade_legacy(&mut self, sites: &[String]) -> bool {
+        let packs = std::mem::take(&mut self.legacy_packs);
+        if packs.is_empty() {
+            return false;
+        }
+        let mut moved = vec![];
+        for s in sites.iter().filter(|s| !s.is_empty()) {
+            if !self.targets.contains_key(s) {
+                self.targets.insert(s.clone(), Target { packs: Some(packs.clone()), system: None });
+                moved.push(s.clone());
+            }
+        }
+        self.moved = Some(MovedTargets { packs, sites: moved });
+        true
     }
 }
 
@@ -219,8 +259,13 @@ pub struct Status {
     pub bytes: u64,
     /// rows written since the app started
     pub rows: u64,
-    /// the time of the latest row written since the app started (pack or master)
+    /// the time of the latest row written on the current (or last) connection, pack or master, and that
+    /// connection's installation: never another installation's save
     pub last_row: Option<i64>,
+    pub last_site: Option<String>,
+    /// the packs with a row written on that connection, and whether a master row was
+    pub saved_packs: Vec<u8>,
+    pub saved_system: bool,
     /// the database is being prepared (a migration of a big file takes a while); recording starts after it
     pub preparing: bool,
     /// connected, but waiting until the bank is decided (`bank.rs`): nothing is recorded meanwhile
@@ -256,6 +301,8 @@ pub struct History {
     last_maintain: i64,
     rows: u64,
     last_row: Option<i64>,
+    /// what the current (or last) connection saved: its site, packs and whether master values
+    saved: Option<(String, std::collections::BTreeSet<u8>, bool)>,
     error: Option<String>,
 }
 
@@ -347,8 +394,17 @@ impl History {
             .query_row("SELECT value FROM meta WHERE key = 'settings'", [], |r| r.get::<_, String>(0))
             .optional()
             .map_err(|e| e.to_string())?
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
             .unwrap_or_default();
+        // an earlier build's global pack list: to every installation that recorded under it, written at once
+        let sites: Vec<String> = db
+            .prepare("SELECT site FROM sites ORDER BY site")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .map_err(|e| e.to_string())?;
+        if self.settings.upgrade_legacy(&sites) {
+            db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('settings', ?1)", [serde_json::to_string(&self.settings).map_err(|e| e.to_string())?])
+                .map_err(|e| e.to_string())?;
+        }
         // events left open by a crash end where their session's data ends, never before they began
         db.execute("UPDATE events SET end = MAX(start, COALESCE((SELECT last FROM sessions WHERE id = events.session), start)) WHERE end IS NULL", [])
             .map_err(|e| e.to_string())?;
@@ -373,6 +429,9 @@ impl History {
             bytes,
             rows: self.rows,
             last_row: self.last_row,
+            last_site: self.saved.as_ref().map(|s| s.0.clone()),
+            saved_packs: self.saved.as_ref().map_or(vec![], |s| s.1.iter().copied().collect()),
+            saved_system: self.saved.as_ref().is_some_and(|s| s.2),
             preparing: self.preparing,
             held: self.settings.enabled && self.link.is_some() && self.held,
             held_reason: if self.settings.enabled && self.link.is_some() && self.held { self.held_reason } else { None },
@@ -399,6 +458,9 @@ impl History {
     pub fn connected(&mut self, site: &str, bus: &str) {
         self.end_session(now_ms());
         self.link = Some((site.to_string(), bus.to_string()));
+        // the last save shown is this connection's (none yet)
+        self.last_row = None;
+        self.saved = Some((site.to_string(), Default::default(), false));
         self.held = false;
         self.held_reason = None;
     }
@@ -501,12 +563,17 @@ impl History {
             }
             Ok(wrote)
         })();
+        if matches!(r, Ok(true)) {
+            if let Some(s) = self.saved.as_mut() {
+                s.1.insert(address);
+            }
+        }
         self.after_write(r, t);
     }
 
     /// The master's system values (SystemUpdate as JSON).
     pub fn system(&mut self, t: i64, update: &Value) {
-        if !self.settings.system {
+        if !self.link.as_ref().is_some_and(|l| self.settings.records_system(&l.0)) {
             return;
         }
         let Some((session, site_key)) = self.session() else { return };
@@ -520,6 +587,11 @@ impl History {
             }
             Ok(wrote)
         });
+        if matches!(r, Ok(true)) {
+            if let Some(s) = self.saved.as_mut() {
+                s.2 = true;
+            }
+        }
         self.after_write(r, t);
     }
 
@@ -2142,8 +2214,8 @@ mod tests {
         let (path, mut h) = temp_db("targets");
         // A records only pack 1; B has no entry (every pack); C records no pack, only the master
         let targets = BTreeMap::from([
-            ("inst-a".to_string(), Target { packs: Some(vec![1]) }),
-            ("inst-c".to_string(), Target { packs: Some(vec![]) }),
+            ("inst-a".to_string(), Target { packs: Some(vec![1]), system: None }),
+            ("inst-c".to_string(), Target { packs: Some(vec![]), system: None }),
         ]);
         h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
         let count = |site: &str| -> i64 {
@@ -2158,15 +2230,77 @@ mod tests {
         }
         assert_eq!((count("inst-a"), count("inst-b"), count("inst-c")), (1, 2, 0));
         assert_eq!(h.status().last_row, Some(21_500));
-        // an old file's global list is not read any more
-        let old: Settings = serde_json::from_str(r#"{"enabled":true,"packs":[1]}"#).unwrap();
-        assert!(old.targets.is_empty() && old.records("inst-b", 2));
+        assert_eq!(h.status().last_site.as_deref(), Some("inst-c"));
+    }
+
+    #[test]
+    fn the_master_values_belong_to_the_installation_too() {
+        let (path, mut h) = temp_db("targets-system");
+        // A: only the master; B: master values off; C: no choice of its own (the global default, on)
+        let targets = BTreeMap::from([
+            ("inst-a".to_string(), Target { packs: Some(vec![]), system: Some(true) }),
+            ("inst-b".to_string(), Target { packs: None, system: Some(false) }),
+        ]);
+        h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
+        let count = |site: &str| -> i64 {
+            reader(&path).unwrap().query_row("SELECT COUNT(*) FROM system WHERE site = (SELECT id FROM sites WHERE site = ?1)", [site], |r| r.get(0)).unwrap_or(0)
+        };
+        for (site, t0) in [("inst-a", 0), ("inst-b", 10_000), ("inst-c", 20_000)] {
+            h.connected(site, "can");
+            h.system(t0 + 1500, &system_update(1.0));
+            h.disconnected();
+        }
+        assert_eq!((count("inst-a"), count("inst-b"), count("inst-c")), (1, 0, 1));
+    }
+
+    #[test]
+    fn an_earlier_global_pack_list_moves_to_the_installations_that_recorded() {
+        let (path, mut h) = temp_db("legacy-targets");
+        h.set_settings(Settings { enabled: true, ..Settings::default() }).unwrap();
+        for site in ["inst-a", "inst-b"] {
+            h.connected(site, "can");
+            h.pack(1000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+            h.disconnected();
+        }
+        // the settings as an earlier build kept them: one list (pack 2) for every installation
+        Connection::open(&path).unwrap()
+            .execute("UPDATE meta SET value = ?1 WHERE key = 'settings'", [r#"{"enabled":true,"packs":[2],"system":true,"interval_s":0,"keep_full_days":30,"keep_minutes_days":0}"#])
+            .unwrap();
+        let mut h = History::default();
+        h.open(&path).unwrap();
+        let s = h.status().settings;
+        assert!(!s.records("inst-a", 1) && s.records("inst-a", 2) && !s.records("inst-b", 1));
+        // an installation added later is its own: every pack
+        assert!(s.records("inst-new", 1));
+        assert_eq!(s.moved, Some(MovedTargets { packs: vec![2], sites: vec!["inst-a".into(), "inst-b".into()] }));
+        // an unrelated save (the settings as the UI hands them back) and a restart keep the moved lists
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        h.set_settings(Settings { interval_s: 10, ..back }).unwrap();
+        let mut h = History::default();
+        h.open(&path).unwrap();
+        let s = h.status().settings;
+        assert!(!s.records("inst-a", 1) && s.records("inst-a", 2) && s.interval_s == 10);
+        assert_eq!(s.moved.map(|m| m.packs), Some(vec![2]));
+    }
+
+    #[test]
+    fn the_last_save_shown_is_the_current_connections() {
+        let (_path, mut h) = temp_db("last-save");
+        h.set_settings(Settings { enabled: true, ..Settings::default() }).unwrap();
+        h.connected("inst-a", "can");
+        h.pack(1000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        assert_eq!((h.status().last_row, h.status().saved_packs), (Some(1000), vec![1]));
+        h.disconnected();
+        // B connected, no answer yet: nothing of A's is shown as B's
+        h.connected("inst-b", "can");
+        let s = h.status();
+        assert_eq!((s.last_row, s.last_site.as_deref(), s.saved_packs.len(), s.saved_system), (None, Some("inst-b"), 0, false));
     }
 
     #[test]
     fn clearing_keeps_the_pack_list_and_the_parameter_states() {
         let (path, mut h) = temp_db("clear-keeps");
-        let targets = BTreeMap::from([("inst-a".to_string(), Target { packs: Some(vec![1]) })]);
+        let targets = BTreeMap::from([("inst-a".to_string(), Target { packs: Some(vec![1]), system: None })]);
         h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
         h.connected("inst-a", "can");
         h.pack(1000, 1, &pack_update(1, 1.0, &[3.3], &["cell_low"]));

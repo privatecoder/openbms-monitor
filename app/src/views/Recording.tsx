@@ -13,7 +13,7 @@ import { settingsSync } from "../history/settingsSync";
 import { useSettings } from "../installData";
 import { errorKey } from "../maint";
 import { LOST_RANGE, SPREAD_RANGE, notifySettings, type NotifySettings } from "../notifications";
-import { matchesNone, modeOf, recordsNothing, targetOf, toggled, withTarget } from "../history/target";
+import { matchesNone, modeOf, recordsNothing, savedHere, systemOf, targetOf, toggled, withTarget } from "../history/target";
 
 const INTERVALS = [0, 60, 300] as const;
 const FULL_DAYS = [7, 30, 90, 365] as const;
@@ -83,24 +83,31 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
   const opts = s.settings;
   // the target belongs to the chosen installation; „Nur ansehen“ records nothing
   const target = targetOf(opts, scope);
-  const mode = modeOf(target);
+  // the master's values belong to the installation too: „Nur Master“ of one bank never switches another one
+  const system = systemOf(opts, scope);
+  const mode = modeOf(target, system);
   const chosen = target === null ? packs : target.filter((a) => packs.includes(a));
+  // what this connection saved, only when the status is of this installation's connection
+  const here = savedHere(s, scope, target, packs);
+  const list = (xs: number[]) => xs.map((a) => String(a).padStart(2, "0")).join(", ");
 
   const update = async (next: HistorySettings) => {
     setErr(null);
     rec.setStatus({ ...s, settings: next });
     try { await rec.save(next); } catch (e) { setErr(String(e)); }
   };
-  const setTarget = (next: number[] | null, extra: Partial<HistorySettings> = {}) => {
-    if (scope) void update({ ...withTarget(opts, scope, next), ...extra });
+  const setTarget = (next: number[] | null, sys?: boolean) => {
+    if (scope) void update(withTarget(opts, scope, next, sys));
   };
   const toggle = (list: number[], on: boolean) => setTarget(toggled(target, packs, list, on));
-  const setMode = (m: string) => setTarget(m === "all" ? null : m === "system" ? [] : [...(target?.length ? target : packs)], m === "system" ? { system: true } : {});
+  const setMode = (m: string) => setTarget(m === "all" ? null : m === "system" ? [] : [...(target?.length ? target : packs)], m === "system" ? true : undefined);
+  // „Nur Master“ needs the master's values: not offered on a connection that has none
+  const systemOnly = decideUi("recording.systemOnly", { source: null, chosen: scope, connected, available: systemAvailable });
 
   // ~125 bytes per pack row in the database (measured with 12 packs, index included); a polling round takes ~0.8 s per pack on the CAN socket bus
   const round = Math.max(2, packs.length * 0.8);
   const nPacks = mode === "system" ? 0 : chosen.length || 1;
-  const perHour = (nPacks * 125 + (opts.system && systemAvailable ? 60 : 0)) * (3600 / Math.max(round, opts.interval_s));
+  const perHour = (nPacks * 125 + (system && systemAvailable ? 60 : 0)) * (3600 / Math.max(round, opts.interval_s));
   const minutesPerYear = (nPacks * 125 + 60) * 60 * 24 * 365;
   const sections = packSections(groups, packs, t("rec.ungrouped"), t("rec.packs"));
 
@@ -125,7 +132,8 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
               <dt className="text-muted">{t("rec.database")}</dt><dd className="tabular-nums">{size(s.bytes)}</dd>
               {s.rows > 0 && <><dt className="text-muted">{t("rec.rows")}</dt><dd className="tabular-nums">{s.rows.toLocaleString()}</dd></>}
               {/* the latest row actually written, apart from whether the recorder is ready */}
-              {s.last_row != null && <><dt className="text-muted">{t("rec.lastRow")}</dt><dd className="tabular-nums">{new Date(s.last_row).toLocaleTimeString()}</dd></>}
+              {here && s.last_row != null && <><dt className="text-muted">{t("rec.lastRow")}</dt><dd className="tabular-nums">{new Date(s.last_row).toLocaleString(undefined, { dateStyle: "short", timeStyle: "medium" })}</dd></>}
+              {here && s.last_row == null && s.active && <><dt className="text-muted">{t("rec.lastRow")}</dt><dd>{t("rec.firstSample")}</dd></>}
             </dl>
             {s.preparing && <p className="mt-2 text-sm text-muted">{t("rec.preparing")}</p>}
             {s.error && <p className="mt-2 text-sm text-alarm">{t("rec.writeError", { err: s.error })}</p>}
@@ -137,20 +145,36 @@ function RecordingSheet({ open, onOpenChange, rec, scope, packs, systemAvailable
             </div>
             {opts.enabled && !connected && <p className="mt-2 text-sm text-muted">{t("rec.needConnection")}</p>}
             {opts.enabled && scope === null && !isDemo && <p className="mt-2 text-sm text-discharge">{t("rec.viewOnly")}</p>}
+            {opts.moved && (
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-sm text-discharge">
+                <span>{t("rec.moved", { list: list(opts.moved.packs), count: opts.moved.sites.length })}</span>
+                <Button size="sm" variant="ghost" onClick={() => update({ ...opts, moved: null })}>{t("rec.movedOk")}</Button>
+              </div>
+            )}
           </section>
 
           <section className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-medium">{t("rec.what")}</h3>
               {scope && <Segmented value={mode} onChange={setMode}
-                items={[["all", t("rec.allPacks")], ["pick", t("rec.pick")], ["system", t("rec.systemOnly")]]} />}
+                items={[["all", t("rec.allPacks")], ["pick", t("rec.pick")], ["system", t("rec.systemOnly"), lockProps(systemOnly, t)]]} />}
             </div>
             {scope ? <p className="text-sm text-muted">{t("rec.targetOwn")}</p> : <p className="text-sm text-muted">{t("rec.targetNeedsInstallation")}</p>}
             {scope && mode !== "all" && <PackPicker sections={sections} chosen={chosen} onToggle={toggle} count={(a, b) => t("rec.ofCount", { a, b })} />}
             {scope && connected && matchesNone(target, packs) && <p className="text-sm text-discharge">{t("rec.matchesNone")}</p>}
-            {scope && (connected || !opts.system) && recordsNothing(target, opts.system && systemAvailable) && <p className="text-sm text-discharge">{t("rec.nothing")}</p>}
+            {scope && (connected || !system) && recordsNothing(target, system && systemAvailable) && <p className="text-sm text-discharge">{t("rec.nothing")}</p>}
+            {/* configured, polled and saved apart: a chosen pack that is polled but has no row yet is named */}
+            {here && s.active && (here.saved.length > 0 || here.waiting.length > 0) && (
+              <p className="text-sm text-muted">
+                {here.saved.length > 0 && t("rec.savedPacks", { list: list(here.saved) })}
+                {here.saved.length > 0 && here.waiting.length > 0 && " · "}
+                {here.waiting.length > 0 && <span className="text-discharge">{t("rec.waitingPacks", { list: list(here.waiting) })}</span>}
+              </p>
+            )}
+            {scope && connected && target !== null && target.length > 0 && packs.length === 0 && <p className="text-sm text-muted">{t("rec.nonePolled")}</p>}
             <label className={cn("flex items-start gap-3 rounded-md border border-line p-3 text-sm", !systemAvailable && "opacity-50")}>
-              <Switch checked={opts.system && systemAvailable} disabled={decideUi("recording.system", { source: null, chosen: null, available: systemAvailable }).locked} onChange={(v) => update({ ...opts, system: v })} />
+              <Switch checked={system && systemAvailable} {...lockProps(decideUi("recording.system", { source: null, chosen: scope, available: systemAvailable }), t)}
+                onChange={(v) => (scope ? setTarget(target, v) : undefined)} />
               <span>
                 <span className="block font-medium">{t("rec.system")}</span>
                 <span className="text-muted">{systemAvailable ? t("rec.systemHint") : t("rec.systemUnavailable")}</span>
