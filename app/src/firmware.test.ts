@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { benchMarkerKey, benchPick, customIdentity, flashOutcome, seriesAskKey, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, resultVersions, transferSummary } from "./firmware";
 import type { BenchPack, FirmwareImage, FlashComparison, FlashSide } from "./api";
 import i18n from "./i18n";
+import { num } from "./format";
+import { decimals } from "./params";
 
 const image: FirmwareImage = { release: "16.06.13", device: "EMU1101_10D_HW16", bytes: 53000, blocks: 209, sha256: "ab", kind: "original", custom: false };
 const target = { device_name: "X", firmware_version: "16.04", can_protocol: "CAN" };
@@ -166,9 +168,12 @@ describe("the comparison before/after a flash", () => {
   it("says the same pack is unchanged", () => {
     expect(keys(cmp())).toEqual(["fw.cmp.verdict.same", "fw.cmp.board.same", "fw.cmp.build", "fw.cmp.params.same", "fw.cmp.switches.same"]);
   });
-  it("lists changed parameters with their index and changed switch bytes raw", () => {
+  it("lists changed parameters with their index and changed switch bytes raw", async () => {
+    // the values in the UI language with the parameter's own decimals
+    await i18n.changeLanguage("de");
     const lines = compareLines(cmp({ verdict: "differs", params: [{ index: 10, key: "x", unit: "V", before: 3.5, after: 3.4 }], switches: [{ group: 0, before: 0x1d, after: 0x3d }] }), image, t);
-    expect(lines.find((l) => l.param === 10)?.vars).toEqual({ a: 3.5, b: 3.4, unit: "V" });
+    expect(lines.find((l) => l.param === 10)?.vars).toEqual({ a: num(3.5, decimals(10)), b: num(3.4, decimals(10)), unit: "V" });
+    expect(String(lines.find((l) => l.param === 10)?.vars?.a)).toMatch(/^3,5/);
     expect(lines.find((l) => l.key === "fw.cmp.switches.line")?.vars).toEqual({ g: 0, a: "1D", b: "3D" });
     expect(lines[0]).toMatchObject({ key: "fw.cmp.verdict.differs", tone: "warn" });
   });

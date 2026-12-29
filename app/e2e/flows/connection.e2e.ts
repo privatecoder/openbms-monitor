@@ -23,12 +23,28 @@ test("C1 view only: nothing stored, writes hidden", async ({ page, sim, shot }) 
   expect(s.calls.filter((c) => /^(write_|set_(bms|can|serial|installation)|pack_restart|pack_on_off|marker_set|full_detect_write|ccl_step_write|bank_confirm)/.test(c))).toEqual([]);
 });
 
-test("C1 bank of four: search finds all, master named", async ({ page, sim, shot }) => {
+test("C1 bank of four with a quiet master (DIP 5–8 OFF): search finds all, master named", async ({ page, sim, shot }) => {
   await sim.open("bank4-oem");
+  // the master polls nobody: on RS485-1/2 it answers like its slaves
+  await sim.call("dip", 0);
   await connect(page, sim);
   await seeKey(page, sim, "conn.found", { count: 4 });
+  await seeKey(page, sim, "conn.answered", { addr: "00" });
   await shot("connected-four");
   expect((await sim.state()).link?.polled).toEqual([0, 1, 2, 3]);
+});
+
+test("C1 bank of four, master polls on RS485-1/2: only the slaves answer, nothing claimed for 00", async ({ page, sim, shot }) => {
+  await sim.open("bank4-oem");
+  await connect(page, sim);
+  await seeKey(page, sim, "conn.found", { count: 3 });
+  await seeKey(page, sim, "conn.answered", { addr: "01" });
+  await shot("connected-three");
+  await expect(page.getByText(await sim.key("conn.answered", { addr: "00" }))).toHaveCount(0);
+  const s = await sim.state();
+  expect(s.link?.polled).toEqual([1, 2, 3]);
+  // the master was never asked anything it could have answered
+  expect(s.packs[0]).toMatchObject({ marker: "off", slaves: 3 });
 });
 
 test("C2 CAN socket: profile of a listed EXT master, slave count from the profile", async ({ page, sim, shot }) => {

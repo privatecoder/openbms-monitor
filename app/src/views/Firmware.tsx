@@ -19,7 +19,7 @@ import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
 import { benchMarkerKey, benchPick, customIdentity, NO_RECOVERY, pendingAfterText, recoveryGate, compareLines, confirmationPhrase, recoveryPhrase, flashGateKeys, firmwareNoteKeys, imageLabel, imageWarning, imageWarningIsAlarm, progressFraction, transferSummary } from "../firmware";
 import { chargeLine } from "../control";
 import { useWriteTexts } from "../components/ParamEdit";
-import { errorKey, errorText, keyParts, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
+import { errorKey, errorText, hasSlaves, keyParts, packPortOf, portKey, seriesOpen, type PortKind } from "../maint";
 import type { Maint } from "../maintStore";
 import { KindSelect, PortInput } from "./MaintSetup";
 import { EndIdleSeries, PackBusPanel } from "./PackBusPanel";
@@ -478,15 +478,15 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
       <h2 className="flex items-center gap-1.5 font-display text-lg font-semibold">{t("fw.post.title")}<InfoIcon id="topic.firmware" /><GuideButton place="firmware" /></h2>
       <p className="text-muted">{t("fw.post.step1")}</p>
       <ul className="space-y-1.5">
-        {rows.map(({ address: a, state, why, custom, silentNow, row }) => {
+        {rows.map(({ address: a, state, why, custom, silentNow, notNow, row }) => {
           const wait = waitAt(a);
           const rr = row?.reread;
           return (
             <li key={a} className="space-y-1 rounded-md border border-line p-2">
               <div className="flex flex-wrap items-center gap-3">
                 <span className="font-medium">{t("maint.packs.pack", { address: packNo(a) })}</span>
-                <span className={postTone[state]}>{t(silentNow && state === "verified" ? "fw.post.verifiedAtFlash" : `fw.post.state.${state}`)}</span>
-                {rr?.bus === "quiet" && <span className="text-muted">{[rr.version, row?.comparison?.after.build?.version, rr.name].filter(Boolean).join(" · ") || t("fw.post.noAnswer")}</span>}
+                <span className={postTone[state]}>{t(notNow && state === "verified" ? "fw.post.verifiedAtFlash" : `fw.post.state.${state}`)}</span>
+                {rr?.bus === "quiet" && <span className="text-muted">{[rr.version, rr.build, rr.name].filter(Boolean).join(" · ") || t("fw.post.noAnswer")}</span>}
                 {rr?.bus === "traffic" && <span className="text-discharge">{t("fw.post.notQuiet")}</span>}
                 {rr?.bus === "monitor" && <span className="text-discharge">{t("fw.post.monitor")}</span>}
                 {rr?.bus === "error" && <span className="text-alarm">{rr.error}</span>}
@@ -513,7 +513,8 @@ function PostFlashCheck({ post, pending, connected, bus, plan, answering, onUser
         })}
       </ul>
       <Button variant="secondary" size="sm" {...lockProps(locked, t)} onClick={() => void readAll()}>{t("fw.post.readAll")}</Button>
-      <p className="text-muted">{t("fw.post.step2")}</p>
+      {/* a single pack has no master to release and no DIP 5–8 to set back: only connect again */}
+      <p className="text-muted">{t(hasSlaves(rows.map((r) => r.address), null) ? "fw.post.step2" : "fw.post.step2Single")}</p>
       {!connected && plan && again && (
         <div className="space-y-1.5">
           <p className="text-muted">{t("fw.post.plan", { name: plan.name, way: planRoute(plan, t), packs: plan.packs })}</p>

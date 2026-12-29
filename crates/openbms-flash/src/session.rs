@@ -1,7 +1,7 @@
 //! Probe and flash state machine. No write is retried: whether the bootloader permits duplicate
 //! writes has not been measured. Each bootloader reply is awaited before the next frame.
 
-use crate::{boot, ehex::Image, link::Link, Error, ImageError, Result, Stage, Unexpected};
+use crate::{boot, ehex::Image, link::Link, Error, ImageError, Result, Stage, Unexpected, Wait};
 use openbms_proto::{frame, DeviceInfo, Parameters, Telemetry};
 use openbms_transport::timing;
 use std::io::Write;
@@ -205,7 +205,7 @@ fn ascii_exchange(
         }
     }
     Err(Error::Timeout {
-        what: format!("ASCII 0x{:02X}", frame::parse(request).map(|f| f.rtn).unwrap_or(0)),
+        what: Wait::Ascii(frame::parse(request).map(|f| f.rtn).unwrap_or(0)),
         after: timeout,
     })
 }
@@ -258,7 +258,7 @@ fn read_boot(
         }
     }
     Err(Error::Timeout {
-        what: "bootloader".into(),
+        what: Wait::Bootloader,
         after: timeout,
     })
 }
@@ -499,7 +499,7 @@ fn wait_for_app(
         }
     }
     Err(Error::Timeout {
-        what: "application restart".into(),
+        what: Wait::Restart,
         after: options.post_timeout,
     })
 }

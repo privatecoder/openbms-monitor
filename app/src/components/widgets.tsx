@@ -5,6 +5,7 @@ import { Tick } from "./live";
 import { cn, fmt } from "../lib/utils";
 import { InfoIcon, useHelpEntry } from "../help";
 import type { ActiveAlarm, PackState, Severity } from "../api";
+import { num } from "../format";
 
 /** Window around the bank median that the cell strip spans (± volts). */
 const SPAN = 0.02;
@@ -27,7 +28,7 @@ export function CellStrip({ cells, center, balancing = 0, height = 28, className
 }) {
   return (
     <div className={cn("relative flex w-full", className)} style={{ height }} role="img"
-      aria-label={cells.map((v, i) => `${i + 1}: ${v.toFixed(3)} V`).join(", ")}>
+      aria-label={cells.map((v, i) => `${i + 1}: ${num(v, 3)} V`).join(", ")}>
       <div className="absolute inset-x-0 top-1/2 h-px bg-line" />
       {cells.map((v, i) => {
         const d = Math.max(-1, Math.min(1, (v - center) / SPAN));

@@ -1025,6 +1025,10 @@ pub async fn maint_halt(state: State<'_, AppState>, installation: String) -> Res
 /// without maintenance functions, with DIP 5–8 of the master OFF: the master then reports 0 slaves, not the kept count.
 #[tauri::command]
 pub async fn maint_release(state: State<'_, AppState>, installation: String, expected_slaves: Option<u8>, dip_off: Option<bool>) -> Result<MasterView, MaintError> {
+    // a confirmed series needs the quiet bus until its end (the UI locks the release too)
+    if crate::firmware::series_open_for(&installation) {
+        return Err(refused("series-open"));
+    }
     marker_action(&state, &installation, Action::Stop { expected: 0 }, Release { confirmed: expected_slaves, dip_off: dip_off.unwrap_or(false) })
 }
 

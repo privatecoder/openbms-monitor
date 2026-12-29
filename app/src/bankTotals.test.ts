@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SystemValues, Telemetry } from "./api";
-import { bankTotals, coversBank } from "./bankTotals";
+import { bankTotals, coversBank, masterScope } from "./bankTotals";
 
 const tm = (current: number, full = 280, remain = 140, v = 53.2) =>
   ({ current, pack_voltage: v, full_capacity_ah: full, remaining_capacity_ah: remain, cell_voltages: [], cell_temperatures: [] }) as unknown as Telemetry;
@@ -38,5 +38,15 @@ describe("bank totals", () => {
     // the same count, but 02 in place of 01
     expect(coversBank(at([0, tm(1)], [2, tm(1)]), [0, 2], sys(560), 2)).toBe(false);
     expect(coversBank(at([0, tm(1)], [1, tm(1)]), [0, 1], sys(560), 2)).toBe(true);
+  });
+});
+
+describe("what the master's system values cover", () => {
+  it("itself and the slaves it polls now; halted only itself; unknown without a profile", () => {
+    expect(masterScope({ slaves: 2, marker: "off" }, 3)).toEqual({ count: 3, whole: true });
+    expect(masterScope({ slaves: 2, marker: "on" }, 3)).toEqual({ count: 1, whole: false });
+    expect(masterScope({ slaves: 0, marker: "off" }, 3)).toEqual({ count: 1, whole: false });
+    expect(masterScope({ slaves: null, marker: null }, 3)).toBeNull();
+    expect(masterScope(null, 3)).toBeNull();
   });
 });

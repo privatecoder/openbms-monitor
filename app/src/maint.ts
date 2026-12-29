@@ -165,7 +165,7 @@ export function errorKey(e: unknown): { key: string; params?: Record<string, unk
     const m = v as MaintError;
     switch (m.kind) {
       case "refused": return { key: `maint.err.refused.${m.reason}` };
-      case "timeout": return { key: "maint.err.timeout", params: { marker: m.marker, slaves: m.slaves } };
+      case "timeout": return { key: "maint.err.timeout", params: { marker: i18next.t(`acc.markerState.${m.marker}`) ?? m.marker, slaves: m.slaves } };
       case "start-refused": return { key: `maint.err.start.${m.reason}` };
       case "rejected": return { key: "maint.err.rejected", params: { rtn: m.rtn.toString(16).padStart(2, "0") } };
       case "connection": case "store": return { key: `maint.err.${m.kind}`, params: { text: m.message } };
@@ -181,12 +181,21 @@ export function errorKey(e: unknown): { key: string; params?: Record<string, unk
  *  left after a step that may leave the board in update mode names the step and the error inside it. */
 export function flashErrorKey(v: unknown): { key: string; params: Record<string, unknown> } | null {
   if (!v || typeof v !== "object" || (v as { kind?: unknown }).kind !== "flash") return null;
-  const { kind: _k, code, ...params } = v as Record<string, unknown>;
-  if (code === "unexpected.uncertain") {
-    const { stage, inner, ...rest } = params;
-    return { key: "fw.err.unexpected.uncertain", params: { ...rest, stageText: i18next.t(`fw.err.stage.${String(stage)}`, rest), innerText: i18next.t(`fw.err.${String(inner)}`, rest) } };
-  }
-  return { key: `fw.err.${String(code)}`, params };
+  const { kind: _k, code, log, ...params } = v as Record<string, unknown>;
+  const main = flashMain(String(code), params);
+  // the flash log could not be written either: said apart, the error and its step stay as they are
+  return log === undefined ? main : { key: "fw.err.withLog", params: { main: i18next.t(main.key, main.params), log } };
+}
+
+// a timeout's subject in words (`fw.err.what.*`); a step after the transfer (restart, checks) has its own ending
+const AFTER_TRANSFER = ["restart", "post42", "post44"];
+function flashMain(code: string, params: Record<string, unknown>): { key: string; params: Record<string, unknown> } {
+  const p = code === "timeout" || params.what !== undefined ? { ...params, whatText: i18next.t(`fw.err.what.${String(params.what)}`, params) } : params;
+  if (code !== "unexpected.uncertain") return { key: `fw.err.${code}`, params: p };
+  const { stage, inner, ...rest } = p;
+  const innerKey = flashMain(String(inner), rest);
+  return { key: AFTER_TRANSFER.includes(String(stage)) ? "fw.err.unexpected.uncertainAfter" : "fw.err.unexpected.uncertain",
+    params: { ...rest, stageText: i18next.t(`fw.err.stage.${String(stage)}`, rest), innerText: i18next.t(innerKey.key, innerKey.params) } };
 }
 
 /** A firmware error as the UI says it, whatever form it came in (`errorKey`). */

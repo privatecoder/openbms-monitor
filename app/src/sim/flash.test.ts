@@ -160,6 +160,15 @@ describe("after a refusal or a failure (maint::after_flash, bench::marker_step)"
     expect(await done(w)).toMatchObject({ ok: false, written: true, pending: true });
     expect(w.store.pending).toHaveLength(1);
   });
+  it("the backend's failure codes: a rejected block names it 1-based, a missing restart answer times out", async () => {
+    const a = boot("one-light154", "flash:block@5:00");
+    await start(a.call, 0, "EMU1101-EXT Light 1.5.7");
+    expect(JSON.parse((await done(a.w)).error!)).toEqual({ kind: "flash", code: "unexpected.uncertain", stage: "block", block: "5", inner: "rejected" });
+    events.length = 0;
+    const b = boot("one-light154", "flash:noreturn:00");
+    await start(b.call, 0, "EMU1101-EXT Light 1.5.7");
+    expect(JSON.parse((await done(b.w)).error!)).toEqual({ kind: "flash", code: "unexpected.uncertain", stage: "restart", inner: "timeout", what: "restart", ms: "20000" });
+  });
   it("the progress names every block zero-based, the failing one too", async () => {
     const { w, call } = boot("one-light154", "flash:block@5:00");
     await start(call, 0, "EMU1101-EXT Light 1.5.7");

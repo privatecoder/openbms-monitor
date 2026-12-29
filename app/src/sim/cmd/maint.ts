@@ -3,6 +3,7 @@
 import type { Alerts, BankView, Installation, LiveStatus, PackScan, PackProbeView } from "../../api";
 import { packPortOf } from "../../maint";
 import type { SimPack } from "../pack";
+import { seriesOpenFor } from "../flash";
 import { pollingAfterRelease, releaseTarget } from "../rules";
 import type { World } from "../world";
 import { maintErr, refused, type Handlers } from "./types";
@@ -153,6 +154,8 @@ export const maint: Handlers = {
     return w.masterView(m);
   },
   maint_release: async (w, a) => {
+    // a confirmed series needs the quiet bus until its end
+    if (seriesOpenFor(a.installation)) throw refused("series-open");
     if (w.flashing) throw maintErr({ kind: "busy" });
     const m = controlMaster(w, a.installation);
     const inst = w.store.get(a.installation);

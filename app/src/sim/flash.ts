@@ -23,6 +23,8 @@ const pinned = new Map<string, { attempt: number; side: FlashSide; image: Firmwa
 const pinKey = (inst: string, key: string, address: number) => `${inst}|${key}|${address}`;
 
 export function resetFlash() { series = null; pinned.clear(); }
+/** `firmware::series_open_for`: a series of this installation is confirmed and not ended (also after a stop) */
+export const seriesOpenFor = (installation: string) => series?.installation === installation;
 export const seriesState = () => series && { run: series.run, order: series.order, next: series.next, running: series.running, stopped: series.stopped };
 
 // the backend's texts (`openbms_flash::Error`, `firmware.rs`) in the language the command was sent with
@@ -117,7 +119,7 @@ async function runJob(w: World, j: Job) {
   for (let b = 0; b < total; b++) {
     // zero-based, sent before each block (also the one that fails)
     progress("block", b);
-    if (broken && b + 1 >= (broken.n ?? 0)) return fail("block", true, flashText("block_rejected", lang));
+    if (broken && b + 1 >= (broken.n ?? 0)) return fail("block", true, flashText("block_rejected", lang, [[`"block":"31"`, `"block":"${b + 1}"`]]));
     await w.clock.sleep(30);
   }
   progress("finalize");
@@ -126,7 +128,7 @@ async function runJob(w: World, j: Job) {
   await w.clock.sleep(1500);
   if (w.faults.take("flash:noreturn", address)) {
     if (j.seriesRun !== null && series?.run === j.seriesRun) series.stopped = true;
-    return done({ ok: false, stage: "app_restart", written: true, pending: true, error: text(w, "Die Anwendung meldet sich nach dem Neustart nicht", "the application did not answer after the restart"), before: null });
+    return done({ ok: false, stage: "app_restart", written: true, pending: true, error: flashText("restart_timeout", lang), before: null });
   }
   if (!j.recovery) { progress("post_check"); await w.clock.sleep(400); }
   if (!pack) return fail("post_check", true, "no board");

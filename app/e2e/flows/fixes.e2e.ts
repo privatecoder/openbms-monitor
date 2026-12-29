@@ -70,6 +70,9 @@ test("X4 single-pack EXT upgrade: build named, no DIP block, two-digit pack", as
   await page.waitForTimeout(5000);
   await shot("after-rescan");
   await expect(page.getByText(await sim.key("maint.done.dip"))).toHaveCount(0);
+  // the post-flash check of a single pack: only connect again, no master to release
+  await seeKey(page, sim, "fw.post.step2Single");
+  await expect(page.getByText(await sim.key("fw.post.step2"))).toHaveCount(0);
 });
 
 test("X5 series confirmation: „Master freigeben“ locked while it is open", async ({ page, sim, shot }) => {
@@ -85,10 +88,26 @@ test("X5 series confirmation: „Master freigeben“ locked while it is open", a
   const release = page.locator("main section").getByRole("button", { name: await sim.key("maint.release") }).first();
   await expect(release).toBeDisabled();
   await expect(release).toHaveAttribute("title", await sim.t("lock.seriesOpen"));
+  // the banner's release of the same master is held as well: nothing is sent
+  const banner = page.locator("main [role=status]").getByRole("button", { name: await sim.key("maint.release") }).first();
+  await expect(banner).toBeDisabled();
+  await expect(banner).toHaveAttribute("title", await sim.t("lock.seriesOpen"));
+  await banner.click({ force: true }).catch(() => {});
+  expect((await sim.calls()).filter((c) => c === "maint_release")).toHaveLength(0);
   await shot("confirmation");
   // back: the release is the way out again
   await (await button(page, sim, "maint.series.back")).click();
   await expect(release).toBeEnabled();
+});
+
+test("X7 a halted master's values are labelled as its own, not the bank's", async ({ page, sim, shot }) => {
+  await sim.open("bank3-marker-on");
+  await connect(page, sim);
+  await page.waitForTimeout(2500);
+  // over the CAN socket: the master's system values, while halted only its own pack
+  await seeKey(page, sim, "dash.srcMasterPart", { count: 1, of: 3 });
+  await expect(page.getByText(new RegExp(`${(await sim.key("dash.srcMaster")).source}$`))).toHaveCount(0);
+  await shot("halted-master");
 });
 
 test("X6 a connect error in the sidebar is shown in full", async ({ page, sim, shot }) => {

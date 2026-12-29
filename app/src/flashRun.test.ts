@@ -46,6 +46,17 @@ describe("the firmware run at app level", () => {
     seriesStop();
     expect(held(getRun())).toBe(false);
   });
+  it("an open series confirmation holds the release of that installation's master only", async () => {
+    const { seriesConfirming, seriesHolds } = await import("./flashRun");
+    seriesConfirming("A");
+    expect(seriesHolds(getRun(), "A")).toBe(true);
+    expect(seriesHolds(getRun(), "B")).toBe(false);
+    seriesConfirming(null);
+    expect(seriesHolds(getRun(), "A")).toBe(false);
+    seriesBegin();
+    expect(seriesHolds(getRun(), "A")).toBe(true);
+    seriesStop();
+  });
   it("an end before the start's answer belongs to the run begun, with its installation and port", () => {
     const tok = beginRun(target(2, { installation: "B", port: "serial:/dev/y" }));
     runDone(done({ attempt: 7 }));
@@ -119,8 +130,15 @@ describe("the post-flash check", () => {
     const id = getRun().post!.id;
     postReread(id, 1, 1, { ...read(), version: null, name: null, identity: null, comparison: null });
     expect(postRows(getRun().post!)[0]).toMatchObject({ state: "verified", silentNow: true });
+    // the answer slot shows only this read: no build of an earlier comparison
+    expect(postRows(getRun().post!)[0].row?.reread?.build).toBeNull();
+    // a port that could not be opened is no silence of the pack: said by the read, not as „keine Antwort“
+    postReread(id, 1, 1, { error: "port busy" });
+    expect(postRows(getRun().post!)[0]).toMatchObject({ state: "verified", notNow: true });
+    expect(postRows(getRun().post!)[0].silentNow).toBeUndefined();
     postReread(id, 1, 1, read());
     expect(postRows(getRun().post!)[0].silentNow).toBeUndefined();
+    expect(postRows(getRun().post!)[0].notNow).toBeUndefined();
   });
   it("a re-read's „same“ alone never verifies: the identity, the image's version and the stored proof count apart", () => {
     // no identity where one was expected

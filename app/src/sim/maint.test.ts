@@ -4,7 +4,9 @@ vi.mock("./events", () => ({ send: (event: string, payload: unknown) => { events
 import type { SystemValues } from "../api";
 import { handler } from "./ipc";
 import { SCENARIOS } from "./scenarios";
-import { GW_CAN } from "./scenarios/build";
+import { GW_CAN, K } from "./scenarios/build";
+import { classify } from "./fixtures";
+import { resetFlash } from "./flash";
 import { World } from "./world";
 
 const boot = (id: string) => {
@@ -40,6 +42,20 @@ describe("maint_release waits for the master's DIP slave count (finding 12)", ()
     m.marker = "on"; m.slaves = 0; m.dip_slaves = 0;
     await expect(call("maint_release", { installation: "sim-d", expectedSlaves: null, dipOff: true })).resolves.toMatchObject({ polling: "no-slaves" });
     expect(m).toMatchObject({ marker: "off", slaves: 0 });
+  });
+});
+
+describe("maint_release while a series is open (firmware::series_open_for)", () => {
+  it("refuses with series-open from the confirmation to the series' end", async () => {
+    resetFlash();
+    const { call } = boot("bank3-marker-on");
+    const scan = await call("maint_scan_packs", { installation: "sim-d", port: K.rs }) as { series_scan: number };
+    const path = "/sim/images/EMU1101-EXT Full 1.6.8.ehex";
+    const image = classify(path, false, "en");
+    const { run } = await call("firmware_series_begin", { port: K.rs, installation: "sim-d", addresses: [0, 1, 2], scanId: scan.series_scan, path, allowCustom: false, expectedSha256: image.sha256, confirmation: "FLASH 3 PACKS", lang: "en" }) as { run: number };
+    await expect(call("maint_release", { installation: "sim-d", expectedSlaves: null, dipOff: false })).rejects.toBe(JSON.stringify({ kind: "refused", reason: "series-open" }));
+    await call("firmware_series_end", { run });
+    await expect(call("maint_release", { installation: "sim-d", expectedSlaves: null, dipOff: false })).resolves.toMatchObject({ polling: "unverified" });
   });
 });
 

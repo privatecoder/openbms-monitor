@@ -6,6 +6,17 @@ export type TotalsSource = { kind: "master" } | { kind: "sum"; fresh: number; of
 
 export interface BankTotals { voltage: number; current: number; soc: number; fullAh: number; remainAh: number; source: TotalsSource }
 
+/** What the master's system values cover: itself and the slaves it polls now (its profile's slave count; none while
+ *  its marker is on). `count`: the packs the totals are over; `whole`: every listed pack; null while that is not
+ *  known (the label claims no coverage then). */
+export function masterScope(profile: { slaves: number | null; marker: string | null } | null, listed: number): { count: number; whole: boolean } | null {
+  if (!profile) return null;
+  const polled = profile.marker === "on" ? 0 : profile.slaves;
+  if (polled === null) return null;
+  const count = polled + 1;
+  return { count, whole: count >= listed };
+}
+
 /** Voltage, current and SOC of the bank: the master's when fresh, else from the fresh packs (RS485-1/2 has no system
  *  values). Without any sample every value is NaN (shown as „–“), never a sum of nothing that reads as 0 A. */
 export function bankTotals(live: Telemetry[], listed: number, s: SystemValues | null): BankTotals {

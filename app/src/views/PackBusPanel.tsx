@@ -4,9 +4,9 @@ import { LoaderCircle, TriangleAlert } from "lucide-react";
 import { api, linkGeneration, type DeviceInfo, type FirmwareDone, type FirmwareImage, type LiveStatus, type MasterView, type PackScan } from "../api";
 import { customIdentity, flashOutcome, imageLabel, seriesAskKey, seriesPhrase } from "../firmware";
 import { judge, seriesOrder, seriesRowText, seriesStopText, seriesView, startFlashSeries, summarizeSeries, type PackEnd } from "../flashSeries";
-import { postScanned, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
+import { postScanned, seriesConfirming, seriesCurrent, seriesEnded, seriesRow, setSeries, useRun } from "../flashRun";
 import { decideUi, lockProps, type UiAction, type UiFacts } from "../locks";
-import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, hasSlaves, storedPort, type Tone } from "../maint";
+import { seriesOpen, busLine, needsQuiet, serialMissing, serialNote, keyParts, packIsCanAdapter, errorKey, masterLine, notOnBus, otherBank, packVersionText, releaseFirst, dipOffTick, RECOVERY_PACK, showDone, hasSlaves, slaveCount, storedPort, type Tone } from "../maint";
 import type { Maint } from "../maintStore";
 import { Button } from "../components/ui/button";
 import { InfoIcon } from "../help";
@@ -163,6 +163,10 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
   const busy = !!action || scanning;
   // what may be done now (`locks.ts`)
   const facts: UiFacts = { source: null, chosen: inst?.id ?? null, busy, flashRunning: running, quiet, seriesOpen: (ask && !!image) || (!!rows && seriesEnd === null) };
+  // the open confirmation holds the banner's release of this master too; closed with the panel
+  const confirmingFor = ask && image && inst ? inst.id : null;
+  useEffect(() => { seriesConfirming(confirmingFor); }, [confirmingFor]);
+  useEffect(() => () => seriesConfirming(null), []);
   const may = (a: UiAction) => lockProps(decideUi(a, facts), t);
   // the running flash stores its own record before the restart: it counts only once the flash has ended (like the banner)
   const pendingHere = running ? [] : maint.alerts.pending.filter((p) => port && p.endpoint === port);
@@ -173,7 +177,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
     finally { setAction(null); void maint.loadLists(); }
   };
   // the release waits for the master's DIP slave count: the one kept by the halt, else the user confirms it
-  const [askSlaves, setAskSlaves] = useState<number | null>(null);
+  const [askSlaves, setAskSlaves] = useState<string | null>(null);
   const [released, setReleased] = useState<MasterView["polling"] | null>(null);
   const marker = (release: boolean, confirmed: number | null = null) => run(release ? "release" : "halt", async () => {
     if (!inst) return;
@@ -181,7 +185,7 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
     // C′, confirmed by the user: DIP 5–8 of the master OFF, so the master ends at 0 slaves, not the kept count
     const off = release && cPrime && dipOffTicked;
     if (release && !off && confirmed === null && (await api.maintExpectedSlaves(inst.id)) === null) {
-      setAskSlaves(Math.max(0, packs.length - 1));
+      setAskSlaves(String(Math.max(0, packs.length - 1)));
       return;
     }
     // the tick counts for this one attempt only, whatever its outcome
@@ -464,9 +468,9 @@ export function PackBusPanel({ maint, port, ports, onEditPorts, imagePicker, ima
               <div className="space-y-1">
                 <p>{t("maint.done.askSlaves")}</p>
                 <div className="flex items-center gap-2">
-                  <input type="number" min={0} max={15} value={askSlaves} onChange={(e) => setAskSlaves(Math.max(0, Math.min(15, Number(e.target.value) || 0)))}
+                  <input type="number" min={0} max={15} value={askSlaves} onChange={(e) => setAskSlaves(e.target.value)}
                     className="w-16 rounded border border-line bg-surface px-2 py-1" aria-label={t("maint.done.askSlaves")} />
-                  <ActButton variant="primary" size="sm" spinning={action === "release"} {...may("maintenance.release")} onClick={() => marker(true, askSlaves)}>{t("maint.release")}</ActButton>
+                  <ActButton variant="primary" size="sm" spinning={action === "release"} {...lockProps(decideUi("marker.releaseCount", { ...facts, ready: slaveCount(askSlaves) !== null }), t)} onClick={() => { const n = slaveCount(askSlaves); if (n !== null) void marker(true, n); }}>{t("maint.release")}</ActButton>
                   <Button variant="ghost" size="sm" onClick={() => setAskSlaves(null)}>{t("maint.packs.cancel")}</Button>
                 </div>
               </div>
