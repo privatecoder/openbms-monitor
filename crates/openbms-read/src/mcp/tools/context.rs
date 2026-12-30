@@ -498,4 +498,19 @@ mod tests {
         m.execute("DELETE FROM notifications", []).unwrap();
         assert_eq!((o(&dir)["stored"].as_bool(), o(&dir)["enabled"].as_bool()), (Some(false), Some(false)));
     }
+
+    /// The overview gives the stored pack selection and the inverter's bus as words and numbers only.
+    #[test]
+    fn the_overview_gives_the_connection_setting() {
+        let (dir, m) = fixture("ctx-connection");
+        let o = |dir: &std::path::Path| super::super::inst::installation_overview(&ctx(dir), &json!({ "installation": "inst-a" })).unwrap().value["connection"].clone();
+        assert_eq!(o(&dir), json!({ "pack_selection": { "mode": "search" }, "inverter": null, "help_id": "topic.wiring" }), "a private wiring text is no setting");
+        m.execute_batch("UPDATE packs SET data = '{\"mode\":\"count\",\"n\":3}'; UPDATE wiring SET data = '{\"inverter\":\"uart1-each\"}';").unwrap();
+        assert_eq!((o(&dir)["pack_selection"].clone(), o(&dir)["inverter"].as_str()), (json!({ "mode": "count", "n": 3 }), Some("uart1")));
+        m.execute_batch("UPDATE packs SET data = '{\"mode\":\"address\",\"k\":7}';").unwrap();
+        assert_eq!(o(&dir)["pack_selection"], json!({ "mode": "address", "address": 7 }));
+        m.execute("UPDATE packs SET data = '{\"mode\":\"search\",\"x\":\"' || replace(hex(zeroblob(4096)), '00', 'x') || '\"}'", []).unwrap();
+        assert!(o(&dir)["pack_selection"].is_null(), "beyond its bound");
+        assert!(!o(&dir).to_string().contains("Private"));
+    }
 }

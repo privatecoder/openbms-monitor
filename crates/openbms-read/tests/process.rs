@@ -198,6 +198,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert_eq!(serials, ["…6789", "****", "****"], "12, 4 and 3 characters");
     assert_eq!(o["recording"]["keep_full_days"], 7);
     assert_eq!((o["notifications"]["stored"].as_bool(), o["notifications"]["enabled"].as_bool()), (Some(true), Some(false)));
+    assert_eq!((o["connection"]["pack_selection"]["mode"].as_str(), o["connection"]["inverter"].is_null()), (Some("search"), true), "a private wiring text is no setting");
     assert_eq!((o["recording"]["packs"].as_str(), o["recording"]["extrema"]["packs"].as_array().unwrap().len()), (Some("all"), 2));
     assert_eq!(o["places"][1]["last_firmware_log"]["release"], "unknown");
     assert_eq!(o["places"][1]["last_firmware_log"]["result"], "unknown");

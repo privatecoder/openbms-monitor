@@ -269,10 +269,63 @@ pub fn notifications(text: Option<&str>) -> Notifications {
     Notifications { enabled: s.enabled, spread_mv: s.spread_mv.clamp(10, 1000), lost_minutes: s.lost_minutes.clamp(1, 24 * 60) }
 }
 
+// ---------------------------------------------------------------------------------------------
+// connection (`maint_store::valid_packs`, `wiring.rs` `Inverter`)
+
+/// The pack selection of a direct RS485 connection as the app stores it: search, a count 1..=16 or one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackSelection {
+    Search,
+    Count(u8),
+    Address(u8),
+}
+
+/// The selection only in the app's own shape (`valid_packs`), else None.
+pub fn pack_selection(text: &str) -> Option<PackSelection> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let o = v.as_object()?;
+    let num = |k: &str| v.get(k).and_then(Value::as_u64);
+    match v.get("mode").and_then(Value::as_str)? {
+        "search" if o.len() == 1 => Some(PackSelection::Search),
+        "count" if o.len() == 2 => num("n").filter(|n| (1..=16).contains(n)).map(|n| PackSelection::Count(n as u8)),
+        "address" if o.len() == 2 => num("k").filter(|k| *k <= openbms_proto::address::DIP_MAX as u64).map(|k| PackSelection::Address(k as u8)),
+        _ => None,
+    }
+}
+
+/// Where the inverter is connected (`wiring.data`'s `inverter`, with the app's older aliases): "none", "can", "uart0",
+/// "uart1"; None: not set or unknown.
+pub fn inverter(text: &str) -> Option<&'static str> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    match v.get("inverter")?.as_str()? {
+        "none" => Some("none"),
+        "can" => Some("can"),
+        "uart0" => Some("uart0"),
+        "uart1" | "uart1-master" | "uart1-each" => Some("uart1"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_pack_selection_and_the_inverter_only_in_the_apps_shapes() {
+        assert_eq!(pack_selection(r#"{"mode":"search"}"#), Some(PackSelection::Search));
+        assert_eq!(pack_selection(r#"{"mode":"count","n":3}"#), Some(PackSelection::Count(3)));
+        assert_eq!(pack_selection(r#"{"mode":"address","k":15}"#), Some(PackSelection::Address(15)));
+        for bad in [r#"{"mode":"count","n":17}"#, r#"{"mode":"count","n":0}"#, r#"{"mode":"address","k":16}"#, r#"{"mode":"search","x":1}"#, r#"{"mode":"Private"}"#, "{"] {
+            assert_eq!(pack_selection(bad), None, "{bad}");
+        }
+        assert_eq!(inverter(r#"{"inverter":"uart1-master"}"#), Some("uart1"));
+        assert_eq!(inverter(r#"{"inverter":"can","note":"Private wiring"}"#), Some("can"));
+        assert_eq!(inverter(r#"{"inverter":"none"}"#), Some("none"));
+        for bad in [r#"{"secret":"Private wiring"}"#, r#"{"inverter":"Private"}"#, r#"{"inverter":1}"#, "x"] {
+            assert_eq!(inverter(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn notification_settings_are_read_like_the_apps() {

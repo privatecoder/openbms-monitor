@@ -715,6 +715,15 @@ impl Cache {
         }
     }
 
+    /// The answer times of link `link` as its poll thread measured them (after each round).
+    pub fn timing(&self, link: u64, t: openbms_read::live::LinkTiming) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link {
+                g.timing = Some(t);
+            }
+        }
+    }
+
     /// The link and its installation now, for a producer that reads the store for it.
     pub fn link_installation(&self) -> (u64, Option<String>) {
         self.gen.read().map(|g| (g.link, g.installation.clone())).unwrap_or_default()
@@ -927,6 +936,27 @@ pub fn proven(seen: &ExtSeen) -> Option<openbms_proto::ExtInfo> {
 /// it was read under and why it is unsupported.
 pub fn obs(t: Ticket, value: Result<Diag, FailKind>, build: Option<openbms_proto::ExtInfo>, reason: Option<&'static str>, source: ObsSource) -> DiagObs {
     DiagObs { obs: Obs { value, ticket: t, at: Instant::now(), at_ms: wall_ms(), source, stored_seq: None }, build, reason, stale: vec![], since: None }
+}
+
+/// A connection's answer times as the live cache keeps them (the same classes `link_timing` shows the UI).
+pub fn timing_of(l: &openbms_transport::timing::Latency) -> openbms_read::live::LinkTiming {
+    use openbms_transport::timing::Class;
+    let classes = l
+        .view(openbms_transport::timing::normal_floor)
+        .into_iter()
+        .map(|c| openbms_read::live::TimingClass {
+            class: match c.class {
+                Class::Ascii => "ascii",
+                Class::Modbus => "modbus",
+                Class::Binary => "binary",
+            },
+            samples: c.samples,
+            p90_ms: c.p90_ms,
+            max_ms: c.max_ms,
+            budget_ms: c.budget_ms,
+        })
+        .collect();
+    openbms_read::live::LinkTiming { adaptive: l.adaptive(), classes }
 }
 
 /// The words a bus gives the source.
@@ -1832,6 +1862,28 @@ mod tests {
 
     /// Under a restricted scope only addresses the bank verdict covers are shown, and none whose board changed until a
     /// serial read binds the new one; the same rule applies to a received snapshot narrowed before publication.
+    /// The poll thread's answer times are this link's only and carry no text.
+    #[test]
+    fn the_link_timing_is_the_links_own() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let snap = |c: &Cache| openbms_read::live::snapshot(&c.copy(), &all, Instant::now());
+        assert!(snap(&c)["link_timing"].is_null());
+        let mut l = openbms_transport::timing::Latency::new(true);
+        for ms in [40, 50, 60, 70, 80, 90] {
+            l.record(openbms_transport::timing::Class::Ascii, std::time::Duration::from_millis(ms));
+        }
+        c.timing(2, timing_of(&l));
+        assert!(snap(&c)["link_timing"].is_null(), "another link's");
+        c.timing(1, timing_of(&l));
+        let t = snap(&c)["link_timing"].clone();
+        assert_eq!(t["adaptive"], true);
+        let ascii = t["classes"].as_array().unwrap().iter().find(|x| x["class"] == "ascii").unwrap().clone();
+        assert_eq!((ascii["samples"].as_u64(), ascii["max_ms"].as_u64()), (Some(6), Some(90)));
+        assert!(ascii["budget_ms"].is_u64());
+    }
+
     /// Notifications are eligible only with the switch on and the bank's checks passed, for this link alone; a link
     /// without an installation says nothing.
     #[test]

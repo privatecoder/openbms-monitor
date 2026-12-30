@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub const QUERIES: &[&str] = &[
     Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
     Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG, Q_MASTER_READ, Q_PATCH_PROOF, Q_HARD_STOP, Q_EXPECTED, Q_FIRMWARE_SEEN, Q_SNAPSHOT_PATCH, Q_PENDING,
-    Q_DIAGNOSIS, Q_LATEST_LOGS, Q_OUTCOME, Q_NOTIFICATIONS,
+    Q_DIAGNOSIS, Q_LATEST_LOGS, Q_OUTCOME, Q_NOTIFICATIONS, Q_PACKS, Q_WIRING,
 ];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
@@ -36,6 +36,8 @@ const Q_DIAGNOSIS: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN le
 /// The notification settings: three numbers, a few dozen bytes.
 pub const MAX_SETTING: i64 = 4096;
 const Q_NOTIFICATIONS: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END FROM notifications WHERE installation = ?1";
+const Q_PACKS: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END FROM packs WHERE installation = ?1";
+const Q_WIRING: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END FROM wiring WHERE installation = ?1";
 const Q_DEVICES: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END FROM devices WHERE installation = ?1";
 const Q_SNAPSHOTS: &str = "SELECT id, address, bms_serial, at, kind FROM param_snapshots WHERE installation = ?1 AND (?2 IS NULL OR address = ?2)
   AND (at < ?3 OR (at = ?3 AND id < ?4)) AND id <= ?5 ORDER BY at DESC, id DESC LIMIT ?6";
@@ -246,6 +248,14 @@ fn small_setting(c: &Connection, sql: &str, inst: &str) -> Res<Result<Option<Str
         Some((true, t)) => Ok(t),
         None => Ok(None),
     })
+}
+
+/// The pack selection's and the wiring's text (≤ `MAX_SETTING`, for `stored::pack_selection` / `stored::inverter`).
+pub fn packs_text(c: &Connection, inst: &str) -> Res<Result<Option<String>, ()>> {
+    small_setting(c, Q_PACKS, inst)
+}
+pub fn wiring_text(c: &Connection, inst: &str) -> Res<Result<Option<String>, ()>> {
+    small_setting(c, Q_WIRING, inst)
 }
 
 /// The notification settings' text (≤ `MAX_SETTING`, for `stored::notifications`).
@@ -790,6 +800,8 @@ mod tests {
         ("devices", &["installation", "data"]),
         ("diagnosis", &["installation", "data"]),
         ("notifications", &["installation", "data"]),
+        ("packs", &["installation", "data"]),
+        ("wiring", &["installation", "data"]),
         ("param_snapshots", &["id", "installation", "address", "bms_serial", "at", "kind", "block"]),
         ("bms_records", &["id", "installation", "address", "record", "read_at"]),
         ("logs", &["id", "installation", "address", "at", "kind", "release", "result"]),

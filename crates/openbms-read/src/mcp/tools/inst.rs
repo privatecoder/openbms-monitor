@@ -141,7 +141,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = str_arg(args, "installation")?;
     let bundled = cells::bundled_ids();
     let user = cells::user(ctx.root.as_ref());
-    let (inst, places, counts, notifications) = {
+    let (inst, places, counts, notifications, connection) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
@@ -183,7 +183,15 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
             }
             Err(()) => Value::Null,
         };
-        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }), notifications)
+        // how a direct connection of it polls, and where its inverter is connected (words and numbers only)
+        let selection = store::packs_text(&m.conn, &inst.id)?.ok().flatten().and_then(|t| crate::stored::pack_selection(&t)).map(|p| match p {
+            crate::stored::PackSelection::Search => json!({ "mode": "search" }),
+            crate::stored::PackSelection::Count(n) => json!({ "mode": "count", "n": n }),
+            crate::stored::PackSelection::Address(a) => json!({ "mode": "address", "address": a }),
+        });
+        let inverter = store::wiring_text(&m.conn, &inst.id)?.ok().flatten().and_then(|t| crate::stored::inverter(&t));
+        let connection = json!({ "pack_selection": selection, "inverter": inverter, "help_id": "topic.wiring" });
+        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }), notifications, connection)
     };
     let recording = match ctx.history() {
         Ok(h) => recording(&h, &inst.id)?,
@@ -191,7 +199,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         Err(f) => return Err(f),
     };
     Ok(Out {
-        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording, "notifications": notifications, "snapshots": "independent" }),
+        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording, "notifications": notifications, "connection": connection, "snapshots": "independent" }),
         insts: vec![inst.id], live: false
     })
 }

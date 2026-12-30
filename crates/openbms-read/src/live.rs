@@ -221,6 +221,32 @@ pub struct Generation {
     pub notify: NotifyLive,
     /// the Home Assistant feed's health on this link (`FeedLive`); None for a direct connection
     pub feed: Option<FeedLive>,
+    /// the answer times the poll thread measured on this link (`LinkTiming`); None before its first round
+    pub timing: Option<LinkTiming>,
+}
+
+/// A connection's answer times per request class, as the UI's link timing shows them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkTiming {
+    /// a network gateway: the budgets learn from the answers
+    pub adaptive: bool,
+    pub classes: Vec<TimingClass>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TimingClass {
+    /// "ascii" | "modbus" | "binary"
+    pub class: &'static str,
+    pub samples: usize,
+    pub p90_ms: Option<u64>,
+    pub max_ms: Option<u64>,
+    pub budget_ms: u64,
+}
+
+fn timing(g: &Generation) -> Value {
+    g.timing.as_ref().map_or(Value::Null, |t| {
+        json!({ "adaptive": t.adaptive, "classes": t.classes.iter().map(|c| json!({ "class": c.class, "samples": c.samples, "p90_ms": c.p90_ms, "max_ms": c.max_ms, "budget_ms": c.budget_ms })).collect::<Vec<_>>() })
+    })
 }
 
 /// The feed's health as the app's feed view had it, typed: its state, the bus the add-on polls, its clock offset,
@@ -382,7 +408,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None }
     }
 }
 
@@ -821,6 +847,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["recording"] = recording(g);
     head["pending_bootloader"] = pending(g);
     head["notifications"] = notify(g);
+    head["link_timing"] = timing(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
         Some(s) => {
