@@ -138,15 +138,16 @@ fn check_json(c: &crate::store::OutcomeCheck) -> Value {
 /// One kept outcome as it leaves the process (`firmware_logs` items and `post_flash_check`).
 pub fn outcome_json(o: &crate::store::Outcome) -> Value {
     let mut v = check_json(&o.check);
+    // the last re-read apart from what the re-reads settled, each kept result with its own time
     let recheck = o.recheck_at.map(|at| {
-        let mut r = check_json(&o.recheck);
-        r["identity"] = json!(o.recheck.identity);
-        r["t"] = out::t(at);
-        r["t_ms"] = json!(at);
-        r
+        let mut comparison = check_json(&o.recheck);
+        comparison["t"] = out::t_opt(o.recheck_verdict_at);
+        comparison["t_ms"] = json!(o.recheck_verdict_at);
+        json!({ "last_read_t": out::t(at), "last_read_t_ms": at, "comparison": o.recheck.verdict.map(|_| comparison),
+            "identity": o.recheck.identity.map(|i| json!({ "value": i, "t": out::t_opt(o.recheck_identity_at), "t_ms": o.recheck_identity_at })) })
     });
     let extra = json!({
-        "erase_sent": o.erase_sent, "transfer_ok": o.transfer_ok, "stage": o.stage, "bootloader_pending": o.pending, "identity": o.identity, "board": o.board,
+        "erase_stage_reached": o.erase_sent, "flash_ok": o.transfer_ok, "stage": o.stage, "bootloader_pending": o.pending, "identity": o.identity, "board": o.board,
         "soc_delta_pct": o.soc_delta.map(|d| d as f64 / 10.0), "full_delta_ah": out::ah_10mah(o.full_delta), "cycles_delta": o.cycles_delta, "proof": o.proof,
         "series": o.run.map(|run| json!({ "run": run, "stopped_here": o.run_stop })), "recheck": recheck,
     });
@@ -396,8 +397,8 @@ mod tests {
     fn add_outcome(m: &Connection, log: i64, inst: &str, address: u8, log_at: i64, params: &str, switches: &str) {
         m.execute(
             "INSERT OR REPLACE INTO flash_outcome(log, installation, address, log_at, attempt, run, run_stop, erase_sent, transfer_ok, stage, pending, identity, board, verdict, params, switches,
-               charge, soc_delta, full_delta, cycles_delta, proof, recheck_at, recheck_verdict, recheck_identity, recheck_params, recheck_switches, recheck_charge)
-             VALUES (?1, ?2, ?3, ?4, 3, 11, 'unclean', 1, 1, NULL, 0, 'match', 'same', 'differs', ?5, ?6, 1, -523, -50, 0, 'stored', ?4 + 5, 'same', 'match', '[]', '[]', 0)",
+               charge, soc_delta, full_delta, cycles_delta, proof, recheck_at, recheck_verdict, recheck_verdict_at, recheck_identity, recheck_identity_at, recheck_params, recheck_switches, recheck_charge)
+             VALUES (?1, ?2, ?3, ?4, 3, 11, 'unclean', 1, 1, NULL, 0, 'match', 'same', 'differs', ?5, ?6, 1, -523, -50, 0, 'stored', ?4 + 5, 'same', ?4 + 4, 'match', ?4 + 3, '[]', '[]', 0)",
             rusqlite::params![log, inst, address, log_at, params, switches],
         )
         .unwrap();
@@ -420,11 +421,16 @@ mod tests {
         let p = v["places"].as_array().unwrap();
         assert_eq!(p.iter().map(|x| x["address"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1]);
         let o = &p[0]["outcome"];
-        assert_eq!((o["erase_sent"].as_bool(), o["transfer_ok"].as_bool(), o["identity"].as_str(), o["board"].as_str(), o["verdict"].as_str()), (Some(true), Some(true), Some("match"), Some("same"), Some("differs")));
+        // the flash's own signals by what they are: the erase stage reached, the whole flash returned success
+        assert_eq!((o["erase_stage_reached"].as_bool(), o["flash_ok"].as_bool(), o["identity"].as_str(), o["board"].as_str(), o["verdict"].as_str()), (Some(true), Some(true), Some("match"), Some("same"), Some("differs")));
+        assert!(o.get("erase_sent").is_none() && o.get("transfer_ok").is_none());
         assert_eq!((o["changed_parameters"].clone(), o["changed_switches"].clone()), (json!([10, 86]), json!([{ "group": 0, "before": 24, "after": 56 }])));
         assert_eq!((o["soc_delta_pct"].as_f64(), o["full_delta_ah"].as_f64(), o["cycles_delta"].as_i64(), o["proof"].as_str()), (Some(-52.3), Some(-0.5), Some(0), Some("stored")));
         assert_eq!((o["series"]["run"].as_u64(), o["series"]["stopped_here"].as_str()), (Some(11), Some("unclean")));
-        assert_eq!((o["recheck"]["verdict"].as_str(), o["recheck"]["identity"].as_str()), (Some("same"), Some("match")));
+        // each kept result with its own time, the last read apart
+        let r = &o["recheck"];
+        assert_eq!((r["comparison"]["verdict"].as_str(), r["comparison"]["t_ms"].as_i64(), r["identity"]["value"].as_str(), r["identity"]["t_ms"].as_i64(), r["last_read_t_ms"].as_i64()),
+            (Some("same"), Some(at0 + 4), Some("match"), Some(at0 + 3), Some(at0 + 5)));
         assert_eq!((p[1]["log"]["result"].as_str(), p[1]["outcome"].is_null()), (Some("failed"), true));
         // firmware_logs carries the outcome where there is one
         let logs = super::super::inst::firmware_logs(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
@@ -484,7 +490,7 @@ mod tests {
         assert_eq!(n, 100);
         let v = post_flash_check(&c, &json!({ "installation": "inst-a" })).unwrap().value;
         assert_eq!(v["places"].as_array().unwrap().len(), 16);
-        assert_eq!(v["places"][0]["outcome"]["recheck"]["changed_parameters"].as_array().unwrap().len(), 87);
+        assert_eq!(v["places"][0]["outcome"]["recheck"]["comparison"]["changed_parameters"].as_array().unwrap().len(), 87);
         crate::mcp::size::assert_fits("post_flash_check", &v);
     }
 

@@ -71,7 +71,7 @@ CREATE UNIQUE INDEX firmware_seen_place ON firmware_seen(installation, address, 
 CREATE TABLE flash_outcome(log INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, log_at INTEGER NOT NULL,
   attempt INTEGER NOT NULL, run INTEGER, run_stop TEXT, erase_sent INTEGER NOT NULL, transfer_ok INTEGER NOT NULL, stage TEXT, pending INTEGER NOT NULL,
   identity TEXT NOT NULL, board TEXT NOT NULL, verdict TEXT, params TEXT, switches TEXT, charge INTEGER, soc_delta INTEGER, full_delta INTEGER,
-  cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_identity TEXT, recheck_params TEXT, recheck_switches TEXT,
+  cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_verdict_at INTEGER, recheck_identity TEXT, recheck_identity_at INTEGER, recheck_params TEXT, recheck_switches TEXT,
   recheck_charge INTEGER);
 CREATE INDEX flash_outcome_place ON flash_outcome(installation, address, log_at);
 ";

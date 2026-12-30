@@ -761,7 +761,7 @@ const Q_OUTCOME: &str = "SELECT o.attempt, o.run, o.run_stop, o.erase_sent, o.tr
     CASE WHEN length(CAST(o.params AS BLOB)) <= ?5 THEN o.params END, CASE WHEN length(CAST(o.switches AS BLOB)) <= ?5 THEN o.switches END,
     o.charge, o.soc_delta, o.full_delta, o.cycles_delta, o.proof, o.recheck_at, o.recheck_verdict, o.recheck_identity,
     CASE WHEN length(CAST(o.recheck_params AS BLOB)) <= ?5 THEN o.recheck_params END, CASE WHEN length(CAST(o.recheck_switches AS BLOB)) <= ?5 THEN o.recheck_switches END,
-    o.recheck_charge
+    o.recheck_charge, o.recheck_verdict_at, o.recheck_identity_at
   FROM flash_outcome o JOIN logs l ON l.id = o.log AND l.installation = o.installation AND l.address = o.address AND l.at = o.log_at
   WHERE o.log = ?1 AND o.installation = ?2 AND o.address = ?3 AND o.log_at = ?4";
 
@@ -798,8 +798,12 @@ pub struct Outcome {
     pub full_delta: Option<i64>,
     pub cycles_delta: Option<i64>,
     pub proof: &'static str,
+    /// the last re-read of this attempt, whatever it showed
     pub recheck_at: Option<i64>,
     pub recheck: OutcomeCheck,
+    /// when the kept comparison and the kept identity check of the re-reads were read (each its own)
+    pub recheck_verdict_at: Option<i64>,
+    pub recheck_identity_at: Option<i64>,
 }
 
 pub const OUTCOME_IDENTITIES: &[&str] = &["match", "mismatch", "unchecked"];
@@ -857,6 +861,8 @@ pub fn outcome(c: &Connection, inst: &str, log: &Log) -> Res<Option<Outcome>> {
                 switches: switch_bytes(r.get(21)?),
                 charge: r.get(22)?,
             },
+            recheck_verdict_at: r.get(23)?,
+            recheck_identity_at: r.get(24)?,
         })
     })
     .optional()
@@ -919,7 +925,7 @@ mod tests {
             "flash_outcome",
             &["log", "installation", "address", "log_at", "attempt", "run", "run_stop", "erase_sent", "transfer_ok", "stage", "pending", "identity", "board", "verdict", "params",
               "switches", "charge", "soc_delta", "full_delta", "cycles_delta", "proof", "recheck_at", "recheck_verdict", "recheck_identity", "recheck_params", "recheck_switches",
-              "recheck_charge"],
+              "recheck_charge", "recheck_verdict_at", "recheck_identity_at"],
         ),
         (
             "firmware_seen",

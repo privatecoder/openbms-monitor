@@ -881,7 +881,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Per place the latest firmware log and what came of that flash, as the app kept it: erase sent, transfer finished, identity and board checked, changed parameters and switches, charge deltas, version proof, the series stop, a later re-read; null when not kept (earlier versions, other flashes). An open bootloader record apart.",
+      "description": "Per place the latest firmware log and what came of that flash, as the app kept it: erase sent, transfer finished, identity and board checked, changed parameters and switches, charge deltas, version proof, the series stop, a later re-read; null when not kept (earlier versions, other flashes, logs imported from a ZIP). An open bootloader record apart.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

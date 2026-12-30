@@ -230,7 +230,9 @@ fn firmware_evidence(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 17: what came of an installation-bound flash (`flash_outcome`, keyed by its log row): erase sent, transfer finished,
+/// 17: what came of an installation-bound flash (`flash_outcome`, keyed by its log row): the erase stage reached
+/// (`erase_sent`: the flash got to W F E or later), the whole flash returned success (`transfer_ok`: transfer, restart and
+/// its first read),
 /// the post-flash check (identity, board, verdict, changed parameter indices and switch bits, charge, SOC/full/cycle
 /// deltas, proof), the series it belonged to and the stop it caused, and a later recheck apart. Only typed values and
 /// numbers; it goes with its log (delete, merge, emptying). Nothing is made up for an earlier log.
@@ -239,7 +241,7 @@ fn flash_outcome(db: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS flash_outcome(log INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, log_at INTEGER NOT NULL,
            attempt INTEGER NOT NULL, run INTEGER, run_stop TEXT, erase_sent INTEGER NOT NULL, transfer_ok INTEGER NOT NULL, stage TEXT, pending INTEGER NOT NULL,
            identity TEXT NOT NULL, board TEXT NOT NULL, verdict TEXT, params TEXT, switches TEXT, charge INTEGER, soc_delta INTEGER, full_delta INTEGER,
-           cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_identity TEXT, recheck_params TEXT, recheck_switches TEXT,
+           cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_verdict_at INTEGER, recheck_identity TEXT, recheck_identity_at INTEGER, recheck_params TEXT, recheck_switches TEXT,
            recheck_charge INTEGER);
          CREATE INDEX IF NOT EXISTS flash_outcome_place ON flash_outcome(installation, address, log_at);",
     )
@@ -2040,6 +2042,8 @@ impl Store {
             .execute(
                 "UPDATE flash_outcome SET recheck_at = ?5,
                    recheck_identity = CASE WHEN ?6 IN ('match', 'mismatch') OR recheck_identity IS NULL THEN ?6 ELSE recheck_identity END,
+                   recheck_identity_at = CASE WHEN ?6 IN ('match', 'mismatch') OR recheck_identity IS NULL THEN ?5 ELSE recheck_identity_at END,
+                   recheck_verdict_at = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?5 ELSE recheck_verdict_at END,
                    recheck_params = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?8 ELSE recheck_params END,
                    recheck_switches = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?9 ELSE recheck_switches END,
                    recheck_charge = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?10 ELSE recheck_charge END,
@@ -2738,10 +2742,15 @@ mod tests {
         // a later partial read keeps the decided one; its identity check only when conclusive
         let partial = OutcomeCheck { identity: Some("unchecked"), board: "unchecked", verdict: Some("incomplete"), params: None, switches: None, charge: None };
         assert!(s.put_recheck(log, &a.id, 2, 7, &partial, 70).unwrap());
-        let r: (i64, Option<String>, Option<String>, Option<String>, Option<i64>) = s.db.query_row(
-            "SELECT recheck_at, recheck_verdict, recheck_identity, recheck_params, recheck_charge FROM flash_outcome WHERE log = ?1", [log],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
-        assert_eq!(r, (70, Some("same".into()), Some("match".into()), Some("[]".into()), Some(0)));
+        let row = |s: &Store| -> (i64, Option<String>, Option<i64>, Option<String>, Option<i64>, Option<String>, Option<i64>) { s.db.query_row(
+            "SELECT recheck_at, recheck_verdict, recheck_verdict_at, recheck_identity, recheck_identity_at, recheck_params, recheck_charge FROM flash_outcome WHERE log = ?1", [log],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap() };
+        // each kept result with its own time; the last read's time apart
+        assert_eq!(row(&s), (70, Some("same".into()), Some(60), Some("match".into()), Some(60), Some("[]".into()), Some(0)));
+        // a conclusive identity with a partial comparison: the identity's time moves, the comparison's stays
+        let mismatch = OutcomeCheck { identity: Some("mismatch"), board: "unchecked", verdict: Some("incomplete"), params: None, switches: None, charge: None };
+        assert!(s.put_recheck(log, &a.id, 2, 7, &mismatch, 80).unwrap());
+        assert_eq!(row(&s), (80, Some("same".into()), Some(60), Some("mismatch".into()), Some(80), Some("[]".into()), Some(0)));
     }
 
     /// The log's result does not depend on its outcome: one that cannot be kept leaves the result in place.
