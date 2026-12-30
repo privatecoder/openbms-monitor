@@ -815,7 +815,26 @@ pub async fn maint_discard_latent_marker(state: State<'_, AppState>, installatio
 /// The user's confirmation „Pack X ist abgeklemmt oder repariert“.
 #[tauri::command]
 pub async fn maint_clear_pending(state: State<'_, AppState>, id: i64) -> Result<(), MaintError> {
-    with_store(&state, |s| s.clear_pending(id, "confirmed", crate::history::now_ms()))
+    let r = with_store(&state, |s| s.clear_pending(id, "confirmed", crate::history::now_ms()));
+    live_pending(&state);
+    r
+}
+
+/// The open bootloader records of the running link's installation into the live cache (`pending_bootloader`): at the
+/// link's begin and after every change of the records. Read and handed on under the store lock (the cache is a leaf
+/// lock), so a later refresh never lands before an earlier one; a store error leaves the list as it was.
+pub fn live_pending(state: &AppState) {
+    live_pending_with(&state.maint, &state.ai_live);
+}
+
+pub fn live_pending_with(store: &Arc<Mutex<Option<Store>>>, cache: &crate::ai_live::Cache) {
+    let _ = with_store_arc(store, |s| {
+        let (link, inst) = cache.link_installation();
+        if let Some(i) = inst {
+            cache.pending(link, &i, s.owned_pending(&i)?);
+        }
+        Ok(())
+    });
 }
 
 #[derive(Serialize)]
@@ -974,7 +993,9 @@ pub async fn maint_scan_packs(app: AppHandle, state: State<'_, AppState>, instal
     // a pending pack clears only when the board that answers is the one flashed (its String 2)
     let pending = with_store(&state, |s| s.pending_on(&key))?;
     let answered = answered_with_serial(&pending, &found, &mut link);
-    let cleared = with_store(&state, |s| s.clear_answered(&key, &answered, crate::history::now_ms()))?;
+    let cleared = with_store(&state, |s| s.clear_answered(&key, &answered, crate::history::now_ms()));
+    live_pending(&state);
+    let cleared = cleared?;
     let bank = match &inst {
         Some(i) if found.contains(&0) => bank_view(&check_bank(&state.maint, i, &mut link)?),
         // address 0 did not answer the search: nothing was asked, which is not a master without a serial number

@@ -292,6 +292,8 @@ impl Devices {
                     .filter_map(|r| serde_json::from_value::<RawRev>(r.clone()).ok())
                     .map(|r| DefRev { from: r.from, rule: Rule { start_mv: r.start_mv, stop_cell_mv: r.stop_cell_mv, trigger_mv: r.trigger_mv.unwrap_or(DEFAULT_TRIGGER_MV), stop_mv: r.stop_mv, when: r.when } })
                     .collect();
+                // `parseDevices`: another kind is no device (so the neutral numbering is the same everywhere)
+                (d["kind"] == "active-balancer").then_some(())?;
                 Some(Def { id: d["id"].as_str()?.to_string(), name: d["name"].as_str().unwrap_or("").to_string(), kind: d["kind"].as_str().unwrap_or("").to_string(), revs, to: d["to"].as_i64() })
             })
             .collect();

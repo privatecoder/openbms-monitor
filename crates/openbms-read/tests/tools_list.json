@@ -50,7 +50,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; what the recording does for it (target, retention) and the span it holds per pack and of the master.",
+      "description": "Places of one installation: boards (masked serials), cell type, the device assigned now, newest parameter snapshot, last firmware log; counts; what the recording does for it (target, retention) and the span it holds per pack and of the master; the notification settings; the pack selection of a direct connection and where the inverter is connected.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -112,7 +112,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms, the firmware seen, which diagnostics were read, the hard stop; the master's profile, marker and CCL step; the recorder.",
+      "description": "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms, the firmware seen, which diagnostics were read, the hard stop; the master's profile, marker and CCL step; the recorder; open bootloader records, whether notifications can fire, each board's bank verdict, answer times, the Home Assistant feed's health.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -131,7 +131,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "One diagnostic of one pack as the user's own last read on this connection gave it (from the app's memory; never causes a bus request): full detection, live SOC snapshot, the master's CCL step, access routes, memory diagnosis, calibration, stored SOC, clock. Status not_read until the user read it in the app.",
+      "description": "One diagnostic of one pack as the user's own last read on this connection gave it (from the app's memory; never causes a bus request): full detection, live SOC snapshot, the master's CCL step, access routes, memory diagnosis, calibration, stored SOC, clock, the feed's parameter block. Status not_read until the user read it in the app.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -536,6 +536,80 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "Alarms and states summed per pack and key over at most 31 days: how many intervals, their united duration within the range (overlaps count once), whether one is still open at its end.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "lang": {
+            "default": "en",
+            "enum": [
+              "en",
+              "de"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 16,
+            "description": "Packs per page",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "packs": {
+            "description": "Pack addresses (default: every recorded pack)",
+            "items": {
+              "maximum": 15,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "warning",
+              "protection",
+              "fault"
+            ],
+            "type": "string"
+          },
+          "to": {
+            "description": "End, RFC 3339 (at most 31 days after from)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "events_summary",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Per pack and local day: cell spread and rest spread percentiles, cycles, warmest cell, balancing; per pair the current share; cycle rate of the whole period. Default: the last 30 days.",
       "inputSchema": {
         "additionalProperties": false,
@@ -729,7 +803,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "The pack's own history archive as read by the app: records with the board's clock fields, events and values.",
+      "description": "The pack's own history archive as read by the app: records with the board's clock fields, events (and their raw bytes), values and which board they were read from.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -771,7 +845,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Firmware updates of the installation: place, time, kind, release, result.",
+      "description": "Firmware updates of the installation: place, time, kind, release, result, and what came of each where the app kept it.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -807,6 +881,32 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "Per place the latest firmware log and what came of that flash, as the app kept it: erase stage reached, whole flash returned success, identity and board checked, changed parameters and switches, charge deltas, version proof, the series stop, a later re-read; null when not kept (earlier versions, other flashes, logs imported from a ZIP). An open bootloader record apart.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "post_flash_check",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Per place what is known of its current board's firmware, each with its own time: what the app saw it run, CAN protocol, the patch a parameter read was taken under, version proof, hard stop seen, open bootloader record, last flash log; a summary, conflicts, earlier boards; the master's last read.",
       "inputSchema": {
         "additionalProperties": false,
@@ -822,6 +922,83 @@
         "type": "object"
       },
       "name": "firmware_state",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "The saved resistance diagnosis: zero offsets per pack (mV, with their time) and the stored measurements newest first (current, inner and outer resistance in mΩ, the resolution bound).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 30,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pack": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "diagnosis_history",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "External devices (active balancers) of the installation in time: each settings revision (start, stop, trigger mV, configured current, condition) with its period, and per pack which device was assigned when (unassigned periods included). Neutral labels only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "device_history",
       "outputSchema": {
         "type": "object"
       }

@@ -210,6 +210,12 @@ impl Notifier {
     }
 
     /// The settings of `installation` changed; only the watched one counts.
+    /// The settings in force for the connection.
+    #[cfg(test)]
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+
     pub fn set_settings(&mut self, installation: &str, settings: Settings) {
         if self.installation.as_deref() == Some(installation) {
             self.settings = settings;

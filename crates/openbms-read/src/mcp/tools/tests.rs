@@ -600,6 +600,176 @@ fn a_snapshot_names_the_patch_it_was_read_under() {
     assert_eq!((cmp["snapshot"]["read_under"]["source"].as_str(), cmp["compare_to"]["read_under"]["source"].as_str()), (Some("master"), Some("flash")));
 }
 
+/// Overlapping intervals of one key count once in the duration, each in the count; an open one runs to the end of the
+/// range; pages go by pack and keep their filters.
+#[test]
+fn the_events_summary_unites_overlapping_intervals_per_pack_and_key() {
+    let dir = crate::fixture::temp_dir("tools-ev-summary");
+    let base = crate::fixture::rich(&dir, POLICY);
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute_batch("DELETE FROM events;").unwrap();
+        for (pack, key, sev, start, end) in [
+            (0, "alarm.ev1.b1", "warning", base, Some(base + 600_000)),
+            (0, "alarm.ev1.b1", "warning", base + 300_000, Some(base + 900_000)),
+            // begins before the range: only its part inside counts
+            (0, "alarm.ev1.b1", "warning", base - 600_000, Some(base + 60_000)),
+            (0, "alarm.ev1.b2", "protection", base + 1_000_000, None),
+            (1, "alarm.ev1.b1", "warning", base + 100_000, Some(base + 200_000)),
+            (1, "Private event key", "Private severity", base, Some(base + 1000)),
+        ] {
+            h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES(1, ?1, ?2, ?3, ?4, ?5)", params![pack, key, sev, start, end]).unwrap();
+        }
+    }
+    let c = ctx(&dir, 10);
+    let to = base + 3_600_000;
+    let args = json!({ "installation": "inst-a", "from": t(base), "to": t(to) });
+    let v = rec::events_summary(&c, &args).unwrap().value;
+    let p0 = &v["packs"][0];
+    assert_eq!(p0["pack"], 0);
+    let b1 = p0["keys"].as_array().unwrap().iter().find(|k| k["key"] == "alarm.ev1.b1").unwrap();
+    assert_eq!((b1["count"].as_u64(), b1["duration_s"].as_i64(), b1["open_at_end"].as_bool()), (Some(3), Some(900), Some(false)), "the union, clipped to the range");
+    let b2 = p0["keys"].as_array().unwrap().iter().find(|k| k["key"] == "alarm.ev1.b2").unwrap();
+    assert_eq!((b2["count"].as_u64(), b2["duration_s"].as_i64(), b2["open_at_end"].as_bool(), b2["severity"].as_str()), (Some(1), Some((to - base - 1_000_000) / 1000), Some(true), Some("protection")));
+    assert!(b2["help_id"].is_string());
+    let unknown = v["packs"][1]["keys"].as_array().unwrap().iter().find(|k| k["key"] == "unknown").unwrap();
+    assert_eq!((unknown["severity"].as_str(), unknown["help_id"].is_null()), (Some("unknown"), true));
+    assert!(!v.to_string().contains("Private"));
+    // by severity, a page per pack, the filters bound to the cursor
+    let mut a = json!({ "installation": "inst-a", "from": t(base), "to": t(to), "severity": "warning", "limit": 1 });
+    let p1 = rec::events_summary(&c, &a).unwrap().value;
+    assert_eq!((p1["packs"].as_array().unwrap().len(), p1["packs"][0]["keys"].as_array().unwrap().len()), (1, 1));
+    a["cursor"] = p1["cursor"].clone();
+    let p2 = rec::events_summary(&c, &a).unwrap().value;
+    assert_eq!((p2["packs"][0]["pack"].as_u64(), p2["cursor"].is_null()), (Some(1), true));
+    a["severity"] = json!("fault");
+    assert_eq!(rec::events_summary(&c, &a).err().unwrap().code, Code::InvalidArgument);
+    // at most 31 days
+    let long = json!({ "installation": "inst-a", "from": t(base - 32 * 86_400_000), "to": t(base) });
+    assert_eq!(rec::events_summary(&c, &long).err().unwrap().field, Some("to"));
+}
+
+/// The page limit is reached before the next pack is read: its size never fails the page before it.
+#[test]
+fn the_events_summary_stops_at_its_page_before_reading_the_next_pack() {
+    let dir = crate::fixture::temp_dir("tools-ev-cap");
+    let base = crate::fixture::rich(&dir, POLICY);
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        let tx = h.unchecked_transaction().unwrap();
+        tx.execute_batch("DELETE FROM events;").unwrap();
+        tx.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES (1, 0, 'alarm.ev1.b1', 'warning', ?1, ?2)", params![base, base + 1000]).unwrap();
+        for i in 0..100_001i64 {
+            tx.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES (1, 1, 'alarm.ev1.b1', 'warning', ?1, ?2)", params![base + i, base + i + 1]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let c = ctx(&dir, 30);
+    let mut args = json!({ "installation": "inst-a", "from": t(base), "to": t(base + 3_600_000), "limit": 1 });
+    let v = rec::events_summary(&c, &args).unwrap().value;
+    assert_eq!((v["packs"][0]["pack"].as_u64(), v["cursor"].is_string()), (Some(0), true));
+    args["cursor"] = v["cursor"].clone();
+    assert_eq!(rec::events_summary(&c, &args).err().unwrap().code, Code::RangeTooLarge, "the cap applies on pack 1's own page");
+}
+
+/// An open event lasts only as far as its session was recorded (or now), never to a future end of the range; it is
+/// still open at the end.
+#[test]
+fn an_open_event_lasts_only_as_far_as_its_session() {
+    let dir = crate::fixture::temp_dir("tools-ev-open");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let session_end = base + 7_200_000;
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute_batch("DELETE FROM events;").unwrap();
+        h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES (1, 0, 'alarm.ev1.b2', 'protection', ?1, NULL)", [base]).unwrap();
+    }
+    let c = ctx(&dir, 10);
+    // the range reaches ten days after the session ended
+    let v = rec::events_summary(&c, &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 10 * 86_400_000) })).unwrap().value;
+    let k = &v["packs"][0]["keys"][0];
+    assert_eq!((k["duration_s"].as_i64(), k["open_at_end"].as_bool()), (Some((session_end - base) / 1000), Some(false)), "its session never reached the end");
+}
+
+/// An open event of a session that stopped recording ends where the session did, in finding the packs, choosing the
+/// events and summing them: a range wholly after it sees nothing, and before a later interval of the same key it takes
+/// nothing away; it is not open at the end of a range its session never reached.
+#[test]
+fn an_open_event_of_a_dead_session_has_one_end_everywhere() {
+    let dir = crate::fixture::temp_dir("tools-ev-dead");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let session_end = base + 7_200_000;
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute_batch("DELETE FROM events;").unwrap();
+        h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES (1, 0, 'alarm.ev1.b2', 'protection', ?1, NULL)", [base]).unwrap();
+    }
+    let c = ctx(&dir, 10);
+    let after = json!({ "installation": "inst-a", "from": t(session_end + 3_600_000), "to": t(session_end + 7_200_000) });
+    let v = rec::events_summary(&c, &after).unwrap().value;
+    assert_eq!(v["packs"], json!([]), "a range after the session's end: {v}");
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES (2, 0, 'alarm.ev1.b2', 'protection', ?1, ?2)", params![session_end + 4_000_000, session_end + 4_600_000]).unwrap();
+        h.execute("UPDATE sessions SET site = 'inst-a', last = ?1 WHERE id = 2", [session_end + 9_000_000]).unwrap();
+    }
+    let v = rec::events_summary(&c, &after).unwrap().value;
+    let k = &v["packs"][0]["keys"][0];
+    assert_eq!((k["count"].as_u64(), k["duration_s"].as_i64()), (Some(1), Some(600)), "the dead session's event takes nothing away: {v}");
+    // a range reaching past the session's end: counted to it, not open at the range's end
+    let over = json!({ "installation": "inst-a", "from": t(base), "to": t(session_end + 600_000) });
+    let k = rec::events_summary(&c, &over).unwrap().value["packs"][0]["keys"][0].clone();
+    assert_eq!((k["duration_s"].as_i64(), k["open_at_end"].as_bool(), k["open_when_last_seen"].as_bool()), (Some((session_end - base) / 1000), Some(false), Some(true)));
+}
+
+#[test]
+fn summary_rejects_an_inverted_interval_before_counting_or_joining() {
+    let dir = crate::fixture::temp_dir("tools-ev-skew");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    // A delayed system row can leave the recording horizon behind the alarm's source time.
+    h.execute_batch("DELETE FROM events;").unwrap();
+    h.execute("UPDATE sessions SET last = ?1 WHERE id = 1", [base + 600_000]).unwrap();
+    h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES
+        (1, 0, 'alarm.ev1.b2', 'protection', ?1, NULL),
+        (1, 1, 'alarm.ev1.b2', 'protection', ?1, NULL),
+        (1, 0, 'alarm.ev1.b2', 'protection', ?2, ?3)", params![base + 660_000, base + 780_000, base + 810_000]).unwrap();
+    let v = rec::events_summary(&ctx(&dir, 10), &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 900_000) })).unwrap().value;
+    let k = &v["packs"][0]["keys"][0];
+    assert_eq!((k["count"].as_u64(), k["duration_s"].as_i64()), (Some(1), Some(30)));
+    assert_eq!(v["packs"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn summary_boundaries_and_last_observation_are_explicit() {
+    let dir = crate::fixture::temp_dir("tools-ev-edges");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let to = chrono::Utc::now().timestamp_millis();
+    let from = to - 60_000;
+    h.execute_batch("DELETE FROM events;").unwrap();
+    h.execute("UPDATE sessions SET last = ?1 WHERE id = 1", [to - 2_000]).unwrap();
+    h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES
+        (1, 0, 'alarm.ev1.b2', 'protection', ?1 - 1000, ?1),
+        (1, 1, 'alarm.ev1.b2', 'protection', ?1, NULL),
+        (1, 2, 'alarm.ev1.b2', 'protection', ?2, ?2 + 1000),
+        (1, 3, 'alarm.ev1.b2', 'protection', ?1, ?2)", params![from, to]).unwrap();
+    let v = rec::events_summary(&ctx(&dir, 10), &json!({ "installation": "inst-a", "from": t(from), "to": t(to) })).unwrap().value;
+    let rows: Vec<_> = v["packs"].as_array().unwrap().iter().map(|p| {
+        let k = &p["keys"][0];
+        json!([p["pack"], k["duration_s"], k["open_at_end"], k["open_when_last_seen"]])
+    }).collect();
+    assert_eq!(json!(rows), json!([[1, 58, false, true], [2, 0, true, false], [3, 60, false, false]]));
+    let guide = include_str!("../guide.md");
+    assert!(guide.contains("ending exactly at `from`") && guide.contains("starting exactly at `to`"));
+}
+
+#[test]
+fn summary_guide_explains_active_at_last_observation() {
+    let guide = include_str!("../guide.md");
+    assert!(guide.contains("`open_when_last_seen` means the alarm was still active at the last observation"));
+}
+
 pub(crate) mod firmware_state {
     use super::*;
     use crate::mcp::tools::firmware;

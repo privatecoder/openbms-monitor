@@ -47,7 +47,17 @@ export class World {
   connectCancel = false;
   tick = 0;
   /** what the serial reads of this connection found per address (`bank.rs`'s pending confirmations) */
-  identities = new Map<number, { serial: string | null; why: "new" | "moved" | "foreign" | null; confirmed: boolean }>();
+  identities = new Map<number, { serial: string | null; why: "new" | "moved" | "foreign" | null; confirmed: boolean; current: boolean }>();
+  /** A different or blank String 2 invalidates the decision for confirmation and notifications.
+   *  The recorder keeps its hold until a fresh classification, even if the old serial returns. */
+  observeBoard(address: number, serial: string | null) {
+    const id = this.identities.get(address);
+    if (id && id.serial !== serial) id.current = false;
+  }
+  noneConfirmed(): boolean {
+    if (!this.link?.installation || this.link.bus !== "pack") return false;
+    return this.recordHeld() === "foreign" || ![...this.identities.values()].some((id) => id.current && id.confirmed && id.serial !== null);
+  }
   /** the history recorder (`history_status`) */
   recording = { enabled: false, rows: 0, first: null as number | null, last: null as number | null, gen: 0, saved: [] as number[] };
 

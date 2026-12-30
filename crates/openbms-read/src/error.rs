@@ -23,6 +23,7 @@ pub enum Code {
     Deadline,
     Cancelled,
     RangeTooLarge,
+    DataChanged,
     SqlRejected,
     Internal,
 }
@@ -46,6 +47,7 @@ impl Code {
             Code::Deadline => "deadline",
             Code::Cancelled => "cancelled",
             Code::RangeTooLarge => "range_too_large",
+            Code::DataChanged => "data_changed",
             Code::SqlRejected => "sql_rejected",
             Code::Internal => "internal",
         }
@@ -70,6 +72,7 @@ impl Code {
             Code::Deadline => "The request took too long: ask for a shorter range or fewer packs.",
             Code::Cancelled => "The request was cancelled.",
             Code::RangeTooLarge => "The answer would be too large: ask for a shorter range, or fewer packs or metrics.",
+            Code::DataChanged => "The stored data changed since the first page: start again without a cursor.",
             Code::SqlRejected => "The query was rejected: only one numeric SELECT on the documented views is allowed.",
             Code::Internal => "An internal error occurred.",
         }

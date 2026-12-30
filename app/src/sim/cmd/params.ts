@@ -8,7 +8,7 @@ import type { SimPack } from "../pack";
 import { bound, setSerial, uart1Refusal, writeName, writeParameters } from "../params";
 import { busVoltage, currents, statusOf, telemetryOf } from "../telemetry";
 import type { World } from "../world";
-import { sameLink } from "./connection";
+import { noteIdentity, sameLink } from "./connection";
 import { type Handlers } from "./types";
 
 const timeout = (w: World) => w.pick("keine Antwort (Timeout nach 1500 ms)", "timeout after 1500 ms");
@@ -60,6 +60,7 @@ export const params: Handlers = {
     const l = w.link!;
     const read = p.parameters();
     const inst = w.store.find(l.installation);
+    if (!can && inst) noteIdentity(w, inst.id, a.address, p.bms);
     const id = w.identities.get(a.address);
     if (inst && (!id || id.confirmed)) w.store.snapshot(inst, a.address, p.bms, "read", read);
     return { ...read, bms_serial: l.bus === "can" && p.build ? p.bms : null, patch: p.build ? { source: l.bus === "can" ? "live" : "live", role: a.address === 0 ? "master" : "pack", release: p.build.name, caps: { status_split: true, uart1_params: true, uart1_identity: true, write_gate: true, start_gate: true, power_rtc: p.build.power_rtc, pack_cutoff: p.build.pack_cutoff, version: p.build.patch, flags: p.build.flags, read_caps: p.build.read_caps }, at: Date.now() } : null };
@@ -167,6 +168,7 @@ export const params: Handlers = {
   },
   full_detect_read: async (w, a): Promise<FdRead> => {
     const p = await fdPack(w, a.address, a.gen);
+    w.observeBoard(a.address, p.bms);
     const limits = limitsOf(p);
     return { address: a.address, gen: a.gen, channel: w.link!.bus === "can" ? "uart1" : "uart0", identity: identityOf(p)!, policy: { setting: { ...p.fd }, effective: effectiveFor(p.fd, limits) },
       serial: p.bms, limits, group0: p.group0, violations: check(p.fd, limits) };

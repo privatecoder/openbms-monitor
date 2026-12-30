@@ -247,6 +247,9 @@ pub struct FeedView {
     pub boot_changed: bool,
     /// the add-on's clock minus the Monitor's at the latest message (ms)
     pub skew_ms: Option<i64>,
+    /// whether the version the messages showed is supported (None: none showed one yet); for the live cache only
+    #[serde(skip)]
+    pub version_supported: Option<bool>,
     /// "feed version 2 not supported" and the like
     pub version_error: Option<String>,
     /// the bus the add-on polls (its meta): "uart1" the CAN socket, with the master's values; "uart0" RS485-1/2
@@ -293,7 +296,49 @@ pub enum Effect {
     /// the master's CCL step as the add-on read it (with its time), or None: withdrawn in this boot; for the live cache,
     /// after the boot's `NewBoot`
     Ccl(Option<(CclStep, i64)>),
+    /// a newer parameter block of a pack (from its meta or a sample), projected here (device name dropped) with the
+    /// add-on's time of the read: only the projection reaches the live cache
+    Params { address: u8, view: openbms_read::params_view::View, t: i64 },
     RoundEnd,
+}
+
+/// The feed view as the live cache keeps it (`openbms_read::live::FeedLive`): typed values only, no broker or version
+/// text, the add-on's parameter time as its own.
+pub fn feed_live(v: &FeedView) -> openbms_read::live::FeedLive {
+    let known = |s: &Option<SerialValue>| matches!(s, Some(SerialValue::Set { .. }));
+    openbms_read::live::FeedLive {
+        state: v.state,
+        since: None,
+        bus: v.bus.as_deref().map(|b| match b {
+            "uart1" => "can",
+            "uart0" => "rs485",
+            _ => "unknown",
+        }),
+        skew_ms: v.skew_ms,
+        version_supported: v.version_supported,
+        boot_changed: v.boot_changed,
+        packs: v
+            .packs
+            .iter()
+            .map(|p| openbms_read::live::FeedPack {
+                address: p.address,
+                device_known: p.device.is_some(),
+                identity_known: p.read_caps.is_some(),
+                serials_known: known(&p.bms_serial) || known(&p.battery_serial),
+                ccl_known: p.ccl.is_some(),
+                params_source_t_ms: p.parameters.as_ref().and(p.parameters_at),
+            })
+            .collect(),
+    }
+}
+
+/// The feed's projected parameter block of `address` into the live section `parameters` of link `link`, with the
+/// add-on's time of the read; never stored.
+pub fn feed_params(cache: &crate::ai_live::Cache, link: u64, address: u8, view: openbms_read::params_view::View, t: i64) -> bool {
+    let Some(tk) = cache.ticket(link, None, address) else { return false };
+    let mut o = crate::ai_live::obs(tk, Ok(crate::ai_live::Diag::Parameters(view)), None, None, crate::ai_live::ObsSource::Feed);
+    o.obs.at_ms = t;
+    cache.diag(crate::ai_live::Section::Parameters, o)
 }
 
 /// How often the feed state goes to the UI while nothing about it changes (for the clock offset).
@@ -311,6 +356,8 @@ pub struct Feeder {
     link_error: Option<String>,
     /// the broker refused the feed subscription (ACL of the account)
     denied: bool,
+    /// the feed version the add-on's messages showed: supported or not; None: none showed one yet
+    version_ok: Option<bool>,
     bus: Option<String>,
     packs: BTreeMap<u8, MetaPackView>,
     /// per pack the add-on's time of the device info and of the identity last handed to the live cache in this boot:
@@ -359,6 +406,7 @@ impl Feeder {
             boot: self.source.boot().map(str::to_owned),
             boot_changed,
             skew_ms: self.skew,
+            version_supported: self.version_ok,
             version_error: self.version_error.clone(),
             link_error: self.link_error.clone(),
             bus: self.bus.clone(),
@@ -378,13 +426,18 @@ impl Feeder {
         out.push(Effect::Feed(v));
     }
 
-    fn params(&mut self, address: u8, part: &feed::Part<Vec<u8>>) -> bool {
+    fn params(&mut self, address: u8, part: &feed::Part<Vec<u8>>, out: &mut Vec<Effect>) -> bool {
         let Ok(block) = &part.value else { return false };
+        // a block that does not parse, or names another pack, is no block of this one: nothing changes (a corrected
+        // block of the same time is taken)
+        let Some(p) = Parameters::parse(block).ok().filter(|p| p.address == address) else { return false };
         let entry = self.packs.entry(address).or_insert_with(|| MetaPackView { address, ..Default::default() });
         if entry.parameters_at.is_some_and(|t| t >= part.t) {
             return false;
         }
-        entry.parameters = Parameters::parse(block).ok();
+        // the projection only (no device name) goes on to the live cache
+        out.push(Effect::Params { address, view: openbms_read::params_view::View::of(&p), t: part.t });
+        entry.parameters = Some(p);
         entry.parameters_at = Some(part.t);
         true
     }
@@ -426,8 +479,10 @@ impl Feeder {
                 None => (entry.ccl, entry.ccl_at) = (None, None),
             }
             let ccl_now = entry.ccl.zip(entry.ccl_at);
+            // the block goes on after this message's identity (an identity of another build ends a block read before)
+            let mut params = vec![];
             if let Some(part) = &p.params {
-                self.params(p.address, part);
+                self.params(p.address, part, &mut params);
             }
             let last = self.firmware_t.entry(p.address).or_default();
             let newer = |t: i64, before: &mut Option<i64>| {
@@ -444,6 +499,7 @@ impl Feeder {
             if device.is_some() || identity.is_some() {
                 out.push(Effect::Firmware { address: p.address, device, identity });
             }
+            out.extend(params);
             // the master's step for the live cache, after the message's identity (another identity ends the step read
             // under the old one, so this message's step is handed on again): a newer reading, or its withdrawal; a repeat
             // under the same identity keeps its first receipt
@@ -520,6 +576,10 @@ impl Feeder {
         let Some(kind) = rest.strip_prefix("/openbms/v1/") else { return out };
         let Ok(v) = serde_json::from_slice::<Value>(payload) else { return out };
         if kind == "meta" {
+            // only the feed's own meta establishes its version (a pack or another subtopic decides nothing)
+            if let Some(n) = v["v"].as_u64() {
+                self.version_ok = Some(n == feed::VERSION);
+            }
             match feed::decode_meta(&v) {
                 Ok(m) => {
                     self.version_error = None;
@@ -550,8 +610,10 @@ impl Feeder {
             let ui = PackUpdate { address: p.address, telemetry, status, error, read_at, sent_at: Some(p.sent_at) };
             let record_t = p.status.as_ref().map(|x| x.t).or(read_at).unwrap_or(p.sent_at);
             let record = serde_json::to_value(&ui).unwrap_or(Value::Null);
-            let new_params = p.params.as_ref().is_some_and(|part| self.params(p.address, part));
+            let mut params = vec![];
+            let new_params = p.params.as_ref().is_some_and(|part| self.params(p.address, part, &mut params));
             out.push(Effect::Pack { ui, record_t, record });
+            out.extend(params);
             out.push(Effect::RoundEnd);
             self.feed_effect(&mut out, false, mono_ms, new_params);
             return out;
@@ -660,6 +722,7 @@ pub(crate) fn take_over(state: &AppState, installation: Option<&str>) -> u64 {
     new_link(state, installation.map(str::to_owned));
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
+    crate::maint::live_pending(state);
     // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
     state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
@@ -779,6 +842,7 @@ fn new_boot(state: &AppState, installation: Option<&str>) -> u64 {
     new_link(state, installation.map(str::to_owned));
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
+    crate::maint::live_pending(state);
     // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
     state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
@@ -819,6 +883,8 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             let _ = app.emit("system", ui);
         }
         Effect::Feed(v) => {
+            // its health for the MCP server, typed, in the generation a boot of the same message started
+            state.ai_live.feed(*gen, feed_live(&v), std::time::Instant::now());
             let _ = app.emit("feed", FeedView { gen: *gen, ..v });
         }
         Effect::NewBoot => *gen = new_boot(state, installation),
@@ -846,6 +912,9 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             }
             None => state.ai_live.withdraw(*gen, 0, crate::ai_live::Section::CclStep),
         },
+        Effect::Params { address, view, t } => {
+            feed_params(&state.ai_live, *gen, address, view, t);
+        }
         Effect::MasterSerial(serial) => {
             if let Some(inst) = installation {
                 crate::can_master_check(state, *gen, inst, &serial);
@@ -1042,6 +1111,206 @@ mod tests {
 
     fn master_view(e: &[Effect]) -> MetaPackView {
         feeds(e)[0].packs.iter().find(|p| p.address == 0).cloned().unwrap()
+    }
+
+    fn params_hex(address: u8) -> String {
+        hex(&openbms_read::fixture::param_block(address, [0; 8]))
+    }
+
+    fn last_feed(e: &[Effect]) -> openbms_read::live::FeedLive {
+        feed_live(feeds(e).last().unwrap())
+    }
+
+    /// The health names every pack its metadata carries, also one without answers, by what is known of it; a broker
+    /// error is a state, never its text.
+    #[test]
+    fn the_feed_health_lists_its_packs_and_carries_no_text() {
+        let mut serial = b"BAT-1".to_vec();
+        serial.resize(30, 0);
+        let packs = json!([{"addr": 0, "a2": {"t": 3, "hex": hex(&serial)}, "maint": {"t": 4, "hex": ext_identity(0x001F)}, "ccl": {"t": 5, "hex": "010a010114"}, "r47": {"t": 6, "hex": params_hex(0)}},
+            {"addr": 2}]);
+        let mut f = Feeder::new("seplos");
+        let h = last_feed(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs), 0, 0));
+        assert_eq!((h.state, h.bus, h.version_supported), ("waiting", Some("can"), Some(true)));
+        assert_eq!(h.packs.iter().map(|p| (p.address, p.device_known, p.identity_known, p.serials_known, p.ccl_known, p.params_source_t_ms)).collect::<Vec<_>>(),
+            vec![(0, false, true, true, true, Some(6)), (2, false, false, false, false, None)]);
+        let h = last_feed(&f.link_lost("connection refused by broker.example: Private reason", 1));
+        assert_eq!(h.state, "broker");
+        let bad = serde_json::to_vec(&json!({"v": 9, "boot": "b1"})).unwrap();
+        let h = last_feed(&f.handle("seplos/openbms/v1/meta", &bad, 0, 2));
+        assert_eq!(h.version_supported, Some(false));
+        assert!(!format!("{h:?}").contains("broker.example") && !format!("{h:?}").contains("Private"));
+    }
+
+    /// Applies the effects the live cache takes from a feed message, as `apply` does (identity, parameters).
+    fn apply_live(c: &crate::ai_live::Cache, e: &[Effect]) {
+        for x in e {
+            match x {
+                Effect::Firmware { address, identity: Some((seen, t)), .. } => {
+                    let tk = c.ticket(1, None, *address).unwrap();
+                    c.identity(&tk, *seen, crate::ai_live::ObsSource::Feed, std::time::Instant::now(), *t);
+                }
+                Effect::Params { address, view, t } => {
+                    feed_params(c, 1, *address, view.clone(), *t);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A message with a new identity and a fresh block: the identity first, then the block, so the block survives;
+    /// a replay changes nothing, and a later sample-only block replaces it.
+    #[test]
+    fn a_same_boot_identity_keeps_the_block_of_its_own_message() {
+        let mut f = Feeder::new("seplos");
+        let c = crate::ai_live::Cache::default();
+        c.begin(1, Some("a".into()), None);
+        c.source(1, "mqtt");
+        let status = |c: &crate::ai_live::Cache| {
+            let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+            openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters)["status"].clone()
+        };
+        let first = json!([{"addr": 1, "maint": {"t": 1, "hex": ext_identity(0x001F)}}]);
+        apply_live(&c, &f.handle("seplos/openbms/v1/meta", &meta("b1", true, first), 0, 0));
+        let second = json!([{"addr": 1, "maint": {"t": 2, "hex": ext_identity(0x003F)}, "r47": {"t": 3, "hex": params_hex(1)}}]);
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, second.clone()), 0, 1);
+        apply_live(&c, &e);
+        assert_eq!(status(&c), "ok", "the block read with the new identity stays");
+        apply_live(&c, &f.handle("seplos/openbms/v1/meta", &meta("b1", true, second), 0, 2));
+        assert_eq!(status(&c), "ok", "a replay");
+        let mut msg: Value = serde_json::from_slice(&pack_msg("b1", 1, 1, 4_000, 9_000)).unwrap();
+        msg["r47"] = json!({"t": 8_000, "hex": params_hex(1)});
+        apply_live(&c, &f.handle("seplos/openbms/v1/pack/1", &serde_json::to_vec(&msg).unwrap(), 9_000, 3));
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        assert_eq!(openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters)["t_ms"], 8_000);
+    }
+
+    /// A block whose own address is another pack's is no block of this pack, in the meta and in a sample; it advances
+    /// nothing, so a corrected block of the same time is taken.
+    #[test]
+    fn a_block_of_another_address_is_refused_and_a_corrected_one_taken() {
+        let mut f = Feeder::new("seplos");
+        let params = |e: &[Effect]| e.iter().filter_map(|x| if let Effect::Params { address, t, .. } = x { Some((*address, *t)) } else { None }).collect::<Vec<_>>();
+        let wrong = json!([{"addr": 1, "r47": {"t": 6, "hex": params_hex(2)}}]);
+        assert!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, wrong), 0, 0)).is_empty());
+        let right = json!([{"addr": 1, "r47": {"t": 6, "hex": params_hex(1)}}]);
+        assert_eq!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, right), 0, 1)), vec![(1, 6)], "the same time, corrected");
+        let sample = |hexed: String, seq: u64| {
+            let mut msg: Value = serde_json::from_slice(&pack_msg("b1", seq, 1, 4_000, 9_000)).unwrap();
+            msg["r47"] = json!({"t": 8_000, "hex": hexed});
+            serde_json::to_vec(&msg).unwrap()
+        };
+        assert!(params(&f.handle("seplos/openbms/v1/pack/1", &sample(params_hex(2), 1), 9_000, 2)).is_empty());
+        assert_eq!(params(&f.handle("seplos/openbms/v1/pack/1", &sample(params_hex(1), 2), 9_000, 3)), vec![(1, 8_000)]);
+    }
+
+    /// The version is supported only from a message that shows one: unknown before, true for v1 whatever else is
+    /// missing, false for another version.
+    #[test]
+    fn the_feed_version_needs_evidence() {
+        let mut f = Feeder::new("seplos");
+        assert_eq!(last_feed(&f.link_lost("broker gone", 0)).version_supported, None);
+        let no_boot = serde_json::to_vec(&json!({"v": 1, "on": true, "packs": []})).unwrap();
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &no_boot, 0, 1)).version_supported, Some(true));
+        let v9 = serde_json::to_vec(&json!({"v": 9, "boot": "b1"})).unwrap();
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &v9, 0, 2)).version_supported, Some(false));
+    }
+
+    /// Only the feed's own meta establishes the version: a pack message of another version (or of an old boot, or under
+    /// another subtopic) changes nothing; an unsupported meta says so in its own batch.
+    #[test]
+    fn only_the_feeds_meta_establishes_its_version() {
+        let mut f = Feeder::new("seplos");
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([])), 0, 0)).version_supported, Some(true));
+        let v9_pack = serde_json::to_vec(&json!({"v": 9, "boot": "b1", "seq": 5, "addr": 0})).unwrap();
+        f.handle("seplos/openbms/v1/pack/0", &v9_pack, 0, 1);
+        f.handle("seplos/openbms/v1/other", &serde_json::to_vec(&json!({"v": 9})).unwrap(), 0, 2);
+        assert_eq!(last_feed(&f.handle("seplos/availability", b"offline", 0, 3)).version_supported, Some(true), "a pack of another version decides nothing");
+        let v9 = serde_json::to_vec(&json!({"v": 9, "boot": "b2"})).unwrap();
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &v9, 0, 4)).version_supported, Some(false), "in the same batch");
+        f.handle("seplos/openbms/v1/pack/0", &pack_msg("b0", 1, 0, 1, 2), 0, 5);
+        assert_eq!(last_feed(&f.handle("seplos/availability", b"online", 0, 6)).version_supported, Some(false), "a rejected v1 pack decides nothing");
+    }
+
+    /// A new block from the meta or a sample becomes a `Params` effect with its projection; a repeat does not.
+    #[test]
+    fn feed_parameters_are_projected_at_ingestion() {
+        let mut f = Feeder::new("seplos");
+        let params = |e: &[Effect]| e.iter().filter_map(|x| if let Effect::Params { address, view, t } = x { Some((*address, view.parameters.len(), *t)) } else { None }).collect::<Vec<_>>();
+        let packs = json!([{"addr": 1, "r47": {"t": 6, "hex": params_hex(1)}}]);
+        assert_eq!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs.clone()), 0, 0)), vec![(1, 87, 6)]);
+        assert!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs), 0, 1)).is_empty(), "a repeat");
+        let mut msg: Value = serde_json::from_slice(&pack_msg("b1", 1, 1, 4_000, 9_000)).unwrap();
+        msg["r47"] = json!({"t": 8_000, "hex": params_hex(1)});
+        assert_eq!(params(&f.handle("seplos/openbms/v1/pack/1", &serde_json::to_vec(&msg).unwrap(), 9_000, 2)), vec![(1, 87, 8_000)], "from a sample");
+    }
+
+    /// The section holds the projection only: the device name never reaches the endpoint's answer; a boot clears it.
+    #[test]
+    fn the_feed_parameter_section_carries_no_name_and_a_boot_clears_it() {
+        let c = crate::ai_live::Cache::default();
+        c.begin(1, Some("a".into()), None);
+        c.source(1, "mqtt");
+        let block = openbms_proto::Parameters::parse(&openbms_read::fixture::param_block(1, [0xF8, 1, 0, 0, 0, 0, 0, 0])).unwrap();
+        assert!(block.device_name.contains("PRIVNAME"));
+        assert!(feed_params(&c, 1, 1, openbms_read::params_view::View::of(&block), 8_000));
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters);
+        assert_eq!((v["status"].as_str(), v["t_ms"].as_i64()), (Some("ok"), Some(8_000)));
+        assert_eq!(v["values"]["parameters"].as_array().map(Vec::len), Some(87));
+        let g0: Vec<&Value> = v["values"]["switches"].as_array().unwrap().iter().filter(|s| s["group"] == 0 && s["bit"].as_u64().unwrap() >= 3).collect();
+        assert!(g0.iter().all(|s| s["meaning"] == "firmware_dependent"));
+        assert!(!v.to_string().contains("PRIVNAME"));
+        c.begin(2, Some("a".into()), None);
+        c.source(2, "mqtt");
+        let v = openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters);
+        assert_eq!(v["status"], "not_read", "a boot (a new link) clears it");
+    }
+
+    /// A parameter block that only a sample carries moves the health's parameter time.
+    #[test]
+    fn a_sample_only_parameter_change_reaches_the_feed_health() {
+        let mut f = Feeder::new("seplos");
+        f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([{"addr": 1}])), 0, 0);
+        let mut msg: Value = serde_json::from_slice(&pack_msg("b1", 1, 1, 4_000, 9_000)).unwrap();
+        msg["r47"] = json!({"t": 8_000, "hex": params_hex(1)});
+        let e = f.handle("seplos/openbms/v1/pack/1", &serde_json::to_vec(&msg).unwrap(), 9_000, 1);
+        assert_eq!(last_feed(&e).packs.iter().find(|p| p.address == 1).unwrap().params_source_t_ms, Some(8_000));
+    }
+
+    /// A boot and its first values in one message land together in the generation the boot started; a repeated view
+    /// keeps the state's age.
+    #[test]
+    fn a_boot_and_its_first_values_land_together_in_the_feed_health() {
+        let mut f = Feeder::new("seplos");
+        f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([])), 0, 0);
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b2", true, json!([{"addr": 0, "maint": {"t": 4, "hex": ext_identity(0x001F)}}])), 0, 1);
+        let c = crate::ai_live::Cache::default();
+        let mut link = 1;
+        c.begin(link, Some("a".into()), None);
+        let start = std::time::Instant::now();
+        for x in &e {
+            match x {
+                Effect::NewBoot => {
+                    link += 1;
+                    c.begin(link, Some("a".into()), None);
+                }
+                Effect::Feed(v) => c.feed(link, feed_live(v), start),
+                _ => {}
+            }
+        }
+        let g = c.copy();
+        let h = g.feed.clone().unwrap();
+        assert_eq!((g.link, h.boot_changed, h.packs.len()), (2, true, 1));
+        // the next view of the same state: its time stays; the boot change is this link's
+        let later = start + std::time::Duration::from_secs(30);
+        c.feed(link, feed_live(&FeedView { boot_changed: false, ..feeds(&e)[0].clone() }), later);
+        c.feed(link - 1, openbms_read::live::FeedLive { state: "off", ..Default::default() }, later);
+        let h = c.copy().feed.unwrap();
+        assert_eq!((h.since, h.boot_changed, h.state), (Some(start), true, "waiting"), "another link's view is dropped");
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::snapshot(&c.copy(), &all, later);
+        assert_eq!((v["feed"]["state"].as_str(), v["feed"]["state_age_s"].as_f64()), (Some("waiting"), Some(30.0)));
     }
 
     /// The identity of a new boot's meta comes after its `NewBoot`, so it lands in the generation that boot started;

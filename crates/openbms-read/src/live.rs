@@ -214,6 +214,134 @@ pub struct Generation {
     pub oem_aliases: BTreeMap<(u8, u64), u64>,
     /// the master's profile and marker as this link read them (address 0 only)
     pub master: MasterLive,
+    /// the open bootloader records of this link's installation as the store last gave them (installation, records);
+    /// shown only for that installation
+    pub pending: Option<(String, Vec<PendingLive>)>,
+    /// whether notifications can fire for this link (`NotifyLive`)
+    pub notify: NotifyLive,
+    /// the Home Assistant feed's health on this link (`FeedLive`); None for a direct connection
+    pub feed: Option<FeedLive>,
+    /// the answer times the poll thread measured on this link (`LinkTiming`); None before its first round
+    pub timing: Option<LinkTiming>,
+    /// per address what the bank decided about the board answering there (`BoardLive`)
+    pub boards: BTreeMap<u8, BoardLive>,
+}
+
+/// What this link's bank check decided about the board at an address, without its serial: "known" (a board of this
+/// installation here), "unconfirmed" (with why: "new", "moved", "foreign", "legacy", "earlier"), "unchecked" (no serial
+/// to compare), "failed"; and its String 2 as this link read it ("real", "none") and whether from canonical bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoardLive {
+    pub verdict: &'static str,
+    pub why: Option<&'static str>,
+    pub serial_state: &'static str,
+    pub canonical: Option<bool>,
+}
+
+/// A connection's answer times per request class, as the UI's link timing shows them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkTiming {
+    /// a network gateway: the budgets learn from the answers
+    pub adaptive: bool,
+    pub classes: Vec<TimingClass>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TimingClass {
+    /// "ascii" | "modbus" | "binary"
+    pub class: &'static str,
+    pub samples: usize,
+    pub p90_ms: Option<u64>,
+    pub max_ms: Option<u64>,
+    pub budget_ms: u64,
+}
+
+fn timing(g: &Generation) -> Value {
+    g.timing.as_ref().map_or(Value::Null, |t| {
+        json!({ "adaptive": t.adaptive, "classes": t.classes.iter().map(|c| json!({ "class": c.class, "samples": c.samples, "p90_ms": c.p90_ms, "max_ms": c.max_ms, "budget_ms": c.budget_ms })).collect::<Vec<_>>() })
+    })
+}
+
+/// The feed's health as the app's feed view had it, typed: its state, the bus the add-on polls, its clock offset,
+/// whether its version is supported and whether this link began with a boot change, and per pack what its metadata
+/// carries (also for a pack without answers). Never a text of the broker or the add-on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeedLive {
+    /// "waiting" | "live" | "off" | "offline" | "broker" | "denied"
+    pub state: &'static str,
+    /// when the state took its value (a repeated view leaves it)
+    pub since: Option<Instant>,
+    /// "can" | "rs485" | "unknown"; None: not given
+    pub bus: Option<&'static str>,
+    pub skew_ms: Option<i64>,
+    /// None until a message showed its version
+    pub version_supported: Option<bool>,
+    pub boot_changed: bool,
+    pub packs: Vec<FeedPack>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeedPack {
+    pub address: u8,
+    pub device_known: bool,
+    pub identity_known: bool,
+    pub serials_known: bool,
+    pub ccl_known: bool,
+    /// the add-on's time of its parameter read (its clock)
+    pub params_source_t_ms: Option<i64>,
+}
+
+/// The feed's health; null for a direct connection.
+fn feed(g: &Generation, now: Instant) -> Value {
+    let Some(f) = &g.feed else { return Value::Null };
+    json!({ "state": f.state, "state_age_s": f.since.map(|s| out::f(Some(now.saturating_duration_since(s).as_secs_f64()), 1)), "bus": f.bus, "skew_ms": f.skew_ms,
+        "version_supported": f.version_supported, "boot_changed": f.boot_changed,
+        "packs": f.packs.iter().map(|p| json!({ "address": p.address, "device_known": p.device_known, "identity_known": p.identity_known, "serials_known": p.serials_known,
+            "ccl_known": p.ccl_known, "params_source_t_ms": p.params_source_t_ms, "covered": covered(g, p.address) })).collect::<Vec<_>>(), "help_id": "topic.mqtt" })
+}
+
+/// What `notify_status` tells the settings, for this link: the installation's switch as the connection uses it (None:
+/// not given yet), and why its answers cannot notify (the CAN socket's master not matched, on RS485-1/2 no pack
+/// confirmed yet), from the same bank rules.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NotifyLive {
+    pub enabled: Option<bool>,
+    /// None until the bank published its part for this link
+    pub can_unchecked: Option<bool>,
+    pub none_confirmed: Option<bool>,
+}
+
+/// Whether notifications fire for this link now; null without an installation.
+fn notify(g: &Generation) -> Value {
+    if g.installation.is_none() {
+        return Value::Null;
+    }
+    let n = &g.notify;
+    json!({ "enabled": n.enabled, "can_unchecked": n.can_unchecked, "none_confirmed": n.none_confirmed,
+        // unknown until both the switch and the bank's part are known
+        "eligible": match (n.enabled, n.can_unchecked, n.none_confirmed) {
+            (Some(e), Some(c), Some(none)) => json!(e && !c && !none),
+            _ => Value::Null,
+        }, "help_id": "topic.notifications" })
+}
+
+/// A pack of this link's installation that may hang in its bootloader: a record an installation-bound flash wrote
+/// (step 16), still open and applicable to a board of this installation there; its release from the catalog only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingLive {
+    pub address: u8,
+    pub release: &'static str,
+    pub since: i64,
+}
+
+/// The open bootloader records of this link's installation; null until the store gave them for it.
+fn pending(g: &Generation) -> Value {
+    match &g.pending {
+        Some((inst, list)) if g.installation.as_ref() == Some(inst) => {
+            json!(list.iter().map(|p| json!({ "address": p.address, "release": p.release, "since_t": out::t(p.since), "since_t_ms": p.since })).collect::<Vec<_>>())
+        }
+        _ => Value::Null,
+    }
 }
 
 /// What this link read of the master (address 0): its profile (identity kind, release gates) and its marker, each with
@@ -299,7 +427,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new() }
     }
 }
 
@@ -621,6 +749,17 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     if v.get("master").is_some_and(|m| m.is_object() && m["covered"] != true) {
         v["master"] = Value::Null;
     }
+    // a board whose address the verdict does not cover (or whose board changed without a new binding) says nothing
+    if let Some(list) = v.get_mut("packs").and_then(Value::as_array_mut) {
+        for p in list.iter_mut() {
+            if p.get("board").is_some_and(|b| b.is_object() && b["covered"] != true) {
+                p["board"] = Value::Null;
+            }
+        }
+    }
+    if let Some(list) = v.get_mut("feed").and_then(|f| f.get_mut("packs")).and_then(Value::as_array_mut) {
+        list.retain(|p| p["covered"] == true);
+    }
     if let Some(list) = v.get_mut("firmware").and_then(Value::as_array_mut) {
         list.retain(|e| e["covered"] == true);
         // the neutral references of unlisted builds numbered again by first appearance among what is left, equal ones
@@ -704,7 +843,8 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         let mut v = json!({ "address": a, "state": if answered { "answered" } else { "waiting" }, "answered_once": answered,
             "telemetry_fresh": tf, "telemetry_age_s": p.telemetry.age_s(now), "status_fresh": sf, "status_age_s": p.status.age_s(now),
             "interval_s": p.interval.map(|i| out::f(Some(i.as_secs_f64()), 1)), "values": p.telemetry.value.as_ref().map(telemetry_values),
-            "protection_state_known": sf });
+            "protection_state_known": sf,
+            "board": g.boards.get(a).map(|b| json!({ "verdict": b.verdict, "why": b.why, "serial_state": b.serial_state, "canonical": b.canonical, "covered": covered(g, *a) })) });
         match p.status.value.as_ref().filter(|_| sf) {
             Some(s) => {
                 if let (Value::Object(o), Value::Object(add)) = (&mut v, status_values(s)) {
@@ -730,8 +870,12 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["packs"] = json!(packs);
     head["firmware"] = firmware(g, now);
     head["master"] = master(g, now);
+    head["feed"] = feed(g, now);
     narrow(&mut head, policy);
     head["recording"] = recording(g);
+    head["pending_bootloader"] = pending(g);
+    head["notifications"] = notify(g);
+    head["link_timing"] = timing(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
         Some(s) => {

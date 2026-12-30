@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS bootloader_pending(id INTEGER PRIMARY KEY, endpoint T
 ";
 
 /// Migrations after SCHEMA, in order. The SQL is frozen as it was written: later changes are new steps.
-const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings, firmware_evidence];
+const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings, firmware_evidence, flash_outcome];
 
 /// 1: the tables of installations that own their data.
 fn installation_data(db: &Connection) -> rusqlite::Result<()> {
@@ -230,6 +230,23 @@ fn firmware_evidence(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// 17: what came of an installation-bound flash (`flash_outcome`, keyed by its log row): the erase stage reached
+/// (`erase_sent`: the flash got to W F E or later), the whole flash returned success (`transfer_ok`: transfer, restart and
+/// its first read),
+/// the post-flash check (identity, board, verdict, changed parameter indices and switch bits, charge, SOC/full/cycle
+/// deltas, proof), the series it belonged to and the stop it caused, and a later recheck apart. Only typed values and
+/// numbers; it goes with its log (delete, merge, emptying). Nothing is made up for an earlier log.
+fn flash_outcome(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS flash_outcome(log INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, log_at INTEGER NOT NULL,
+           attempt INTEGER NOT NULL, run INTEGER, run_stop TEXT, erase_sent INTEGER NOT NULL, transfer_ok INTEGER NOT NULL, stage TEXT, pending INTEGER NOT NULL,
+           identity TEXT NOT NULL, board TEXT NOT NULL, verdict TEXT, params TEXT, switches TEXT, charge INTEGER, soc_delta INTEGER, full_delta INTEGER,
+           cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_verdict_at INTEGER, recheck_identity TEXT, recheck_identity_at INTEGER, recheck_params TEXT, recheck_switches TEXT,
+           recheck_charge INTEGER);
+         CREATE INDEX IF NOT EXISTS flash_outcome_place ON flash_outcome(installation, address, log_at);",
+    )
+}
+
 /// A pack selection as the UI stores it: search, a count 1..=16 (addresses 0..n-1) or one address 0..=DIP_MAX.
 pub fn valid_packs(text: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return false };
@@ -400,6 +417,52 @@ pub struct PatchProof {
     pub release: String,
     pub source: String,
     pub at: i64,
+}
+
+/// What the post-flash comparison found (`flash_check::Comparison`), in typed values: the board's String 2 ("same",
+/// "changed", "unchecked"), the verdict, the indices of the parameters that changed (≤ 87), the switch bytes that changed
+/// (group, before, after; ≤ 8) and whether the charge differs; None where not compared.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutcomeCheck {
+    pub identity: Option<&'static str>,
+    pub board: &'static str,
+    pub verdict: Option<&'static str>,
+    pub params: Option<Vec<usize>>,
+    pub switches: Option<Vec<(usize, u8, u8)>>,
+    pub charge: Option<bool>,
+}
+
+/// The changed parameter indices and switch bytes as stored: bounded arrays of numbers (≤ 87 indices, ≤ 8 bytes).
+fn check_json(c: &OutcomeCheck) -> (Option<String>, Option<String>) {
+    let params = c.params.as_ref().map(|p| serde_json::json!(p.iter().filter(|i| **i < 87).take(87).collect::<Vec<_>>()).to_string());
+    let switches = c.switches.as_ref().map(|s| {
+        serde_json::json!(s.iter().filter(|(g, _, _)| *g < 8).take(8).map(|(g, b, a)| serde_json::json!({ "group": g, "before": b, "after": a })).collect::<Vec<_>>()).to_string()
+    });
+    (params, switches)
+}
+
+/// What came of one installation-bound flash (`flash_outcome`, step 17). Erase sent (`written`), transfer finished
+/// (`ok`) and verified (`identity` "match") are kept apart. `run`/`run_stop`: the series it belonged to and, on the
+/// pack that stopped it, why ("unclean", "failed", "pending", "mismatch"). Deltas after − before: SOC in 0.1 points,
+/// full capacity in 0.01 Ah, cycles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlashOutcome {
+    pub log: i64,
+    pub installation: String,
+    pub address: u8,
+    pub attempt: u64,
+    pub run: Option<u64>,
+    pub run_stop: Option<&'static str>,
+    pub erase_sent: bool,
+    pub transfer_ok: bool,
+    pub stage: Option<&'static str>,
+    pub pending: bool,
+    pub identity: &'static str,
+    pub check: OutcomeCheck,
+    pub soc_delta: Option<i64>,
+    pub full_delta: Option<i64>,
+    pub cycles_delta: Option<i64>,
+    pub proof: &'static str,
 }
 
 /// A pack that may sit in its bootloader after an interrupted flash: no other address on this pack bus endpoint
@@ -574,13 +637,15 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
     }
 
-    /// Emptying the data folder (`storage.rs`), the database part in one transaction: the collected data goes, the
+    /// Emptying the data folder (`storage.rs`), the database part in one transaction: the collected data (with the flash
+    /// outcomes of the logs) goes, the
     /// installations, their boards, places, layout, wiring, notifications, devices, the BMS archive and every pack's
     /// safety state stay; open imports stay.
     pub fn empty_data(&self) -> Result<(), String> {
         let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.execute_batch(
             "DELETE FROM param_snapshots;
+             DELETE FROM flash_outcome;
              DELETE FROM logs;
              DELETE FROM import_status WHERE completed IS NOT NULL;
              DELETE FROM legacy_sources;
@@ -700,7 +765,8 @@ impl Store {
                 "UPDATE bootloader_pending SET installation = NULL WHERE installation = ?1",
                 // its completed imports (an open one refused the delete): the same files can restore it later
                 "DELETE FROM import_status WHERE installation = ?1",
-                // the files stay; without their installation they are listed as „ohne Anlage“
+                // the files stay; without their installation they are listed as „ohne Anlage“, and what came of them goes
+                "DELETE FROM flash_outcome WHERE installation = ?1",
                 "UPDATE logs SET installation = NULL WHERE installation = ?1",
                 "DELETE FROM installations WHERE id = ?1",
             ] {
@@ -1078,6 +1144,26 @@ impl Store {
         let params: Vec<&str> = arg.into_iter().collect();
         let rows = stmt.query_map(rusqlite::params_from_iter(params), map).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>();
         rows.map_err(e)
+    }
+
+    /// The open bootloader records an installation owns (step 16) that apply to it, the newest per address: none with
+    /// another board's String 2 than a board (or alias) of this installation at that address (as the MCP reader's
+    /// `Q_PENDING`). Never an endpoint.
+    pub fn owned_pending(&self, inst: &str) -> Result<Vec<openbms_read::live::PendingLive>, String> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT pack, release, since FROM (
+                   SELECT pack, release, since, ROW_NUMBER() OVER (PARTITION BY pack ORDER BY id DESC) AS newest FROM bootloader_pending p
+                   WHERE installation = ?1 AND cleared IS NULL AND pack BETWEEN 0 AND 15 AND (how IS NULL OR how IN ('flashed', 'preflight', 'answered', 'confirmed'))
+                     AND (bms_serial IS NULL
+                       OR EXISTS (SELECT 1 FROM boards b WHERE b.installation = ?1 AND b.address = p.pack AND b.bms_serial = p.bms_serial)
+                       OR EXISTS (SELECT 1 FROM serial_alias s JOIN boards b ON b.id = s.board WHERE b.installation = ?1 AND b.address = p.pack AND s.serial = p.bms_serial)))
+                 WHERE newest = 1 ORDER BY pack LIMIT 16",
+            )
+            .map_err(e)?;
+        let rows = stmt.query_map([inst], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        Ok(rows.into_iter().map(|(address, release, since)| openbms_read::live::PendingLive { address, release: openbms_read::catalog::release(Some(&release)), since }).collect())
     }
 
     pub fn pending_on(&self, endpoint: &str) -> Result<Vec<Pending>, String> {
@@ -1787,7 +1873,8 @@ impl Store {
             }
             let kept = s.add_settings(target, &s.settings(source)?)?;
             let mut moved = serde_json::Map::new();
-            for table in ["boards", "param_snapshots", "logs", "import_status"] {
+            // the outcomes of the source's flashes move with their logs
+            for table in ["boards", "param_snapshots", "logs", "flash_outcome", "import_status"] {
                 let n = s.db.execute(&format!("UPDATE {table} SET installation = ?2 WHERE installation = ?1"), params![source, target]).map_err(e)?;
                 moved.insert(table.into(), n.into());
             }
@@ -1922,6 +2009,62 @@ impl Store {
             .execute("INSERT INTO logs(installation, address, at, kind, release, file) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![inst, address, now, kind, release, file])
             .map_err(e)?;
         Ok(self.db.last_insert_rowid())
+    }
+
+    /// What came of an installation-bound flash (step 17), for its own log row only: the row must be this
+    /// installation's log at this address; its time is taken from it. True: kept.
+    pub fn put_outcome(&self, o: &FlashOutcome) -> Result<bool, String> {
+        let (params, switches) = check_json(&o.check);
+        let n = self
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO flash_outcome(log, installation, address, log_at, attempt, run, run_stop, erase_sent, transfer_ok, stage, pending, identity, board,
+                   verdict, params, switches, charge, soc_delta, full_delta, cycles_delta, proof)
+                 SELECT id, installation, address, at, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20 FROM logs
+                 WHERE id = ?1 AND installation = ?2 AND address = ?3",
+                params![
+                    o.log, o.installation, o.address, o.attempt as i64, o.run.map(|r| r as i64), o.run_stop, o.erase_sent, o.transfer_ok, o.stage, o.pending, o.identity,
+                    o.check.board, o.check.verdict, params, switches, o.check.charge, o.soc_delta, o.full_delta, o.cycles_delta, o.proof
+                ],
+            )
+            .map_err(e)?;
+        Ok(n == 1)
+    }
+
+    /// A later post-flash check of the same attempt (`log`, `installation`, `address` and `attempt` must all match).
+    /// True: kept.
+    pub fn put_recheck(&self, log: i64, inst: &str, address: u8, attempt: u64, r: &OutcomeCheck, now: i64) -> Result<bool, String> {
+        let (params, switches) = check_json(r);
+        // a comparison replaces the kept one when it decides ("same", "differs") or the kept one does not (`postReread`);
+        // the identity check when it is conclusive or none is kept
+        let n = self
+            .db
+            .execute(
+                "UPDATE flash_outcome SET recheck_at = ?5,
+                   recheck_identity = CASE WHEN ?6 IN ('match', 'mismatch') OR recheck_identity IS NULL THEN ?6 ELSE recheck_identity END,
+                   recheck_identity_at = CASE WHEN ?6 IN ('match', 'mismatch') OR recheck_identity IS NULL THEN ?5 ELSE recheck_identity_at END,
+                   recheck_verdict_at = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?5 ELSE recheck_verdict_at END,
+                   recheck_params = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?8 ELSE recheck_params END,
+                   recheck_switches = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?9 ELSE recheck_switches END,
+                   recheck_charge = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?10 ELSE recheck_charge END,
+                   recheck_verdict = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?7 ELSE recheck_verdict END
+                 WHERE log = ?1 AND installation = ?2 AND address = ?3 AND attempt = ?4
+                   AND EXISTS(SELECT 1 FROM logs WHERE id = ?1 AND installation = ?2 AND address = ?3 AND at = flash_outcome.log_at)",
+                params![log, inst, address, attempt as i64, now, r.identity, r.verdict, params, switches, r.charge],
+            )
+            .map_err(e)?;
+        Ok(n == 1)
+    }
+
+    /// The log's result, then its outcome: the result is kept whatever becomes of the outcome (its error is returned
+    /// apart and only logged by the caller).
+    pub fn finish_log(&self, id: i64, result: &str, outcome: Option<&FlashOutcome>) -> Result<Option<String>, String> {
+        self.set_log_result(id, result)?;
+        Ok(match outcome.map(|o| self.put_outcome(o)) {
+            Some(Err(err)) => Some(err),
+            Some(Ok(false)) => Some("flash outcome: no such log".into()),
+            _ => None,
+        })
     }
 
     pub fn set_log_result(&self, id: i64, result: &str) -> Result<(), String> {
@@ -2453,14 +2596,14 @@ mod tests {
             let s = Store::open(&path).unwrap();
             s.add_pending("serial:/dev/p", 3, "16.06.13", Some("SYN-3"), 2).unwrap();
             // back to the layout of version 15
-            s.db.execute_batch("DROP TABLE firmware_seen; ALTER TABLE bootloader_pending DROP COLUMN installation; PRAGMA user_version = 15;").unwrap();
+            s.db.execute_batch("DROP TABLE firmware_seen; DROP TABLE flash_outcome; ALTER TABLE bootloader_pending DROP COLUMN installation; PRAGMA user_version = 15;").unwrap();
         }
         for f in crate::migrate::backups(&path) {
             std::fs::remove_file(path.with_file_name(f)).unwrap();
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(version(&s), 16);
-        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-16".to_string()]);
+        assert_eq!(version(&s), MIGRATIONS.len() as i64);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-16".to_string(), "maintenance.sqlite.bak-17".to_string()]);
         let rows: Vec<(u8, Option<String>)> = s.db.prepare("SELECT pack, installation FROM bootloader_pending").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
         assert_eq!(rows, vec![(3, None)], "every row kept, a legacy record unowned");
         firmware_evidence(&s.db).unwrap();
@@ -2469,7 +2612,7 @@ mod tests {
         drop(Store::open(&fresh).unwrap());
         assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
         let s = Store::open(&path).unwrap();
-        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (16, 1), "a second open runs nothing");
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (MIGRATIONS.len() as i64, 2), "a second open runs nothing");
     }
 
     /// A step that fails leaves the file as it was: no column, the version unchanged.
@@ -2485,6 +2628,163 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 15);
         assert!(db.prepare("SELECT installation FROM bootloader_pending").is_err());
+    }
+
+    /// A file at version 16 with logs: step 17 runs once after its copy, keeps every row, gives the same layout as a
+    /// fresh file, runs again without change, and a second open does nothing.
+    #[test]
+    fn step_17_flash_outcome() {
+        let path = temp("step17");
+        {
+            let s = Store::open(&path).unwrap();
+            let a = s.create_installation("A", None, vec![]).unwrap();
+            s.add_log(Some(&a.id), Some(1), "flash", Some("16.06.13"), "a.log", 5).unwrap();
+            s.db.execute_batch("DROP TABLE IF EXISTS flash_outcome; PRAGMA user_version = 16;").unwrap();
+        }
+        for f in crate::migrate::backups(&path) {
+            std::fs::remove_file(path.with_file_name(f)).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(version(&s), 17);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-17".to_string()]);
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "every row kept");
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM flash_outcome", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no outcome is made up for an old log");
+        flash_outcome(&s.db).unwrap();
+        drop(s);
+        let fresh = temp("step17-fresh");
+        drop(Store::open(&fresh).unwrap());
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        let s = Store::open(&path).unwrap();
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (17, 1), "a second open runs nothing");
+    }
+
+    #[test]
+    fn a_failing_step_17_rolls_back() {
+        let path = temp("step17-fail");
+        {
+            let s = Store::open(&path).unwrap();
+            // a table of that name in another layout: its index cannot be made
+            s.db.execute_batch("DROP TABLE IF EXISTS flash_outcome; CREATE TABLE flash_outcome(x INTEGER); PRAGMA user_version = 16;").unwrap();
+        }
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 16);
+        assert!(db.prepare("SELECT log FROM flash_outcome").is_err());
+    }
+
+    fn outcome_row(s: &Store, log: i64, inst: &str) {
+        s.db.execute(
+            "INSERT INTO flash_outcome(log, installation, address, log_at, attempt, erase_sent, transfer_ok, pending, identity, board) VALUES (?1, ?2, 1, 5, 1, 1, 1, 0, 'match', 'same')",
+            params![log, inst],
+        )
+        .unwrap();
+    }
+
+    fn outcomes(s: &Store) -> Vec<(i64, String)> {
+        s.db.prepare("SELECT log, installation FROM flash_outcome ORDER BY log").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// An outcome lives and goes with its log: deleted with the installation (whose logs are detached), moved by a
+    /// merge, deleted when the data folder is emptied, so a log row id used again never finds an old outcome.
+    #[test]
+    fn a_flash_outcome_follows_its_log() {
+        let s = Store::open(&temp("outcome-life")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let b = s.create_installation("B", None, vec![]).unwrap();
+        let c = s.create_installation("C", None, vec![]).unwrap();
+        let la = s.add_log(Some(&a.id), Some(1), "flash", None, "a.log", 5).unwrap();
+        let lb = s.add_log(Some(&b.id), Some(1), "flash", None, "b.log", 5).unwrap();
+        let lc = s.add_log(Some(&c.id), Some(1), "flash", None, "c.log", 5).unwrap();
+        for (l, i) in [(la, &a.id), (lb, &b.id), (lc, &c.id)] {
+            outcome_row(&s, l, i);
+        }
+        s.delete_installation(&a.id).unwrap();
+        let detached: Option<String> = s.db.query_row("SELECT installation FROM logs WHERE id = ?1", [la], |r| r.get(0)).unwrap();
+        assert_eq!(detached, None, "the log stays, detached");
+        assert_eq!(outcomes(&s), vec![(lb, b.id.clone()), (lc, c.id.clone())], "its outcome is gone");
+        s.merge(&b.id, &c.id, serde_json::json!({}), 6).unwrap();
+        assert_eq!(outcomes(&s), vec![(lb, c.id.clone()), (lc, c.id.clone())], "moved with the logs");
+        s.empty_data().unwrap();
+        assert!(outcomes(&s).is_empty());
+        let reused = s.add_log(Some(&c.id), Some(1), "flash", None, "d.log", 7).unwrap();
+        assert!(reused <= lc, "the row id is used again");
+        assert!(outcomes(&s).is_empty(), "and finds no outcome");
+    }
+
+    fn an_outcome(log: i64, inst: &str, address: u8) -> FlashOutcome {
+        FlashOutcome {
+            log, installation: inst.into(), address, attempt: 7, run: Some(3), run_stop: Some("unclean"), erase_sent: true, transfer_ok: true, stage: None, pending: false, identity: "match",
+            check: OutcomeCheck { identity: None, board: "same", verdict: Some("differs"), params: Some(vec![10, 86]), switches: Some(vec![(0, 0x18, 0x38)]), charge: Some(false) },
+            soc_delta: Some(-523), full_delta: Some(0), cycles_delta: Some(0), proof: "stored",
+        }
+    }
+
+    /// An outcome is kept for its own log only (installation, address), with the log's time; a recheck only for the same
+    /// attempt, and a partial recheck never replaces a decided one.
+    #[test]
+    #[allow(clippy::type_complexity)] // one row of the table, column by column
+    fn an_outcome_is_kept_for_its_own_log_and_a_recheck_for_its_attempt() {
+        let s = Store::open(&temp("outcome-put")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let b = s.create_installation("B", None, vec![]).unwrap();
+        let log = s.add_log(Some(&a.id), Some(2), "flash", None, "a.log", 55).unwrap();
+        assert!(!s.put_outcome(&an_outcome(log, &b.id, 2)).unwrap(), "another installation's log");
+        assert!(!s.put_outcome(&an_outcome(log, &a.id, 3)).unwrap(), "another address");
+        assert!(s.put_outcome(&an_outcome(log, &a.id, 2)).unwrap());
+        let row: (i64, i64, Option<i64>, Option<String>, String, Option<String>, Option<String>, Option<i64>) = s.db.query_row(
+            "SELECT log_at, attempt, run, run_stop, identity, params, switches, soc_delta FROM flash_outcome WHERE log = ?1", [log],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap();
+        assert_eq!(row, (55, 7, Some(3), Some("unclean".into()), "match".into(), Some("[10,86]".into()), Some("[{\"after\":56,\"before\":24,\"group\":0}]".into()), Some(-523)));
+        let decided = OutcomeCheck { identity: Some("match"), board: "same", verdict: Some("same"), params: Some(vec![]), switches: Some(vec![]), charge: Some(false) };
+        assert!(!s.put_recheck(log, &a.id, 2, 8, &decided, 60).unwrap(), "another attempt");
+        assert!(!s.put_recheck(log, &b.id, 2, 7, &decided, 60).unwrap(), "another installation");
+        assert!(s.put_recheck(log, &a.id, 2, 7, &decided, 60).unwrap());
+        // a later partial read keeps the decided one; its identity check only when conclusive
+        let partial = OutcomeCheck { identity: Some("unchecked"), board: "unchecked", verdict: Some("incomplete"), params: None, switches: None, charge: None };
+        assert!(s.put_recheck(log, &a.id, 2, 7, &partial, 70).unwrap());
+        let row = |s: &Store| -> (i64, Option<String>, Option<i64>, Option<String>, Option<i64>, Option<String>, Option<i64>) { s.db.query_row(
+            "SELECT recheck_at, recheck_verdict, recheck_verdict_at, recheck_identity, recheck_identity_at, recheck_params, recheck_charge FROM flash_outcome WHERE log = ?1", [log],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap() };
+        // each kept result with its own time; the last read's time apart
+        assert_eq!(row(&s), (70, Some("same".into()), Some(60), Some("match".into()), Some(60), Some("[]".into()), Some(0)));
+        // a conclusive identity with a partial comparison: the identity's time moves, the comparison's stays
+        let mismatch = OutcomeCheck { identity: Some("mismatch"), board: "unchecked", verdict: Some("incomplete"), params: None, switches: None, charge: None };
+        assert!(s.put_recheck(log, &a.id, 2, 7, &mismatch, 80).unwrap());
+        assert_eq!(row(&s), (80, Some("same".into()), Some(60), Some("mismatch".into()), Some(80), Some("[]".into()), Some(0)));
+    }
+
+    /// The log's result does not depend on its outcome: one that cannot be kept leaves the result in place.
+    #[test]
+    fn the_log_result_stays_when_the_outcome_cannot_be_kept() {
+        let s = Store::open(&temp("outcome-fail")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let log = s.add_log(Some(&a.id), Some(2), "flash", None, "a.log", 55).unwrap();
+        s.db.execute_batch("DROP TABLE flash_outcome;").unwrap();
+        let err = s.finish_log(log, "ok", Some(&an_outcome(log, &a.id, 2))).unwrap();
+        assert!(err.is_some(), "the outcome's error is told apart");
+        let result: Option<String> = s.db.query_row("SELECT result FROM logs WHERE id = ?1", [log], |r| r.get(0)).unwrap();
+        assert_eq!(result.as_deref(), Some("ok"));
+    }
+
+    /// What the live state lists: the installation's own open records that apply, the newest per address; never an
+    /// unowned (bench, recovery, legacy) one, one of another board, or a cleared one.
+    #[test]
+    fn the_owned_pending_records_are_the_installations_applicable_ones() {
+        let s = Store::open(&temp("owned-pending")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let b = s.create_installation("B", None, vec![]).unwrap();
+        let set = |v: &str| SerialValue::Set { value: v.into(), truncated: false };
+        s.board_seen(&a.id, 3, &set("SYN-3"), &SerialValue::NoAnswer, 1).unwrap();
+        s.add_pending_with("serial:/dev/p", 3, "16.06.12", Some("SYN-3"), Some(&a.id), 2, |_| Ok(())).unwrap();
+        let newest = s.add_pending_with("serial:/dev/p", 3, "16.06.13", None, Some(&a.id), 3, |_| Ok(())).unwrap();
+        s.add_pending_with("serial:/dev/p", 4, "16.06.13", Some("SYN-OTHER"), Some(&a.id), 2, |_| Ok(())).unwrap();
+        s.add_pending_with("serial:/dev/p", 5, "16.06.13", None, Some(&b.id), 2, |_| Ok(())).unwrap();
+        s.add_pending_with("serial:/dev/p", 6, "16.06.13", None, None, 2, |_| Ok(())).unwrap();
+        s.add_pending("serial:/dev/p", crate::maint::RECOVERY_PACK, "new", None, 2).unwrap();
+        let list = s.owned_pending(&a.id).unwrap();
+        assert_eq!(list.iter().map(|p| (p.address, p.release, p.since)).collect::<Vec<_>>(), vec![(3, "16.06.13", 3)]);
+        s.clear_pending(newest, "confirmed", 4).unwrap();
+        assert_eq!(s.owned_pending(&a.id).unwrap().iter().map(|p| p.since).collect::<Vec<_>>(), vec![2], "the older open one of that board");
     }
 
     #[test]

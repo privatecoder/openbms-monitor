@@ -458,6 +458,31 @@ mod tests {
         assert!(!v.to_string().contains("SYN-WORST"));
     }
 
+    /// The overview's serials (with the new board fields beside them) are masked again when full serials are switched
+    /// off during the call, and a call admitted with them off never shows them in full.
+    #[tokio::test]
+    async fn the_overviews_serials_follow_the_policy_at_publication() {
+        fn off(ctx: &Ctx, args: &Value) -> Res<Out> {
+            let out = crate::mcp::tools::inst::installation_overview(ctx, args)?;
+            std::fs::write(ctx.root.as_ref().unwrap().path().join("ai-access.json"), Policy { enabled: true, ..Policy::default() }.to_json()).unwrap();
+            Ok(out)
+        }
+        fn full(ctx: &Ctx, args: &Value) -> Res<Out> {
+            let out = crate::mcp::tools::inst::installation_overview(ctx, args)?;
+            std::fs::write(ctx.root.as_ref().unwrap().path().join("ai-access.json"), Policy { enabled: true, full_serials: true, ..Policy::default() }.to_json()).unwrap();
+            Ok(out)
+        }
+        let gate = Gate::default();
+        let args = serde_json::json!({ "installation": "inst-a" });
+        let e = worst_env("run-ov-mask", &Policy { full_serials: true, ..on() });
+        let v = call(&gate, &e, tool(off), args.clone(), CancelFlag::default()).await.unwrap();
+        assert!(v["places"][0]["boards"][0]["board_ref"].is_string());
+        assert!(!v.to_string().contains("SYN-WORST"), "on, then off: masked again");
+        let e = worst_env("run-ov-unmask", &on());
+        let v = call(&gate, &e, tool(full), args, CancelFlag::default()).await.unwrap();
+        assert!(!v.to_string().contains("SYN-WORST"), "off, then on: never unmasked");
+    }
+
     #[tokio::test]
     async fn an_expert_tool_needs_the_switch_and_the_full_scope() {
         let gate = Gate::default();

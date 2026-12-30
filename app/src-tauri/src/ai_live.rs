@@ -17,6 +17,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+/// A serial observation applied together with the bank decision it caused.
+pub(crate) struct BoardChange {
+    pub address: u8,
+    pub first: bool,
+    pub token: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Cache {
     gen: RwLock<Generation>,
@@ -87,6 +94,7 @@ impl Cache {
 
     /// The bank verdict of link `link`, computed for the packs of revision `rev`; a verdict of an older revision is
     /// dropped (the set changed meanwhile, a newer refresh follows).
+    #[cfg(test)]
     pub fn set_bank(&self, link: u64, rev: u64, bank: Bank) {
         if let Ok(mut g) = self.gen.write() {
             if g.link == link && g.rev == rev {
@@ -138,6 +146,11 @@ impl Cache {
             recording: kept.recording,
             oem_asked: kept.oem_asked,
             oem_aliases: kept.oem_aliases,
+            // the link's own facts stay: its installation's open bootloader records and the notification switch it
+            // uses (the bank's part is published again for the new set)
+            pending: kept.pending,
+            notify: openbms_read::live::NotifyLive { enabled: kept.notify.enabled, ..Default::default() },
+            feed: kept.feed,
             ..Default::default()
         };
         token
@@ -510,6 +523,15 @@ impl Cache {
         if g.link != link {
             return;
         }
+        Self::invalidate_board(&mut g, BoardChange { address, first, token });
+    }
+
+    fn invalidate_board(g: &mut Generation, BoardChange { address, first, token }: BoardChange) {
+        // A standalone invalidation (flash), or a roster superseding a publication, must also fail closed.
+        g.boards.remove(&address);
+        if g.bank == Bank::Confirmed && g.roster.contains(&address) {
+            g.bank = Bank::Unconfirmed;
+        }
         let next = g.seq + 1;
         let m = g.meta.entry(address).or_default();
         // the first real identification of the address on this link (a roster removal moves the revision, but
@@ -676,6 +698,76 @@ impl Cache {
     pub fn recording(&self, view: openbms_read::live::Recording) {
         if let Ok(mut g) = self.gen.write() {
             g.recording = Some(view);
+        }
+    }
+
+    /// The notification switch the connection of `installation` uses now (at its begin and on every change).
+    pub fn notify_enabled(&self, link: Option<u64>, installation: &str, enabled: bool) {
+        if let Ok(mut g) = self.gen.write() {
+            if link.is_none_or(|l| l == g.link) && g.installation.as_deref() == Some(installation) {
+                g.notify.enabled = Some(enabled);
+            }
+        }
+    }
+
+    /// What the bank decided for link `link`'s polling set `rev`, in one write: its verdict, the notification status
+    /// (`can_unchecked`, `none_confirmed`) and the board states, so no snapshot sees them from different moments.
+    pub(crate) fn bank_publish(&self, link: u64, rev: u64, change: Option<BoardChange>, bank: Bank, notify: (bool, bool), boards: std::collections::BTreeMap<u8, openbms_read::live::BoardLive>) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link != link {
+                return;
+            }
+            // A roster change supersedes the verdict, never the serial observation on this link.
+            if let Some(change) = change {
+                Self::invalidate_board(&mut g, change);
+            }
+            if g.rev == rev {
+                g.bank = bank;
+                g.notify.can_unchecked = Some(notify.0);
+                g.notify.none_confirmed = Some(notify.1);
+                g.boards = boards;
+            }
+        }
+    }
+
+    /// The feed's health of link `link` as its latest view gives it; the state's time stays while the state does.
+    pub fn feed(&self, link: u64, mut f: openbms_read::live::FeedLive, now: Instant) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link != link {
+                return;
+            }
+            let old = g.feed.take();
+            f.since = match &old {
+                Some(o) if o.state == f.state => o.since,
+                _ => Some(now),
+            };
+            // a link begun by a boot change keeps saying so
+            f.boot_changed |= old.is_some_and(|o| o.boot_changed);
+            g.feed = Some(f);
+        }
+    }
+
+    /// The answer times of link `link` as its poll thread measured them (after each round).
+    pub fn timing(&self, link: u64, poll: u64, t: openbms_read::live::LinkTiming) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link && g.poll == poll {
+                g.timing = Some(t);
+            }
+        }
+    }
+
+    /// The link and its installation now, for a producer that reads the store for it.
+    pub fn link_installation(&self) -> (u64, Option<String>) {
+        self.gen.read().map(|g| (g.link, g.installation.clone())).unwrap_or_default()
+    }
+
+    /// The open bootloader records of link `link`'s installation `inst`, as the store gives them now (read under the
+    /// store lock, so a later refresh never lands before an earlier one).
+    pub fn pending(&self, link: u64, inst: &str, list: Vec<openbms_read::live::PendingLive>) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link && g.installation.as_deref() == Some(inst) {
+                g.pending = Some((inst.to_string(), list));
+            }
         }
     }
 
@@ -876,6 +968,27 @@ pub fn proven(seen: &ExtSeen) -> Option<openbms_proto::ExtInfo> {
 /// it was read under and why it is unsupported.
 pub fn obs(t: Ticket, value: Result<Diag, FailKind>, build: Option<openbms_proto::ExtInfo>, reason: Option<&'static str>, source: ObsSource) -> DiagObs {
     DiagObs { obs: Obs { value, ticket: t, at: Instant::now(), at_ms: wall_ms(), source, stored_seq: None }, build, reason, stale: vec![], since: None }
+}
+
+/// A connection's answer times as the live cache keeps them (the same classes `link_timing` shows the UI).
+pub fn timing_of(l: &openbms_transport::timing::Latency) -> openbms_read::live::LinkTiming {
+    use openbms_transport::timing::Class;
+    let classes = l
+        .view(openbms_transport::timing::normal_floor)
+        .into_iter()
+        .map(|c| openbms_read::live::TimingClass {
+            class: match c.class {
+                Class::Ascii => "ascii",
+                Class::Modbus => "modbus",
+                Class::Binary => "binary",
+            },
+            samples: c.samples,
+            p90_ms: c.p90_ms,
+            max_ms: c.max_ms,
+            budget_ms: c.budget_ms,
+        })
+        .collect();
+    openbms_read::live::LinkTiming { adaptive: l.adaptive(), classes }
 }
 
 /// The words a bus gives the source.
@@ -1518,6 +1631,24 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_alone_revokes_roster_confirmation() {
+        for token in [Some(8), None] {
+            let c = Cache::default();
+            let poll = linked(&c, &[2]);
+            c.board_changed(1, 2, true, Some(7));
+            assert!(c.bound(1, 2, 7));
+            c.set_bank(1, c.copy().rev, Bank::Confirmed);
+            c.board_changed(1, 2, false, token);
+            // The endpoint takes only the cache lock. Even before a separate refresh it must see no confirmation.
+            c.pack(1, Some(poll), "rs485", 2, None, None, None, Instant::now());
+            let g = c.copy();
+            assert_eq!(g.bank, Bank::Unconfirmed);
+            let only = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Default::default() };
+            assert_eq!(openbms_read::live::snapshot(&g, &only, Instant::now())["live"], "out_of_scope");
+        }
+    }
+
+    #[test]
     fn an_observation_of_an_old_polling_set_or_link_is_dropped() {
         let c = Cache::default();
         let old = linked(&c, &[1]);
@@ -1781,6 +1912,144 @@ mod tests {
 
     /// Under a restricted scope only addresses the bank verdict covers are shown, and none whose board changed until a
     /// serial read binds the new one; the same rule applies to a received snapshot narrowed before publication.
+    /// The production order of a direct connection: pending list and notification switch at connect, then the polling
+    /// sets: both survive every roster change of the link and go with a new link.
+    #[test]
+    fn the_pending_list_and_the_switch_survive_the_polling_sets() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), Some(1));
+        c.pending(1, "a", vec![openbms_read::live::PendingLive { address: 3, release: "16.06.13", since: 5 }]);
+        c.notify_enabled(Some(1), "a", true);
+        for roster in [&[1u8][..], &[1, 2]] {
+            c.roster(1, roster);
+            let g = c.copy();
+            assert_eq!((g.pending.as_ref().map(|p| p.1.len()), g.notify.enabled), (Some(1), Some(true)), "{roster:?}");
+        }
+        c.begin(2, Some("a".into()), Some(1));
+        let g = c.copy();
+        assert_eq!((g.pending.is_none(), g.notify.enabled), (true, None));
+    }
+
+    /// Before the bank published its part, eligibility is unknown, not true.
+    #[test]
+    fn eligibility_is_unknown_until_the_bank_spoke() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        c.notify_enabled(Some(1), "a", true);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let n = |c: &Cache| openbms_read::live::snapshot(&c.copy(), &all, Instant::now())["notifications"].clone();
+        assert_eq!((n(&c)["eligible"].clone(), n(&c)["can_unchecked"].clone()), (serde_json::Value::Null, serde_json::Value::Null));
+        let (_, rev) = c.packs_of(1).unwrap();
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, false), Default::default());
+        assert_eq!(n(&c)["eligible"], true);
+    }
+
+    /// The bank's verdict, notification status and board states land in one write: an older polling set's changes none.
+    #[test]
+    fn the_banks_publication_is_one_write() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let (_, rev) = c.packs_of(1).unwrap();
+        let boards: std::collections::BTreeMap<u8, openbms_read::live::BoardLive> = [(1, openbms_read::live::BoardLive { verdict: "known", why: None, serial_state: "real", canonical: None })].into();
+        c.bank_publish(1, rev + 1, None, Bank::Confirmed, (false, false), boards.clone());
+        let g = c.copy();
+        assert_eq!((g.bank, g.notify.none_confirmed, g.boards.len()), (Bank::Unconfirmed, None, 0));
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, true), boards);
+        let g = c.copy();
+        assert_eq!((g.bank, g.notify.none_confirmed, g.boards.len()), (Bank::Confirmed, Some(true), 1));
+    }
+
+    /// A retired polling set's answer times never land on the next one.
+    #[test]
+    fn a_retired_polls_timing_is_dropped() {
+        let c = Cache::default();
+        let old = linked(&c, &[1]);
+        let new = c.roster(1, &[1, 2]);
+        let l = openbms_transport::timing::Latency::new(true);
+        c.timing(1, old, timing_of(&l));
+        assert!(c.copy().timing.is_none());
+        c.timing(1, new, timing_of(&l));
+        assert!(c.copy().timing.is_some());
+    }
+
+    /// The poll thread's answer times are this link's only and carry no text.
+    #[test]
+    fn the_link_timing_is_the_links_own() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let snap = |c: &Cache| openbms_read::live::snapshot(&c.copy(), &all, Instant::now());
+        assert!(snap(&c)["link_timing"].is_null());
+        let mut l = openbms_transport::timing::Latency::new(true);
+        for ms in [40, 50, 60, 70, 80, 90] {
+            l.record(openbms_transport::timing::Class::Ascii, std::time::Duration::from_millis(ms));
+        }
+        let poll = c.copy().poll;
+        c.timing(2, poll, timing_of(&l));
+        assert!(snap(&c)["link_timing"].is_null(), "another link's");
+        c.timing(1, poll, timing_of(&l));
+        let t = snap(&c)["link_timing"].clone();
+        assert_eq!(t["adaptive"], true);
+        let ascii = t["classes"].as_array().unwrap().iter().find(|x| x["class"] == "ascii").unwrap().clone();
+        assert_eq!((ascii["samples"].as_u64(), ascii["max_ms"].as_u64()), (Some(6), Some(90)));
+        assert!(ascii["budget_ms"].is_u64());
+    }
+
+    /// Notifications are eligible only with the switch on and the bank's checks passed, for this link alone; a link
+    /// without an installation says nothing.
+    #[test]
+    fn the_notification_status_is_the_links_own() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let (_, rev) = c.packs_of(1).unwrap();
+        c.set_bank(1, rev, Bank::Confirmed);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let n = |c: &Cache| openbms_read::live::snapshot(&c.copy(), &all, Instant::now())["notifications"].clone();
+        assert_eq!((n(&c)["enabled"].clone(), n(&c)["eligible"].clone()), (serde_json::Value::Null, serde_json::Value::Null), "not given yet");
+        c.notify_enabled(Some(1), "a", true);
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, false), Default::default());
+        assert_eq!(n(&c)["eligible"], true);
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, true), Default::default());
+        assert_eq!((n(&c)["none_confirmed"].as_bool(), n(&c)["eligible"].as_bool()), (Some(true), Some(false)));
+        // another link's, an older polling set's or another installation's change is dropped
+        c.bank_publish(2, rev, None, Bank::Confirmed, (false, false), Default::default());
+        c.bank_publish(1, rev + 7, None, Bank::Confirmed, (false, false), Default::default());
+        c.notify_enabled(Some(1), "b", false);
+        assert_eq!((n(&c)["none_confirmed"].as_bool(), n(&c)["enabled"].as_bool()), (Some(true), Some(true)));
+        // the switch changed in the settings (no link given: the running connection of that installation)
+        c.notify_enabled(None, "a", false);
+        assert_eq!(n(&c)["enabled"], false);
+        c.begin(2, None, None);
+        assert!(n(&c).is_null(), "„Nur ansehen“ notifies nothing");
+    }
+
+    /// The open bootloader records are this link's installation's only: a refresh for another link or installation is
+    /// dropped, a later one replaces the list (a clear removes it), and a hidden link shows nothing of them.
+    #[test]
+    fn the_open_bootloader_records_are_shown_for_their_own_link_and_installation() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let (_, rev) = c.packs_of(1).unwrap();
+        c.set_bank(1, rev, Bank::Confirmed);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let snap = |c: &Cache, p: &Policy| openbms_read::live::snapshot(&c.copy(), p, Instant::now());
+        assert!(snap(&c, &all)["pending_bootloader"].is_null(), "unknown until the store gave them");
+        let rec = |a: u8| openbms_read::live::PendingLive { address: a, release: "16.06.13", since: 5 };
+        c.pending(2, "a", vec![rec(3)]);
+        c.pending(1, "b", vec![rec(3)]);
+        assert!(snap(&c, &all)["pending_bootloader"].is_null(), "another link's or installation's");
+        c.pending(1, "a", vec![rec(3), rec(4)]);
+        let addresses = |v: &serde_json::Value| v["pending_bootloader"].as_array().unwrap().iter().map(|p| p["address"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(addresses(&snap(&c, &all)), vec![3, 4]);
+        assert_eq!(snap(&c, &all)["pending_bootloader"][0]["release"], "16.06.13");
+        c.pending(1, "a", vec![rec(4)]);
+        assert_eq!(addresses(&snap(&c, &all)), vec![4], "a cleared record is gone");
+        let other = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["b".into()].into() }, ..Policy::default() };
+        assert!(snap(&c, &other).get("pending_bootloader").is_none(), "a hidden link says nothing");
+        c.begin(2, Some("a".into()), Some(1));
+        assert!(snap(&c, &all)["pending_bootloader"].is_null(), "a new link starts unknown");
+    }
+
     #[test]
     fn restricted_scope_shows_firmware_only_of_covered_addresses() {
         let c = Cache::default();
@@ -1801,6 +2070,9 @@ mod tests {
         c.board_changed(1, 1, false, Some(7));
         let t = c.ticket(1, None, 1).unwrap();
         c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0);
+        assert_eq!(openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())["live"], "out_of_scope");
+        // Even when the bank itself is visible (CAN), the swapped board still needs a binding.
+        c.set_bank(1, rev, Bank::Unverifiable);
         assert!(addresses(&openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())).is_empty());
         // a full-scope body narrowed before it is sent or published
         let mut v = openbms_read::live::snapshot(&c.copy(), &all, Instant::now());

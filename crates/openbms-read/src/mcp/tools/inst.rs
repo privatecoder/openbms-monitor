@@ -141,13 +141,20 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = str_arg(args, "installation")?;
     let bundled = cells::bundled_ids();
     let user = cells::user(ctx.root.as_ref());
-    let (inst, places, counts) = {
+    let (inst, places, counts, notifications, connection, extra) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
         let types = store::cell_types(&m.conn, &inst.id)?;
+        // a devices setting beyond its bound names no device here (`device_history` answers range_too_large for it)
+        let devices = match store::devices(&m.conn, &inst.id) {
+            Ok(v) => crate::stored::devices(&v),
+            Err(f) if f.code == Code::RangeTooLarge => Default::default(),
+            Err(f) => return Err(f),
+        };
         let latest: Vec<store::Snap> = store::latest_per_place(&m.conn, &inst.id, &boards)?.into_iter().map(|x| x.0).collect();
-        let mut addresses: BTreeSet<u8> = boards.iter().map(|b| b.address).chain(types.iter().map(|t| t.0)).chain(latest.iter().map(|s| s.address)).collect();
+        let mut addresses: BTreeSet<u8> =
+            boards.iter().map(|b| b.address).chain(types.iter().map(|t| t.0)).chain(latest.iter().map(|s| s.address)).chain(devices.assignments.iter().map(|a| a.pack)).collect();
         let c = store::counts(&m.conn, &inst.id)?;
         let mut places = vec![];
         let mut budget = Budget::new(1024);
@@ -156,8 +163,9 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
                 .iter()
                 .filter(|b| b.address == a)
                 .map(|b| {
-                    json!({ "bms_serial": ctx.serial(&b.bms_serial), "battery_serial": b.battery_serial.as_deref().map(|s| ctx.serial(s)), "current": b.current, "gone": b.gone,
-                        "first_seen_t": out::t(b.first_seen), "last_seen_t": out::t(b.last_seen) })
+                    json!({ "board_ref": store::board_ref(&boards, Some(b.id)), "bms_serial": ctx.serial(&b.bms_serial), "battery_serial": b.battery_serial.as_deref().map(|s| ctx.serial(s)),
+                        "current": b.current, "gone": b.gone, "first_seen_t": out::t(b.first_seen), "last_seen_t": out::t(b.last_seen),
+                        "last_confirmed_t": out::t_opt(b.current_at), "last_confirmed_t_ms": b.current_at, "serial_canonical": b.canonical, "alias_count": b.aliases })
                 })
                 .collect();
             let snap = latest.iter().find(|s| s.address == a).map(|s| json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) }));
@@ -165,24 +173,47 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
                 json!({ "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS), "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS), "t": out::t(l.at) })
             });
             let cell_type = types.iter().find(|t| t.0 == a).map(|t| cells::type_label(&t.1, &bundled, &user));
-            let place = json!({ "address": a, "boards": bs, "cell_type": cell_type, "newest_parameter_snapshot": snap, "last_firmware_log": log });
+            let device = devices.now(a).map(|n| json!({ "device": super::context::device_ref(n), "label": sanitize::device_label(n) }));
+            let place = json!({ "address": a, "boards": bs, "cell_type": cell_type, "device": device, "newest_parameter_snapshot": snap, "last_firmware_log": log });
             if !budget.take(&place) {
                 return Err(Fail::new(Code::RangeTooLarge, 84));
             }
             places.push(place);
             m.deadline.check()?;
         }
-        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }))
+        // the switch and thresholds as the app reads them; null when the stored text is beyond its bound
+        let notifications = match store::notifications_text(&m.conn, &inst.id)? {
+            Ok(t) => {
+                let n = crate::stored::notifications(t.as_deref());
+                json!({ "stored": t.is_some(), "enabled": n.enabled, "spread_mv": n.spread_mv, "lost_minutes": n.lost_minutes, "help_id": "topic.notifications" })
+            }
+            Err(()) => Value::Null,
+        };
+        // how a direct connection of it polls, and where its inverter is connected (words and numbers only)
+        let selection = store::packs_text(&m.conn, &inst.id)?.ok().flatten().and_then(|t| crate::stored::pack_selection(&t)).map(|p| match p {
+            crate::stored::PackSelection::Search => json!({ "mode": "search" }),
+            crate::stored::PackSelection::Count(n) => json!({ "mode": "count", "n": n }),
+            crate::stored::PackSelection::Address(a) => json!({ "mode": "address", "address": a }),
+        });
+        let inverter = store::wiring_text(&m.conn, &inst.id)?.ok().flatten().and_then(|t| crate::stored::inverter(&t));
+        let connection = json!({ "pack_selection": selection, "inverter": inverter, "help_id": "topic.wiring" });
+        // the master serial's time and board, and the last connect: no serial
+        let master = store::master_serial(&m.conn, &inst.id, &boards)?.map(|(at, board, r)| json!({ "t": out::t(at), "t_ms": at, "board": board, "board_ref": r }));
+        let last_connect = store::last_connect(&m.conn, &inst.id)?;
+        let extra = json!({ "master_serial": master, "last_connect_t": out::t_opt(last_connect), "last_connect_t_ms": last_connect });
+        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }), notifications, connection, extra)
     };
     let recording = match ctx.history() {
         Ok(h) => recording(&h, &inst.id)?,
         Err(f) if f.code == Code::NoRecording => Value::Null,
         Err(f) => return Err(f),
     };
-    Ok(Out {
-        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording, "snapshots": "independent" }),
-        insts: vec![inst.id], live: false
-    })
+    let mut value = json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording,
+        "notifications": notifications, "connection": connection, "snapshots": "independent" });
+    if let (Value::Object(v), Value::Object(e)) = (&mut value, extra) {
+        v.extend(e);
+    }
+    Ok(Out { value, insts: vec![inst.id], live: false })
 }
 
 pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -211,10 +242,10 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
     let mut budget = Budget::new(2304);
     for (i, s) in rows.iter().enumerate() {
         m.deadline.check()?;
-        let current = boards.iter().find(|b| b.address == s.address && b.current);
+        let attribution = store::attribution(&m.conn, &inst.id, s.address, s.bms_serial.as_deref(), &boards)?;
         let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
         let item = json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
-            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?, "switches_unconfirmed": unconfirmed,
+            "board": attribution.0, "board_ref": attribution.1, "switches_unconfirmed": unconfirmed,
             "read_under": read_under(store::snapshot_patch(&m.conn, &inst.id, s.id)?) });
         if i == limit || !budget.take(&item) {
             if i == 0 {
@@ -254,52 +285,27 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
         (Some(o), Some(oi)) => read_under(store::snapshot_patch(&m.conn, &oi.id, o.id)?),
         _ => Value::Null,
     };
+    // the last write at the block's place, apart from the unconfirmed-switch rule
+    let boards = store::boards(&m.conn, &inst.id)?;
+    let current = boards.iter().find(|b| b.address == snap.address && b.current);
+    let last_write = store::last_write(&m.conn, &inst.id, snap.address, current, &|| m.deadline.check())?.map(|(w, prev)| {
+        json!({ "id": snapshot_ref(ctx, &inst.id, w.id), "t": out::t(w.at), "t_ms": w.at,
+            "previous": prev.map(|p| json!({ "id": snapshot_ref(ctx, &inst.id, p.id), "t": out::t(p.at), "t_ms": p.at })) })
+    });
     drop(m);
     let p = openbms_proto::Parameters::parse(&snap.block).map_err(|_| Fail::new(Code::LayoutUnknown, 73))?;
     let q = match &other {
         Some(o) => Some(openbms_proto::Parameters::parse(&o.block).map_err(|_| Fail::new(Code::LayoutUnknown, 74))?),
         None => None,
     };
-    let params: Vec<Value> = p
-        .parameters
-        .iter()
-        .map(|x| {
-            let mut v = json!({ "key": x.key, "value": out::f(Some(x.value), 4), "unit": x.unit, "raw": x.raw });
-            if let Some(q) = &q {
-                let before = &q.parameters[x.index];
-                v["before"] = out::f(Some(before.value), 4);
-                v["changed"] = json!(before.raw != x.raw);
-            }
-            v
-        })
-        .collect();
-    let mut switches = vec![];
-    for g in 0..8 {
-        for b in 0..8 {
-            let state = p.function_switches[g] >> b & 1 == 1;
-            let help_id = format!("switch.{g}.{b}");
-            let mut v = json!({ "group": g, "bit": b, "state": state });
-            if g == 0 && b >= 3 {
-                v["meaning"] = json!("firmware_dependent");
-                v["help_id"] = json!("topic.switches");
-            } else if let Some(t) = catalog::title("en", &help_id) {
-                v["name"] = json!(t);
-                v["help_id"] = json!(help_id);
-            } else {
-                v["name"] = Value::Null;
-            }
-            if let Some(q) = &q {
-                let before = q.function_switches[g] >> b & 1 == 1;
-                v["before"] = json!(before);
-                v["changed"] = json!(before != state);
-            }
-            switches.push(v);
-        }
-    }
+    let (view, before) = (crate::params_view::View::of(&p), q.as_ref().map(crate::params_view::View::of));
+    let params = crate::params_view::parameters(&view, before.as_ref());
+    let switches = crate::params_view::switches(&view, before.as_ref());
     let head = |s: &store::Snap, token: &str, under: &Value| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS), "read_under": under });
     Ok(Out {
-        value: json!({ "snapshot": head(&snap, id, &under), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token, &other_under)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
-            "note": "Group0 bits 3..7 depend on the firmware the block was read under; no name is given for them." }),
+        value: json!({ "snapshot": head(&snap, id, &under), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token, &other_under)), "switches_unconfirmed": unconfirmed,
+            "last_write": last_write, "parameters": params, "switches": switches,
+            "note": crate::params_view::NOTE }),
         insts,
         live: false,
     })
@@ -325,19 +331,26 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
     let hwm = resume.as_ref().map_or(max_id.unwrap_or(0), |c| c.hwm);
     let after = resume.as_ref().and_then(|c| c.key.first().copied()).unwrap_or(0);
     let rows = store::archive(&m.conn, &inst.id, pack, after, hwm, limit + 1)?;
+    // each record's board by the String 2 checked for its read (the serial stays here)
+    let boards = store::boards(&m.conn, &inst.id)?;
+    let mut attributed = vec![];
+    for (_, _, _, serial) in &rows {
+        attributed.push(store::attribution(&m.conn, &inst.id, pack, serial.as_deref(), &boards)?);
+    }
     drop(m);
     let mut budget = Budget::new(2048);
     let mut items = vec![];
     let mut next = None;
     let mut last = after;
-    for (i, (rid, raw, read_at)) in rows.iter().enumerate() {
+    for (i, (rid, raw, read_at, _)) in rows.iter().enumerate() {
         let item = match openbms_proto::memory::record_from_raw(raw) {
             Ok(r) => {
                 let t = &r.time;
                 let valid = (2000..=2099).contains(&t.year) && (1..=12).contains(&t.month) && (1..=31).contains(&t.day) && t.hour < 24 && t.minute < 60 && t.second < 60;
                 json!({ "read_t": out::t(*read_at),
                     "clock": { "y": t.year, "m": t.month, "d": t.day, "h": t.hour, "mi": t.minute, "s": t.second }, "clock_valid": valid,
-                    "events": r.alarms.iter().map(|a| catalog::alarm_key(&a.id)).collect::<Vec<_>>(),
+                    "events": r.alarms.iter().map(|a| catalog::alarm_key(&a.id)).collect::<Vec<_>>(), "event_raw": r.events,
+                    "board": attributed[i].0, "board_ref": attributed[i].1,
                     "system_status": r.system_status,
                     "current_a": out::f(Some(r.current), 2), "voltage_v": out::f(Some(r.pack_voltage), 3), "soc_pct": out::f(Some(r.soc), 1), "soh_pct": out::f(Some(r.soh), 1),
                     "remaining_ah": out::f(Some(r.remaining_capacity_ah), 2), "full_ah": out::f(Some(r.full_capacity_ah), 2), "rated_ah": out::f(Some(r.rated_capacity_ah), 2),
@@ -345,7 +358,7 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
                     "temps_c": r.cell_temperatures.iter().map(|v| out::f(Some(*v), 1)).collect::<Vec<_>>(),
                     "ambient_c": out::f(Some(r.ambient_temperature), 1), "mosfet_c": out::f(Some(r.power_temperature), 1), "port_voltage_v": out::f(Some(r.port_voltage), 3) })
             }
-            Err(_) => json!({ "read_t": out::t(*read_at), "undecodable": true }),
+            Err(_) => json!({ "read_t": out::t(*read_at), "undecodable": true, "board": attributed[i].0, "board_ref": attributed[i].1 }),
         };
         if i == limit || !budget.take(&item) {
             if items.is_empty() {
@@ -374,14 +387,29 @@ pub fn firmware_logs(ctx: &Ctx, args: &Value) -> Res<Out> {
     let rows = store::logs(&m.conn, &inst.id, before, hwm, limit + 1)?;
     let mut items = vec![];
     let mut next = None;
+    // an outcome makes an item large: the page also ends where the next one would not fit
+    let mut budget = Budget::new(1024);
     for (i, l) in rows.iter().enumerate() {
-        if i == limit {
-            let p = &rows[i - 1];
-            next = Some(Cursor { tool: "firmware_logs".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter: 0, key: vec![p.at, p.id], hwm }.encode());
-            break;
+        m.deadline.check()?;
+        let item = if i < limit {
+            let outcome = store::outcome(&m.conn, &inst.id, l)?;
+            Some(json!({ "address": l.address, "t": out::t(l.at), "t_ms": l.at, "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS),
+                "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS),
+                "outcome": outcome.as_ref().map(super::context::outcome_json) }))
+        } else {
+            None
+        };
+        match item {
+            Some(item) if budget.take(&item) => items.push(item),
+            _ => {
+                if i == 0 {
+                    return Err(Fail::new(Code::RangeTooLarge, 149));
+                }
+                let p = &rows[i - 1];
+                next = Some(Cursor { tool: "firmware_logs".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter: 0, key: vec![p.at, p.id], hwm }.encode());
+                break;
+            }
         }
-        items.push(json!({ "address": l.address, "t": out::t(l.at), "t_ms": l.at, "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS),
-            "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS) }));
     }
     Ok(Out { value: json!({ "logs": items, "cursor": next }), insts: vec![inst.id], live: false })
 }

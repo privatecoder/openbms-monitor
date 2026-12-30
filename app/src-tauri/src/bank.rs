@@ -25,7 +25,7 @@ use crate::notify::Check;
 use crate::{link_now, with_link, AppState, Link, FLASHING, LINK_CHANGED};
 use openbms_proto::SerialValue;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tauri::{Emitter, State};
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +233,11 @@ pub(crate) struct BankState {
     can_conflict: bool,
     /// unconfirmed packs whose String 2 came as canonical raw bytes: „Übernehmen“ records them with that provenance
     canonical: BTreeMap<u8, bool>,
+    /// per pack the String 2 its last decided note was about (None: none read then): the live board state names a
+    /// verdict only while it is about the board read last there
+    classified: BTreeMap<u8, Option<String>>,
+    /// A failed observation of an undecided board is live only. It cannot release an earlier hold.
+    failed: BTreeSet<u8>,
     /// CAN socket: the firmware profile found on this connection's endpoint (`profile.rs`); None: not determined
     profile: Option<crate::profile::Profile>,
     /// CAN socket: per pack whether String 2 came over the binary service (true), was refused with 0x81 (false);
@@ -248,6 +253,12 @@ pub(crate) struct BankState {
 impl BankState {
     fn current(&self, gen: u64) -> Option<&Self> {
         (self.gen == gen).then_some(self)
+    }
+
+    fn invalidate(&mut self, address: u8) {
+        self.classified.remove(&address);
+        self.failed.remove(&address);
+        self.canonical.remove(&address);
     }
 
     fn foreign(&self) -> bool {
@@ -319,6 +330,13 @@ fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical
                 return;
             }
             b.note(address, seen);
+            if !failed {
+                let read_last = b.boards_read.get(&address).cloned();
+                b.classified.insert(address, read_last);
+                b.failed.remove(&address);
+            } else if !classified_now(&b, address) {
+                b.failed.insert(address);
+            }
             // a failed read keeps what was decided and changes nothing else, not the provenance either
             if let Some(c) = canonical.filter(|_| !failed) {
                 b.canonical.insert(address, c);
@@ -493,7 +511,8 @@ pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: String
     }
     // the live cache follows (lock order bank, then cache): the first real String 2 keeps what was seen before it
     // unbound, another one ends the old board's observations
-    state.ai_live.board_changed(gen, address, previous.is_none(), Some(board_token(s)));
+    b.invalidate(address);
+    publish_live(state, &b, gen, Some(crate::ai_live::BoardChange { address, first: previous.is_none(), token: Some(board_token(s)) }));
     let had_live = b.live.remove(&address).is_some();
     let reset = b.profile.as_ref()
         .filter(|p| address == 0 && p.bus == openbms_transport::Bus::CanSocketBus && !matches!(p.master, openbms_flash::maint::policy::Master::Unknown))
@@ -544,10 +563,11 @@ pub(crate) fn forget_board(state: &AppState, gen: u64, address: u8) {
         if b.gen == gen {
             b.boards_read.remove(&address);
             b.live.remove(&address);
-            state.ai_live.board_changed(gen, address, false, None);
+            // the same serial returning later is not this decision again
+            b.invalidate(address);
+            publish_live(state, &b, gen, Some(crate::ai_live::BoardChange { address, first: false, token: None }));
         }
     }
-    crate::ai_live_refresh(state, gen);
 }
 
 /// A flash of the pack begins: its live finding of this connection no longer holds.
@@ -579,6 +599,11 @@ pub(crate) fn foreign(state: &AppState, gen: u64) -> bool {
 /// confirmed only once the UI's identity reads ended and every one of these packs is a board known here; else
 /// unconfirmed. On the CAN socket and a feed (no BMS serial visible): unverifiable, foreign only on a positive conflict
 /// (the master's battery serial differs from the one stored), never for missing evidence.
+/// The bank's decision at `address` is about the board read last there (its String 2, or none read).
+fn classified_now(b: &BankState, address: u8) -> bool {
+    b.classified.get(&address).is_some_and(|c| c.as_ref() == b.boards_read.get(&address))
+}
+
 fn verdict_of(b: &BankState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank {
     use openbms_read::live::Bank;
     match b.current(gen) {
@@ -587,7 +612,8 @@ fn verdict_of(b: &BankState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank
         // service), or a master serial of another installation / a stored one that differs
         Some(b) if b.foreign() || (!b.pack_bus && b.can_conflict) => Bank::Foreign,
         Some(b) if b.pack_bus => {
-            if b.reads_done && !packs.is_empty() && packs.iter().all(|a| matches!(b.packs.get(a), Some(Seen::Known))) {
+            // every pack known, each by a decision about the board read last there (a swap needs its own)
+            if b.reads_done && !packs.is_empty() && packs.iter().all(|a| matches!(b.packs.get(a), Some(Seen::Known)) && classified_now(b, *a)) {
                 Bank::Confirmed
             } else {
                 Bank::Unconfirmed
@@ -601,9 +627,46 @@ fn verdict_of(b: &BankState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank
 /// takes the bank lock): two refreshes cannot publish out of order, and a verdict for an older set of packs is dropped.
 pub(crate) fn refresh_live(state: &AppState, gen: u64) {
     let Ok(b) = state.bank.lock() else { return };
+    publish_live(state, &b, gen, None);
+}
+
+/// Bank → cache. A snapshot only takes the cache lock, so the change and its verdict share one write.
+fn publish_live(state: &AppState, b: &BankState, gen: u64, change: Option<crate::ai_live::BoardChange>) {
     let Some((packs, rev)) = state.ai_live.packs_of(gen) else { return };
-    let v = verdict_of(&b, gen, &packs);
-    state.ai_live.set_bank(gen, rev, v);
+    let v = verdict_of(b, gen, &packs);
+    // with the notification status as the settings show it (`notify_status`, the same rules) and the board states
+    state.ai_live.bank_publish(gen, rev, change, v, (unchecked_can(b, gen), confirmed_none(b, gen)), board_states(b, gen));
+}
+
+/// What the bank decided about each board of connection `gen`, without its serial (`openbms_read::live::BoardLive`).
+fn board_states(b: &BankState, gen: u64) -> BTreeMap<u8, openbms_read::live::BoardLive> {
+    let Some(b) = b.current(gen) else { return BTreeMap::new() };
+    b.packs
+        .iter()
+        .filter_map(|(a, seen)| {
+            if b.failed.contains(a) {
+                Some((a, &Seen::Failed))
+            } else {
+                classified_now(b, *a).then_some((a, seen))
+            }
+        })
+        .map(|(a, seen)| {
+            let (verdict, why) = match seen {
+                Seen::Known => ("known", None),
+                Seen::Unchecked => ("unchecked", None),
+                Seen::Failed => ("failed", None),
+                Seen::Unconfirmed(h) => ("unconfirmed", Some(match h.why {
+                    Why::New => "new",
+                    Why::Moved => "moved",
+                    Why::Foreign => "foreign",
+                    Why::Legacy => "legacy",
+                    Why::Earlier => "earlier",
+                })),
+            };
+            let serial_state = if b.boards_read.contains_key(a) { "real" } else { "none" };
+            (*a, openbms_read::live::BoardLive { verdict, why, serial_state, canonical: b.canonical.get(a).copied() })
+        })
+        .collect()
 }
 
 /// The CAN socket's master battery serial differs from the one stored for the installation (a positive conflict).
@@ -630,7 +693,7 @@ pub(crate) fn notify_check(state: &AppState, gen: u64, address: u8) -> Check {
     match b.current(gen) {
         Some(b) if b.pack_bus => match b.packs.get(&address) {
             Some(Seen::Unconfirmed(_)) => Check::Unconfirmed,
-            Some(Seen::Known) if !b.foreign() => Check::Confirmed,
+            Some(Seen::Known) if classified_now(b, address) && !b.foreign() => Check::Confirmed,
             _ => Check::Waiting,
         },
         Some(b) if b.can_master == Some(true) => Check::Confirmed,
@@ -655,12 +718,20 @@ pub(crate) fn can_master_unread(state: &AppState, gen: u64) -> bool {
 
 /// Connection `gen` is on the CAN socket and its master has not matched (yet): notifications are off for it.
 pub(crate) fn can_unchecked(state: &AppState, gen: u64) -> bool {
-    state.bank.lock().is_ok_and(|b| b.current(gen).is_some_and(|b| !b.pack_bus && b.can_master != Some(true)))
+    state.bank.lock().is_ok_and(|b| unchecked_can(&b, gen))
+}
+
+fn unchecked_can(b: &BankState, gen: u64) -> bool {
+    b.current(gen).is_some_and(|b| !b.pack_bus && b.can_master != Some(true))
 }
 
 /// Connection `gen` is on RS485-1/2 and no pack is confirmed for notifications (yet).
 pub(crate) fn none_confirmed(state: &AppState, gen: u64) -> bool {
-    state.bank.lock().is_ok_and(|b| b.current(gen).is_some_and(|b| b.pack_bus && (b.foreign() || !b.packs.values().any(|s| matches!(s, Seen::Known)))))
+    state.bank.lock().is_ok_and(|b| confirmed_none(&b, gen))
+}
+
+fn confirmed_none(b: &BankState, gen: u64) -> bool {
+    b.current(gen).is_some_and(|b| b.pack_bus && (b.foreign() || !b.packs.iter().any(|(a, s)| matches!(s, Seen::Known) && classified_now(b, *a))))
 }
 
 /// Apply the verdict of `link`'s connection: the recorder waits unless it may record; the first `Record` links the
@@ -886,7 +957,7 @@ fn pending_confirmations(state: &AppState, gen: u64, addresses: &[u8]) -> Result
     let b = state.bank.lock().map_err(|e| e.to_string())?;
     let Some(b) = b.current(gen) else { return Ok(vec![]) };
     Ok(addresses.iter().filter_map(|a| match b.packs.get(a) {
-        Some(Seen::Unconfirmed(h)) => Some((*a, h.clone(), b.canonical.get(a).copied().unwrap_or(false))),
+        Some(Seen::Unconfirmed(h)) if classified_now(b, *a) => Some((*a, h.clone(), b.canonical.get(a).copied().unwrap_or(false))),
         _ => None,
     }).collect())
 }
@@ -902,6 +973,7 @@ fn confirm_held(state: &AppState, link: &Link, installation: &str, held: &[(u8, 
             let Some(serial) = real(&h.bms) else { continue };
             let mut b = state.bank.lock().map_err(|e| e.to_string())?;
             if b.gen != link.gen || link_now(state) != *link
+                || !classified_now(&b, *a)
                 || !matches!(b.packs.get(a), Some(Seen::Unconfirmed(current)) if current == h)
                 || b.canonical.get(a).copied().unwrap_or(false) != *canonical
                 || b.boards_read.get(a).map(String::as_str) != Some(serial)
@@ -1284,6 +1356,235 @@ mod tests {
         assert!(!can_unchecked(&state, gen) && !can_master_unread(&state, gen));
         can_master_read(&state, gen, false);
         assert!(notify_check(&state, gen, 0) == Check::Waiting && !can_master_unread(&state, gen), "answered: not asked again");
+    }
+
+    struct NotifyFlags {
+        can_unchecked: bool,
+        none_confirmed: bool,
+    }
+
+    /// Another real String 2 at an address ends the verdict about the board before: until a classification of the new
+    /// board, the live state names none; and under a restricted scope an address whose board changed shows none.
+    #[test]
+    fn a_replacement_board_inherits_no_verdict() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1]);
+        board_read(&state, gen, 1, String2::Real("SYN-ONE"));
+        note(&state, gen, 1, Seen::Known);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let board = |p: &openbms_read::policy::Policy| openbms_read::live::snapshot(&state.ai_live.copy(), p, std::time::Instant::now())["packs"][0]["board"].clone();
+        assert_eq!(board(&all)["verdict"], "known");
+        // a full-detection read sees another board; nothing classified it yet
+        board_read(&state, gen, 1, String2::Real("SYN-TWO"));
+        crate::ai_live_refresh(&state, gen);
+        assert!(board(&all).is_null(), "{}", board(&all));
+        note(&state, gen, 1, held(Why::New, NONE));
+        assert_eq!(board(&all)["verdict"], "unconfirmed");
+        // a board changed without a new binding is not shown under a restricted scope, also once narrowed after the copy
+        let only = openbms_read::policy::Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Default::default() };
+        let mut v = openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now());
+        openbms_read::live::narrow(&mut v, &only);
+        assert!(v["packs"][0]["board"].is_null());
+    }
+
+    #[test]
+    fn simulator_bank_transitions_match_the_app() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../src/sim/bank-transitions.json")).unwrap();
+        for case in cases {
+            let state = AppState::default();
+            crate::new_link(&state, Some("a".into()));
+            let link = link_now(&state);
+            begin(&state, link.gen, true, None);
+            for step in case["steps"].as_array().unwrap() {
+                match step.as_str().unwrap() {
+                    "swap" => { board_read(&state, link.gen, 2, String2::Real("SYN-B")); }
+                    "blank" => { board_read(&state, link.gen, 2, String2::Blank); }
+                    "return" => { board_read(&state, link.gen, 2, String2::Real("SYN-A")); }
+                    "failed" => after_read(&state, &link, 2, &Identity::Failed, &NONE, &NONE),
+                    decision => {
+                        let id = match decision {
+                            "known" => Identity::Known,
+                            "foreign" => unconf(Why::Foreign, None),
+                            "new" => unconf(Why::New, None),
+                            _ => panic!("unknown decision"),
+                        };
+                        board_read(&state, link.gen, 2, String2::Real("SYN-A"));
+                        after_read_canonical(&state, &link, 2, &id, &set("SYN-A"), &NONE, true);
+                    }
+                }
+            }
+            reads_done(&state, link.gen);
+            let verdict = state.bank.lock().unwrap().verdict();
+            assert_eq!(case["held"], serde_json::json!((verdict != Verdict::Record).then_some(verdict)), "{case}");
+            assert_eq!(case["none_confirmed"], none_confirmed(&state, link.gen), "{case}");
+            assert_eq!(case["confirmable"], !pending_confirmations(&state, link.gen, &[2]).unwrap().is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn failed_observation_preserves_the_hold_after_a_swap() {
+        for (why, verdict) in [(Why::Foreign, Verdict::Foreign), (Why::New, Verdict::Confirm)] {
+            let state = AppState::default();
+            crate::new_link(&state, Some("a".into()));
+            let link = link_now(&state);
+            begin(&state, link.gen, true, None);
+            state.ai_live.roster(link.gen, &[2]);
+            board_read(&state, link.gen, 2, String2::Real("SYN-A"));
+            after_read_canonical(&state, &link, 2, &unconf(why, None), &set("SYN-A"), &NONE, true);
+            reads_done(&state, link.gen);
+            board_read(&state, link.gen, 2, String2::Real("SYN-B"));
+            after_read(&state, &link, 2, &Identity::Failed, &NONE, &NONE);
+            assert_eq!(state.bank.lock().unwrap().verdict(), verdict);
+            assert!(unconfirmed(&state, link.gen, 2));
+            assert_eq!(notify_check(&state, link.gen, 2), Check::Unconfirmed);
+            assert_eq!(state.ai_live.copy().boards[&2].verdict, "failed");
+            assert!(pending_confirmations(&state, link.gen, &[2]).unwrap().is_empty());
+            after_read(&state, &link, 2, &Identity::Known, &set("SYN-B"), &NONE);
+            assert_eq!(state.bank.lock().unwrap().verdict(), Verdict::Record);
+        }
+    }
+
+    #[test]
+    fn failed_observation_has_no_previous_canonical_flag() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let link = link_now(&state);
+        begin(&state, link.gen, true, None);
+        board_read(&state, link.gen, 2, String2::Real("SYN-A"));
+        after_read_canonical(&state, &link, 2, &Identity::Known, &set("SYN-A"), &NONE, true);
+        board_read(&state, link.gen, 2, String2::Real("SYN-B"));
+        after_read(&state, &link, 2, &Identity::Failed, &NONE, &NONE);
+        assert_eq!(state.ai_live.copy().boards[&2].canonical, None);
+        assert_eq!(notify_check(&state, link.gen, 2), Check::Waiting);
+        assert!(none_confirmed(&state, link.gen));
+    }
+
+    #[test]
+    fn stale_confirmation_after_blank_requires_fresh_classification() {
+        let s = Store::open(&temp("returning-board")).unwrap();
+        let inst = s.create_installation("A", None, vec![]).unwrap().id;
+        let state = state_with(s, &inst);
+        let link = link_now(&state);
+        begin(&state, link.gen, true, None);
+        state.ai_live.roster(link.gen, &[2]);
+        reads_done(&state, link.gen);
+        let classify = || after_read_canonical(&state, &link, 2, &unconf(Why::New, None), &set("SYN-A"), &NONE, true);
+        board_read(&state, link.gen, 2, String2::Real("SYN-A"));
+        classify();
+        let held = pending_confirmations(&state, link.gen, &[2]).unwrap();
+        assert_eq!(held.len(), 1);
+        board_read(&state, link.gen, 2, String2::Blank);
+        board_read(&state, link.gen, 2, String2::Real("SYN-A"));
+        assert!(confirm_held(&state, &link, &inst, &held).unwrap().is_empty());
+        assert!(confirm(&state, &inst, &[2]).unwrap().is_empty());
+        assert!(crate::maint::with_store(&state, |s| s.current_board(&inst, 2)).unwrap().is_none());
+        classify();
+        assert_eq!(confirm(&state, &inst, &[2]).unwrap(), vec![2]);
+        assert_eq!(state.ai_live.copy().bank, openbms_read::live::Bank::Confirmed);
+    }
+
+    /// A confirmed bank whose pack is swapped (another String 2 seen, nothing classified) is no longer confirmed, at once:
+    /// a restricted share sees nothing of it until the new board is classified; after a blank read the same serial
+    /// returning is not the old classification either.
+    #[test]
+    fn a_swap_ends_the_confirmation_until_the_board_is_classified() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1]);
+        board_read(&state, gen, 1, String2::Real("SYN-ONE"));
+        note(&state, gen, 1, Seen::Known);
+        reads_done(&state, gen);
+        let only = openbms_read::policy::Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Default::default() };
+        let live = |state: &AppState| openbms_read::live::snapshot(&state.ai_live.copy(), &only, std::time::Instant::now())["live"].clone();
+        assert_eq!(live(&state), "ok", "confirmed");
+        // full detection sees another board: no refresh in between, the confirmation is gone with the change
+        board_read(&state, gen, 1, String2::Real("SYN-TWO"));
+        assert_eq!(state.ai_live.copy().bank, openbms_read::live::Bank::Unconfirmed);
+        assert_eq!(live(&state), "out_of_scope");
+        note(&state, gen, 1, Seen::Known);
+        assert_eq!(live(&state), "ok", "classified again");
+        // a blank read, then the same serial again: it needs its own classification
+        board_read(&state, gen, 1, String2::Blank);
+        board_read(&state, gen, 1, String2::Real("SYN-TWO"));
+        assert_eq!(live(&state), "out_of_scope");
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        assert!(openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now())["packs"][0]["board"].is_null());
+        note(&state, gen, 1, Seen::Known);
+        assert_eq!(live(&state), "ok");
+    }
+
+    /// A first serial read that failed is a verdict about the board there (`failed`); a failed repeat keeps the decision
+    /// about the same board.
+    #[test]
+    fn a_first_failed_read_is_named_and_a_failed_repeat_keeps_the_decision() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1, 2]);
+        note(&state, gen, 1, Seen::Failed);
+        board_read(&state, gen, 2, String2::Real("SYN-TWO"));
+        note(&state, gen, 2, Seen::Known);
+        note(&state, gen, 2, Seen::Failed);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now());
+        let board = |a: u64| v["packs"].as_array().unwrap().iter().find(|p| p["address"] == a).unwrap()["board"]["verdict"].clone();
+        assert_eq!((board(1), board(2)), (serde_json::json!("failed"), serde_json::json!("known")));
+    }
+
+    /// Each answering pack's board in the live state: the bank's verdict and why, and the String 2 state, no serial.
+    #[test]
+    fn the_live_board_state_is_the_banks_verdict_without_the_serial() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1, 2, 3]);
+        board_read(&state, gen, 1, String2::Real("SYN-PRIVATE-1"));
+        note(&state, gen, 1, Seen::Known);
+        board_read(&state, gen, 2, String2::Real("SYN-PRIVATE-2"));
+        note(&state, gen, 2, held(Why::Foreign, NONE));
+        note(&state, gen, 3, Seen::Unchecked);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now());
+        let board = |a: u64| v["packs"].as_array().unwrap().iter().find(|p| p["address"] == a).unwrap()["board"].clone();
+        assert_eq!((board(1)["verdict"].as_str(), board(1)["serial_state"].as_str()), (Some("known"), Some("real")));
+        assert_eq!((board(2)["verdict"].as_str(), board(2)["why"].as_str()), (Some("unconfirmed"), Some("foreign")));
+        assert_eq!((board(3)["verdict"].as_str(), board(3)["serial_state"].as_str()), (Some("unchecked"), Some("none")));
+        assert!(!v.to_string().contains("SYN-PRIVATE"));
+    }
+
+    /// The live notification status follows the same rules as `notify_status` (`can_unchecked`, `none_confirmed`).
+    #[test]
+    fn the_live_notification_status_is_the_settings_one() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        let live = |state: &AppState| {
+            let n = state.ai_live.copy().notify;
+            openbms_read::live::NotifyLive { can_unchecked: n.can_unchecked, none_confirmed: n.none_confirmed, ..Default::default() }
+        };
+        let live = |state: &AppState| { let n = live(state); NotifyFlags { can_unchecked: n.can_unchecked.unwrap_or(true), none_confirmed: n.none_confirmed.unwrap_or(true) } };
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1, 2]);
+        note(&state, gen, 1, held(Why::New, NONE));
+        crate::ai_live_refresh(&state, gen);
+        assert_eq!((live(&state).can_unchecked, live(&state).none_confirmed), (can_unchecked(&state, gen), none_confirmed(&state, gen)));
+        assert!(live(&state).none_confirmed);
+        note(&state, gen, 2, Seen::Known);
+        crate::ai_live_refresh(&state, gen);
+        assert_eq!((live(&state).can_unchecked, live(&state).none_confirmed), (false, false));
+        begin(&state, gen, false, None);
+        crate::ai_live_refresh(&state, gen);
+        assert_eq!((live(&state).can_unchecked, live(&state).none_confirmed), (true, false));
+        can_master_read(&state, gen, true);
+        assert_eq!(live(&state).can_unchecked, can_unchecked(&state, gen));
+        assert!(!live(&state).can_unchecked);
     }
 
     /// The live verdict for the MCP server: confirmed only after the identity reads of the whole polling set, foreign at

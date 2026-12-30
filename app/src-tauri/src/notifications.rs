@@ -11,11 +11,16 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
 /// A new connection (generation `gen`): its installation's name and settings.
+/// The settings are read under the engine's lock (engine, then store, as `settings_changed`), so a change made while
+/// the connect runs is never undone by a value read before it.
 pub(crate) fn begin(state: &AppState, gen: u64, installation: Option<&str>) {
-    let (name, settings) = installation
-        .and_then(|id| maint::with_store(state, |s| Ok((s.installation(id)?.name, Settings::parse(s.notifications(id)?.as_deref())))).ok())
-        .unwrap_or_default();
     if let Ok(mut n) = state.notify.lock() {
+        let (name, settings) = installation
+            .and_then(|id| maint::with_store(state, |s| Ok((s.installation(id)?.name, Settings::parse(s.notifications(id)?.as_deref())))).ok())
+            .unwrap_or_default();
+        if let Some(i) = installation {
+            state.ai_live.notify_enabled(Some(gen), i, settings.enabled);
+        }
         n.begin(gen, installation.map(Into::into), name, settings);
     }
 }
@@ -27,10 +32,17 @@ pub(crate) fn end(state: &AppState, lost: bool) {
     }
 }
 
+/// A change of `installation`'s settings: what is stored when it is applied goes to the engine and the live state, both
+/// under the engine's lock, so changes applied in another order than they were stored still end with the last one
+/// (`text`: what the caller stored, used only when the store cannot be read).
 pub(crate) fn settings_changed(state: &AppState, installation: &str, text: Option<&str>) {
-    if let Ok(mut n) = state.notify.lock() {
-        n.set_settings(installation, Settings::parse(text));
-    }
+    let Ok(mut n) = state.notify.lock() else { return };
+    let settings = match maint::with_store(state, |s| s.notifications(installation)) {
+        Ok(stored) => Settings::parse(stored.as_deref()),
+        Err(_) => Settings::parse(text),
+    };
+    state.ai_live.notify_enabled(None, installation, settings.enabled);
+    n.set_settings(installation, settings);
 }
 
 /// The stored settings of `installation` changed by a merge or an import: the connection uses them from now on.
@@ -139,4 +151,58 @@ pub fn notify_status(state: State<AppState>) -> NotifyStatus {
     let can_no_serial = can_unchecked
         && maint::with_store(&state, |s| Ok(s.current_board(&inst, 0)?.and_then(|b| b.battery_serial))).is_ok_and(|b| b.is_none());
     NotifyStatus { installation: Some(inst), can_unchecked, can_no_serial, none_confirmed: bank::none_confirmed(&state, link.gen) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change applies what is stored when it is applied, to the engine and the live state alike: a late call with an
+    /// older text never wins over a newer one.
+    #[test]
+    fn a_settings_change_applies_what_is_stored_now() {
+        let dir = std::env::temp_dir().join(format!("openbms-notify-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::maint_store::Store::open(&dir.join("maintenance.sqlite")).unwrap();
+        let a = store.create_installation("A", None, vec![]).unwrap().id;
+        let state = AppState::default();
+        *state.maint.lock().unwrap() = Some(store);
+        crate::new_link(&state, Some(a.clone()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, Some(&a));
+        // B is stored last; A's call arrives late
+        maint::with_store(&state, |s| s.set_notifications(&a, Some("{\"enabled\":true}"))).unwrap();
+        settings_changed(&state, &a, Some("{\"enabled\":false}"));
+        assert_eq!(state.ai_live.copy().notify.enabled, Some(true));
+        assert!(state.notify.lock().unwrap().settings().enabled);
+    }
+
+    /// A connect's begin applies the settings stored when it holds the engine, not ones read before: a change made
+    /// meanwhile is not undone.
+    #[test]
+    fn a_begin_applies_what_is_stored_when_it_holds_the_engine() {
+        let dir = std::env::temp_dir().join(format!("openbms-notify-begin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::maint_store::Store::open(&dir.join("maintenance.sqlite")).unwrap();
+        let a = store.create_installation("A", None, vec![]).unwrap().id;
+        store.set_notifications(&a, Some("{\"enabled\":false}")).unwrap();
+        let state = AppState::default();
+        *state.maint.lock().unwrap() = Some(store);
+        crate::new_link(&state, Some(a.clone()));
+        let gen = link_now(&state).gen;
+        std::thread::scope(|s| {
+            // a settings change holds the engine while the connect's begin starts
+            let engine = state.notify.lock().unwrap();
+            let begun = s.spawn(|| begin(&state, gen, Some(&a)));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            maint::with_store(&state, |st| st.set_notifications(&a, Some("{\"enabled\":true}"))).unwrap();
+            state.ai_live.notify_enabled(None, &a, true);
+            drop(engine);
+            begun.join().unwrap();
+        });
+        assert_eq!(state.ai_live.copy().notify.enabled, Some(true));
+        assert!(state.notify.lock().unwrap().settings().enabled);
+    }
 }

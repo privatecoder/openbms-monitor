@@ -68,6 +68,12 @@ CREATE TABLE firmware_seen(id INTEGER PRIMARY KEY, installation TEXT NOT NULL, a
   ext_state TEXT, ext_format INTEGER, base_major INTEGER, base_minor INTEGER, base_rev INTEGER, patch_major INTEGER, patch_minor INTEGER,
   patch_rev INTEGER, build_id TEXT, image_flags INTEGER, read_caps INTEGER, ext_at INTEGER, ext_seq INTEGER, ext_source TEXT, image_at INTEGER);
 CREATE UNIQUE INDEX firmware_seen_place ON firmware_seen(installation, address, board);
+CREATE TABLE flash_outcome(log INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, log_at INTEGER NOT NULL,
+  attempt INTEGER NOT NULL, run INTEGER, run_stop TEXT, erase_sent INTEGER NOT NULL, transfer_ok INTEGER NOT NULL, stage TEXT, pending INTEGER NOT NULL,
+  identity TEXT NOT NULL, board TEXT NOT NULL, verdict TEXT, params TEXT, switches TEXT, charge INTEGER, soc_delta INTEGER, full_delta INTEGER,
+  cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_verdict_at INTEGER, recheck_identity TEXT, recheck_identity_at INTEGER, recheck_params TEXT, recheck_switches TEXT,
+  recheck_charge INTEGER);
+CREATE INDEX flash_outcome_place ON flash_outcome(installation, address, log_at);
 ";
 
 /// A fresh `history.sqlite` at `path` (folder created), in WAL mode like the app's.
@@ -207,7 +213,7 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
            (1, 'inst-a', 0, 'SYN123456789', 'BATT98765432', 1, {now}, 1), (2, 'inst-a', 1, 'SYN4', NULL, 1, {now}, 1), (3, 'inst-a', 2, 'S03', NULL, 1, {now}, 1);
          INSERT INTO place VALUES('inst-a', 0, '{{\"cell\":\"eve-lf280k-rev-b-2021\",\"parallel\":1}}'), ('inst-a', 1, '{{\"cell\":\"user-private-model\",\"parallel\":2}}');
          INSERT INTO layout VALUES('inst-a', '[{{\"name\":\"Private Group Name\",\"packs\":[0,1]}}]', '[{{\"plus\":0,\"minus\":1}}]');
-         INSERT INTO diagnosis VALUES('inst-a', '{{\"note\":\"Private diagnosis text\"}}');
+         INSERT INTO diagnosis VALUES('inst-a', '{{\"note\":\"Private diagnosis text\",\"offsets\":{{\"0\":{{\"inner\":0.01,\"outer\":0.02,\"label\":\"Private Name\"}}}},\"zeroAt\":1,\"snapshots\":[{{\"at\":2,\"point\":\"bus\",\"refs\":{{\"bus\":53.1,\"perPair\":{{}}}},\"rows\":{{\"0\":{{\"current\":10,\"inner\":2.5,\"outer\":1.5}}}},\"note\":\"Private diagnosis note\"}}]}}');
          INSERT INTO notifications VALUES('inst-a', '{{\"text\":\"Private notification text\"}}');
          INSERT INTO devices VALUES('inst-a', '{{\"defs\":[{{\"id\":\"private-device-id\",\"name\":\"Private Device Name\",\"kind\":\"active-balancer\",\"revs\":[{{\"from\":0,\"trigger_mv\":10,\"when\":\"always\"}}]}}],\"assign\":{{\"1\":[{{\"from\":0,\"device\":\"private-device-id\"}}]}}}}');
          INSERT INTO wiring VALUES('inst-a', '{{\"secret\":\"Private wiring\"}}');
@@ -240,7 +246,9 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
            ('inst-a', 1, 2, 16, 6, {base}, 1, 'scan', NULL, NULL, 'proven', 5, 16, 6, 13, 1, 6, 9, '1122334455667788', 254, 127, {base}, 2, 'Private source'),
            ('inst-a', 1, 77, 16, 5, 1, 1, 'scan', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
          INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES
-           ('tcp:gw.example:4196', 2, '16.06.13', {base}, 'S03', 'inst-a'), ('tcp:gw.example:4196', 3, 'Private release', {base}, NULL, NULL);"
+           ('tcp:gw.example:4196', 2, '16.06.13', {base}, 'S03', 'inst-a'), ('tcp:gw.example:4196', 3, 'Private release', {base}, NULL, NULL);
+         INSERT INTO flash_outcome(log, installation, address, log_at, attempt, run, run_stop, erase_sent, transfer_ok, stage, pending, identity, board, verdict, params, switches, proof)
+           SELECT id, installation, address, at, 1, NULL, NULL, 1, 1, NULL, 0, 'match', 'same', 'same', '[]', '[]', 'Private result' FROM logs WHERE installation = 'inst-a' AND address = 0;"
     ))
     .unwrap();
     for (clock, at) in [(Some((2026u16, 3u8, 9u8)), base), (None, base + 1)] {

@@ -123,6 +123,11 @@ pub fn worst_generation(now: Instant) -> Generation {
     g.master.marker = Some(Obs::new(crate::live::MarkerFacts { marker: Some("foreign"), slaves: Some(255), polling: Some("unverified") }, t0, ObsSource::MarkerSet, now, i64::MAX / 4));
     g.system.attempt(now, Some(worst_system()));
     // the recorder of this link and installation with a full target
+    g.pending = Some(("inst-worst-case-0000000000000000".into(), (0..16).map(|address| crate::live::PendingLive { address, release: "EMU1101-EXT Full 1.6.8", since: 1_700_000_000_000 }).collect()));
+    g.feed = Some(crate::live::FeedLive { state: "waiting", since: Some(now), bus: Some("unknown"), skew_ms: Some(i64::MIN / 2), version_supported: Some(true), boot_changed: true,
+        packs: (0..16).map(|address| crate::live::FeedPack { address, device_known: true, identity_known: true, serials_known: true, ccl_known: true, params_source_t_ms: Some(i64::MAX / 2) }).collect() });
+    g.timing = Some(crate::live::LinkTiming { adaptive: true, classes: ["ascii", "modbus", "binary"].map(|class| crate::live::TimingClass { class, samples: usize::MAX, p90_ms: Some(u64::MAX), max_ms: Some(u64::MAX), budget_ms: u64::MAX }).to_vec() });
+    g.boards = (0..16).map(|a| (a, crate::live::BoardLive { verdict: "unconfirmed", why: Some("foreign"), serial_state: "real", canonical: Some(true) })).collect();
     g.recording = Some(crate::live::Recording {
         enabled: true, active: false, held: true, held_reason: Some("foreign"), link: Some(1), site: g.installation.clone(), packs: Some((0..16).collect()), system: true,
         interval_s: 300, first_row: Some(i64::MAX / 4), last_row: Some(i64::MAX / 4), saved_packs: (0..16).collect(), saved_system: true,
@@ -167,6 +172,7 @@ pub fn worst_diags(now: Instant, address: u8, info: openbms_proto::ExtInfo) -> s
         (Section::Calibration, Diag::Calibration(Calibration { pages: [active, stored(openbms_proto::CalPage::Primary), stored(openbms_proto::CalPage::Backup)] })),
         (Section::SocStore, Diag::SocStore(SocStore { store, records: true, energy: true, checkpoint: true })),
         (Section::Clock, Diag::Clock(Clock { time: openbms_proto::BmsTime { year: 2099, month: 12, day: 31, hour: 23, minute: 59, second: 59 } })),
+        (Section::Parameters, Diag::Parameters(crate::params_view::View::of(&openbms_proto::Parameters::parse(&crate::fixture::param_block(address, [0xFF; 8])).unwrap()))),
     ];
     all.into_iter()
         .map(|(s, d)| (s, DiagObs { obs: Obs::new(d, t, ObsSource::ReadBack, now, i64::MAX / 4), build: Some(info), reason: None, stale: vec![stale::INPUTS_CHANGED], since: None }))
@@ -189,6 +195,8 @@ fn the_worst_live_snapshot_fits_the_result_and_the_transport() {
     let v = crate::live::snapshot(&g, &policy, now);
     assert_eq!((v["packs"].as_array().unwrap().len(), v["firmware"].as_array().unwrap().len()), (16, 16));
     assert!(v["recording"].is_object());
+    assert_eq!(v["pending_bootloader"].as_array().map(Vec::len), Some(16));
+    assert_eq!(v["feed"]["packs"].as_array().map(Vec::len), Some(16));
     assert!(v["master"].is_object() && v["firmware"][0]["diagnostics"]["access"] == "stale");
     let (bytes, _) = assert_fits("live_state", &v);
     assert!(bytes <= crate::live::MAX_RESPONSE);
@@ -206,8 +214,6 @@ fn every_worst_section_fits_its_cap() {
         let cap = if matches!(s, crate::diag::Section::Access | crate::diag::Section::Parameters) { 32 * 1024 } else { 16 * 1024 };
         assert!(bytes <= cap, "{}: {bytes} bytes > {cap}", s.as_str());
         assert!(v.to_string().len() <= crate::live::MAX_RESPONSE);
-        if s != crate::diag::Section::Parameters {
-            assert_eq!(v["status"], "stale", "{}", s.as_str());
-        }
+        assert_eq!(v["status"], "stale", "{}", s.as_str());
     }
 }

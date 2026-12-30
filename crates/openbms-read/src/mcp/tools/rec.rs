@@ -446,6 +446,112 @@ pub fn events(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out { value: json!({ "events": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
+/// (key, severity) → intervals clipped to the range (start, end, still open at its end), in start order.
+type Intervals = std::collections::BTreeMap<(&'static str, &'static str), Vec<(i64, i64, bool, bool)>>;
+
+/// Events of one pack read for a summary: far above a month of any real bank; beyond it the range is too large.
+const MAX_SUMMARY_EVENTS: usize = 100_000;
+
+/// Per pack and key over at most 31 days: how many intervals overlap the range, their union's duration inside it (so
+/// overlapping intervals never count twice) and whether one is still open at its end. Pages go by pack; the cursor holds
+/// the period, the packs and the severity, and the high-water mark of the first page.
+pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
+    let inst = installation(ctx, args)?;
+    let (from, to) = range(args, None)?;
+    if to - from > 31 * DAY_MS {
+        return Err(Fail::arg("to"));
+    }
+    let asked = packs_arg(args, "packs")?;
+    let severity = opt_str(args, "severity")?;
+    if severity.is_some_and(|s| !catalog::SEVERITIES.contains(&s)) {
+        return Err(Fail::arg("severity"));
+    }
+    let lang = catalog::lang(opt_str(args, "lang")?);
+    let limit = opt_u64(args, "limit", 16, 16)? as usize;
+    let filter = filter_hash(args, &["from", "to", "packs", "severity"]);
+    let resume = Cursor::resume(super::cursor_arg(args)?, "events_summary", &inst.id, ctx.policy.scope_tag(), filter, 1..=1)?;
+    let h = ctx.history()?;
+    // one end for every step (finding the packs, choosing the events, summing them): an open event lasts as far as its
+    // session was recorded, never past now
+    let now = chrono::Utc::now().timestamp_millis();
+    let end = format!("COALESCE(end, MIN(COALESCE((SELECT last FROM sessions s WHERE s.id = events.session), {now}), {now}))");
+    // A source clock ahead of the recording horizon can invert an interval. Exclude it even from pack discovery.
+    let sessions = format!("session IN (SELECT id FROM sessions WHERE site = ?1) AND start <= ?3 AND {end} > ?2 AND {end} >= start AND (?4 IS NULL OR severity = ?4)");
+    let hwm: i64 = match &resume {
+        Some(c) => c.hwm,
+        None => h.conn.query_row(&format!("SELECT IFNULL(MAX(id), 0) FROM events WHERE {sessions}"), params![inst.id, from, to, severity], |r| r.get(0)).or_fail()?,
+    };
+    // the packs with events up to the high-water mark (the same on every page), or the ones asked
+    let packs: Vec<u8> = match asked {
+        Some(p) => p,
+        None => {
+            let mut st = h.conn.prepare(&format!("SELECT DISTINCT pack FROM events WHERE {sessions} AND id <= ?5 AND pack BETWEEN 0 AND 15 ORDER BY pack")).or_fail()?;
+            let rows = st.query_map(params![inst.id, from, to, severity, hwm], |r| r.get::<_, u8>(0)).or_fail()?;
+            rows.collect::<rusqlite::Result<_>>().or_fail()?
+        }
+    };
+    let after = match &resume {
+        Some(c) if (0..=15).contains(&c.key[0]) => Some(c.key[0] as u8),
+        Some(_) => return Err(Fail::arg("cursor")),
+        None => None,
+    };
+    let todo: Vec<u8> = packs.into_iter().filter(|p| after.is_none_or(|a| *p > a)).collect();
+    let mut st = h.conn.prepare(&format!("SELECT key, severity, start, end, {end} FROM events WHERE {sessions} AND id <= ?5 AND pack = ?6 ORDER BY start, id LIMIT ?7")).or_fail()?;
+    let mut budget = Budget::new(1024);
+    let (mut items, mut next): (Vec<Value>, Option<String>) = (vec![], None);
+    for (i, pack) in todo.iter().enumerate() {
+        ctx.deadline.check()?;
+        // the page ends before the next pack is read: its size never fails this page
+        if i == limit {
+            next = Some(Cursor { tool: "events_summary".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![todo[i - 1] as i64], hwm }.encode());
+            break;
+        }
+        let mut per: Intervals = Default::default();
+        let mut rows = st.query(params![inst.id, from, to, severity, hwm, pack, MAX_SUMMARY_EVENTS as i64 + 1]).or_fail()?;
+        let mut n = 0;
+        while let Some(r) = rows.next().or_fail()? {
+            n += 1;
+            if n > MAX_SUMMARY_EVENTS {
+                return Err(Fail::new(Code::RangeTooLarge, 147));
+            }
+            let (key, sev, start, end, until): (String, String, i64, Option<i64>, i64) = (r.get(0).or_fail()?, r.get(1).or_fail()?, r.get(2).or_fail()?, r.get(3).or_fail()?, r.get(4).or_fail()?);
+            // open at the range's end only when it reaches it (closed after it, or open and recorded up to it)
+            let at_end = until >= to && end.is_none_or(|e| e > to);
+            per.entry((catalog::alarm_key(&key), catalog::known(Some(&sev), catalog::SEVERITIES))).or_default().push((start.max(from), until.min(to), at_end, end.is_none()));
+        }
+        let keys: Vec<Value> = per
+            .into_iter()
+            .map(|((k, sev), iv)| {
+                let (mut total, mut cur): (i64, Option<(i64, i64)>) = (0, None);
+                for (s, e, _, _) in &iv {
+                    cur = match cur {
+                        Some((cs, ce)) if *s <= ce => Some((cs, ce.max(*e))),
+                        Some((cs, ce)) => {
+                            total += ce - cs;
+                            Some((*s, *e))
+                        }
+                        None => Some((*s, *e)),
+                    };
+                }
+                total += cur.map_or(0, |(s, e)| (e - s).max(0));
+                let known = k != "unknown";
+                json!({ "key": k, "severity": sev, "count": iv.len(), "duration_s": total / 1000, "open_at_end": iv.iter().any(|x| x.2), "open_when_last_seen": iv.iter().any(|x| x.3),
+                    "help_id": known.then_some(k), "title": if known { catalog::title(lang, k) } else { None } })
+            })
+            .collect();
+        let item = json!({ "pack": pack, "keys": keys });
+        if !budget.take(&item) {
+            if i == 0 {
+                return Err(Fail::new(Code::RangeTooLarge, 148));
+            }
+            next = Some(Cursor { tool: "events_summary".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![todo[i - 1] as i64], hwm }.encode());
+            break;
+        }
+        items.push(item);
+    }
+    Ok(Out::of(json!({ "from_t": out::t(from), "to_t": out::t(to), "packs": items, "cursor": next, "time_zone": out::time_zone() }), vec![inst.id]))
+}
+
 /// One day's throughput of one pack while it is collected.
 #[derive(Default)]
 struct DayFlow {

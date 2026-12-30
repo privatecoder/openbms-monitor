@@ -196,7 +196,10 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let o = m.ok("installation_overview", json!({ "installation": "inst-a" }));
     let serials: Vec<&str> = o["places"].as_array().unwrap().iter().flat_map(|p| p["boards"].as_array().unwrap().iter().map(|b| b["bms_serial"].as_str().unwrap())).collect();
     assert_eq!(serials, ["…6789", "****", "****"], "12, 4 and 3 characters");
+    assert_eq!((o["places"][0]["boards"][0]["board_ref"].as_str(), o["master_serial"]["board"].as_str()), (Some("b1"), Some("unclear")), "the master serial is no board of its place");
     assert_eq!(o["recording"]["keep_full_days"], 7);
+    assert_eq!((o["notifications"]["stored"].as_bool(), o["notifications"]["enabled"].as_bool()), (Some(true), Some(false)));
+    assert_eq!((o["connection"]["pack_selection"]["mode"].as_str(), o["connection"]["inverter"].is_null()), (Some("search"), true), "a private wiring text is no setting");
     assert_eq!((o["recording"]["packs"].as_str(), o["recording"]["extrema"]["packs"].as_array().unwrap().len()), (Some("all"), 2));
     assert_eq!(o["places"][1]["last_firmware_log"]["release"], "unknown");
     assert_eq!(o["places"][1]["last_firmware_log"]["result"], "unknown");
@@ -241,6 +244,8 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert_eq!(ev["events"][1]["severity"], "unknown");
     assert!(ev["events"][0]["title"].is_string());
 
+    let es = m.ok("events_summary", range.clone());
+    assert_eq!((es["packs"][0]["keys"][0]["key"].as_str(), es["packs"][1]["keys"][0]["key"].as_str()), (Some("alarm.ev1.b0"), Some("unknown")));
     let h = m.ok("health_report", json!({ "installation": "inst-a" }));
     assert_eq!(h["pairs_from"], "stored");
     assert!(!h["packs"].as_array().unwrap().is_empty());
@@ -266,15 +271,23 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let arch = m.ok("bms_history", json!({ "installation": "inst-a", "pack": 0 }));
     assert!(arch["records"].as_array().unwrap().iter().all(|x| x.get("id").is_none()));
     assert_eq!(arch["records"][0]["clock_valid"], true);
+    assert_eq!((arch["records"][0]["board"].as_str(), arch["records"][0]["board_ref"].as_str(), arch["records"][0]["event_raw"].as_array().map(Vec::len)), (Some("current"), Some("b1"), Some(8)));
     assert_eq!(arch["records"][1]["clock_valid"], false, "an unset board clock is not made an instant");
     assert!(arch["records"][1].get("t").is_none());
 
     assert_eq!(m.ok("firmware_logs", json!({ "installation": "inst-a" }))["logs"].as_array().unwrap().len(), 2);
+    let pf = m.ok("post_flash_check", json!({ "installation": "inst-a" }));
+    assert_eq!((pf["places"][0]["outcome"]["identity"].as_str(), pf["places"][0]["outcome"]["proof"].as_str(), pf["places"][1]["outcome"].is_null()), (Some("match"), Some("unknown"), true));
     let fw = m.ok("firmware_state", json!({ "installation": "inst-a" }));
     assert_eq!(fw["places"][0]["summary"]["release"], "EMU1101-EXT Full 1.6.8");
     assert_eq!(fw["places"][1]["observed"]["ext"]["build_ref"], "unlisted-1", "an unlisted build only by reference");
     assert_eq!(fw["places"][2]["bootloader_pending"]["board"], "current");
     assert_eq!(fw["master"]["release"], "EMU1101-EXT Full 1.6.8");
+    let dh = m.ok("diagnosis_history", json!({ "installation": "inst-a" }));
+    assert_eq!((dh["zero"]["offsets"][0]["inner_mv"].as_i64(), dh["snapshots"][0]["rows"][0]["inner_mohm"].as_f64()), (Some(10), Some(2.5)));
+    let dev = m.ok("device_history", json!({ "installation": "inst-a" }));
+    assert_eq!((dev["devices"][0]["label"].as_str(), dev["assignments"][0]["device"].as_str()), (Some("Device 1"), Some("d1")));
+    assert_eq!(o["places"][1]["device"]["label"], "Device 1");
     let sessions = m.ok("recording_sessions", json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 7_200_000) }));
     assert_eq!((sessions["sessions"][0]["bus"].as_str(), sessions["sessions"][0]["source"].as_str()), (Some("unknown"), Some("unknown")), "no bus text, no file name");
     assert!(m.ok("system_rows", json!({ "installation": "inst-a", "from": t(base), "to": t(base + 600_000) }))["rows"].as_array().unwrap().len() > 10);

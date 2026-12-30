@@ -4,6 +4,9 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 
 ## Unreleased
 
+- Failed serial reads keep unresolved bank warnings and recording holds in place. A replacement board needs a fresh identity check before confirmation or notification. Restricted MCP access waits for the RS485 bank to be confirmed again.
+- MCP alarm summaries skip intervals inverted by clock skew and distinguish alarms active at the last observation from those active at the requested end time.
+
 **New**
 
 - MCP: `firmware_state` tells per pack which firmware the app saw on its current board, with the version proof, the patch of its last parameter read, an open bootloader record and the last flash, kept apart from earlier boards and never taken from a flash log alone. The app now keeps the firmware it sees per board (a database migration with a backup copy) and, for that, reads device information once per confirmed board on each connection, even if its serial number changes through the app; a pending bootloader record is shown only to the installation whose flash wrote it.
@@ -11,6 +14,9 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 - MCP: new tools `system_rows` (the master's stored rows) and `recording_sessions` (sessions with bus and live or imported); `history_series` adds remaining capacity, ambient and power stage temperature, cycles and the master's cell extremes; the installation overview tells what is recorded for it and the span held; stored parameter states name the patch they were read under.
 - MCP: new tool `pack_diagnostics` gives one pack's diagnostic as the user's own last read in the app gave it (full detection, live SOC snapshot, the master's CCL decrease step, access routes, memory diagnosis, calibration, stored state, clock), with its status, time and the build it was read under; it never asks the pack.
 - MCP: `live_state` adds per pack which diagnostics were read on this connection and the hard stop as far as it is known, and the master's profile, marker and CCL step. The app's live endpoint speaks a new protocol version; an MCP client started before the update asks for a restart.
+- MCP: new tools `diagnosis_history` (the saved resistance diagnosis), `device_history` (external balancers and their assignments in time), `events_summary` (alarms counted and their durations united per pack over at most 31 days) and `post_flash_check` (the latest update of each pack and what came of it); `firmware_logs` items carry that outcome. The app now keeps what came of an installation-bound flash (erase, transfer, identity, comparison, series stop, a later re-read) with its log (a database migration with a backup copy).
+- MCP: the installation overview adds the notification and connection settings (numbers and fixed words only), neutral board references with their last confirmation, and the device assigned now; stored parameter states and the packs' archive name the board they were read from, a parameter state its place's last write.
+- MCP: `live_state` adds the installation's open bootloader records, whether notifications can fire, the bank check's verdict per board, the connection's answer times and, for the Home Assistant source, the feed's state and what each pack's metadata carries; `pack_diagnostics` gives the feed's parameter block (without the device name).
 
 ## 0.4.7-beta — 2026-12-29
 

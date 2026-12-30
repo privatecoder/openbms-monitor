@@ -526,3 +526,9 @@ Each task ends with its tests green. `cargo clippy --workspace -D warnings`, `np
 14. **UI.** AI-access section (switches, scope, label mapping, snippet with translocation refusal, Check button), `locks.ts` actions with `locks.test.ts`, `i18n.ts` strings, `InfoIcon`; the update error text "close MCP clients and retry" on Windows.
 15. **Docs.** Help topic `mcp` in `tools/gen_help.py`, README section, CHANGELOG line, AGENTS.md layout entries.
 16. **Manual platform checks** from plan item 13, recorded in the implementation PR.
+
+## Revision 4 (MCP extension, stage 3)
+
+Two exclusions of this design are reversed by the extension plan (`docs/superpowers/plans/2026-12-29-mcp-extension.md`, T3.1 and T3.8):
+- **Diagnosis.** The saved resistance diagnosis is exposed by `diagnosis_history`, parsed strictly like `parseDiag` (numbers only, offsets in mV, a measurement without a reference point left out, nothing else of the JSON read), bounded to 1 MiB in SQL, paged by position under a revision hash of the setting (`data_changed` when it changes between pages).
+- **Notification settings.** `installation_overview.notifications` gives the switch and the two thresholds as the app reads them (≤ 4 KiB, clamped, an unreadable setting off), and `live_state.notifications` whether they can fire for the connection, from the same bank rules as the settings view. Notification texts, the installation's name and the delivery history are never exposed.
