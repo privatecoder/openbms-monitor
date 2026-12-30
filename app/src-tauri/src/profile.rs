@@ -536,7 +536,7 @@ pub fn reask_identity(state: &AppState, link: &Link, address: u8) {
 }
 
 /// Serial discovery can replace a finding shown in the UI. Publish the new board's own probe on the same reservation.
-pub(crate) fn observe_board(state: &AppState, link: &Link, address: u8, serial: Option<&str>) {
+pub(crate) fn observe_board(state: &AppState, link: &Link, address: u8, serial: bank::String2) {
     if bank::board_read(state, link.gen, address, serial) {
         reask_identity(state, link, address);
     }
@@ -692,7 +692,7 @@ pub async fn patch_proof_confirm(state: tauri::State<'_, AppState>, installation
             },
         })
     })?;
-    observe_board(&state, &link, address, read.as_deref());
+    observe_board(&state, &link, address, read.as_deref().map_or(bank::String2::NoAnswer, bank::String2::Real));
     if read.as_deref() != Some(serial.as_str()) {
         return Err(uart1_refusal("changed"));
     }
@@ -1153,14 +1153,14 @@ mod tests {
         bank::begin(&state, link.gen, true, None);
         bank::set_live(&state, link.gen, 2, live([1, 6], Some(false)));
         // A finding made before any real serial cannot be attributed to the board that first identifies itself.
-        assert!(bank::board_read(&state, link.gen, 2, Some("SYN-A")));
+        assert!(bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A")));
         assert!(bank::live(&state, link.gen, 2).is_none());
         bank::set_live(&state, link.gen, 2, live([1, 6], Some(false)));
-        assert!(!bank::board_read(&state, link.gen, 2, Some("SYN-A")));
-        assert!(!bank::board_read(&state, link.gen, 2, None));
+        assert!(!bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A")));
+        assert!(!bank::board_read(&state, link.gen, 2, crate::bank::String2::NoAnswer));
         assert!(bank::live(&state, link.gen, 2).is_some());
         // another board answers there now: its own 64/03 is asked again (ask_again sees no finding)
-        assert!(bank::board_read(&state, link.gen, 2, Some("SYN-B")));
+        assert!(bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-B")));
         assert!(bank::live(&state, link.gen, 2).is_none());
         assert!(ask_again(2, Bus::PackBus, false, bank::live(&state, link.gen, 2).as_ref()));
     }
@@ -1176,13 +1176,13 @@ mod tests {
         let meta = |state: &AppState| state.ai_live.copy().meta.get(&2).cloned().unwrap_or_default();
         let t = state.ai_live.ticket(link.gen, None, 2).unwrap();
         state.ai_live.device(&t, Some((16, 6)), None, crate::ai_live::ObsSource::Scan, std::time::Instant::now(), 0);
-        bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
         let m = meta(&state);
         assert_eq!((m.board.rev, m.firmware.oem.is_some()), (1, true), "kept, unbound");
         bank::uart1_known(&state, &link, 2);
         assert_eq!(meta(&state).board.bound, Some(1));
         assert!(!meta(&state).board.checked(&t));
-        bank::board_read(&state, link.gen, 2, Some("SYN-B"));
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-B"));
         let m = meta(&state);
         assert_eq!((m.board.rev, m.board.bound, m.firmware.oem.is_none()), (2, None, true));
         bank::forget_board(&state, link.gen, 2);
@@ -1198,10 +1198,10 @@ mod tests {
         let link = crate::link_now(&state);
         bank::begin(&state, link.gen, false, None);
         bank::set_profile(&state, link.gen, profile(patched([1, 6], LISTED), Bus::CanSocketBus));
-        assert!(bank::board_read(&state, link.gen, 0, Some("SYN-M")));
+        assert!(bank::board_read(&state, link.gen, 0, crate::bank::String2::Real("SYN-M")));
         assert!(matches!(bank::profile(&state, link.gen).unwrap().master, Master::Unknown));
         bank::set_profile(&state, link.gen, profile(patched([1, 5], LISTED), Bus::CanSocketBus));
-        assert!(!bank::board_read(&state, link.gen, 0, Some("SYN-M")));
+        assert!(!bank::board_read(&state, link.gen, 0, crate::bank::String2::Real("SYN-M")));
         assert!(bank::profile(&state, link.gen).unwrap().caps().is_some());
     }
 
@@ -1230,12 +1230,12 @@ mod tests {
         crate::new_link(&state, None);
         let link = crate::link_now(&state);
         bank::begin(&state, link.gen, true, None);
-        bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
         // a placeholder board B answers at that address: its fresh finding is not bound to A's serial
         bank::forget_board(&state, link.gen, 2);
         bank::set_live(&state, link.gen, 2, live([1, 6], Some(false)));
         // A answers again: the finding of B is dropped and A is asked for its own
-        bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
         assert!(bank::live(&state, link.gen, 2).is_none());
         assert!(ask_again(2, Bus::PackBus, false, None));
     }

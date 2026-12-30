@@ -816,7 +816,7 @@ async fn serial_numbers(state: State<'_, AppState>, address: u8, binary: Option<
         Bus::CanSocketBus => c.serial_numbers(bus, address).map(|s| (s, false)),
     })?;
     if bus == Bus::PackBus {
-        profile::observe_board(&state, &before, address, maint_store::real(&serials.bms));
+        profile::observe_board(&state, &before, address, bank::String2::of(&serials.bms));
     }
     let Some(inst) = before.installation.clone() else { return Ok(SerialRead { serials, board: None, identity: None, uart1: None }) };
     if link_now(&state).gen != before.gen {
@@ -1058,7 +1058,23 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 }
                 ai_live_label(&state, gen);
                 state.ai_live.pack(gen, Some(poll), ai_live::kind_of(bus), address, update.telemetry.as_ref(), update.status.as_ref(), None, std::time::Instant::now());
+                let answered = update.telemetry.is_some();
                 let _ = app.emit("pack", update);
+                // once per pack on this connection, after its board was bound: 0x51 for the OEM version kept in
+                // `firmware_seen` (one more request per pack and connection, inside this cycle; never for the MCP side)
+                if answered && state.ai_live.take_oem_read(gen, address) {
+                    let r = state.ai_live.observed(gen, address, || poll_exchange(&conn, &flashing, &hold, &links, gen, |c| c.device_info(address)), |cache, t, r| {
+                        if let Some(Ok(info)) = r {
+                            let (oem, can) = ai_live::device_of(info);
+                            cache.device(t, oem, can, ai_live::ObsSource::Scan, std::time::Instant::now(), ai_live::wall_ms());
+                        }
+                    });
+                    match r {
+                        // held by a parameter write: asked in a later round
+                        None => state.ai_live.retry_oem_read(gen, address),
+                        Some(_) => maint::firmware_flush(&state, gen),
+                    }
+                }
             }
             turn = turn.wrapping_add(quiet_asked);
             if running.load(Ordering::SeqCst) && current() {

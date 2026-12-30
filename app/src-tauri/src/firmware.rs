@@ -1052,10 +1052,8 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             (None, None) => vec![],
         };
         let now = crate::history::now_ms();
-        let pending = s.add_pending_with(&key, address, &info.release, target.as_deref(), installation.as_deref(), now, |s| {
-            s.replace_image_evidence(&places, None, now)?;
-            s.forget_firmware(&places)
-        })?;
+        // the image evidence of its places ends here, what they were seen running included (`replace_image_evidence`)
+        let pending = s.add_pending_with(&key, address, &info.release, target.as_deref(), installation.as_deref(), now, |s| s.replace_image_evidence(&places, None, now).map(|_| ()))?;
         Ok((pending, places))
     }).map_err(to_text)?;
     maint::event(&state, installation.as_deref(), &format!("flash start address={address} release={} custom={} bank={bank} marker={} places={} log={}", info.release, info.custom, marker.unwrap_or("-"), places.len(), log_path.display()));

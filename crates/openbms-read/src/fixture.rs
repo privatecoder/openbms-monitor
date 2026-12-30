@@ -64,9 +64,9 @@ CREATE TABLE maint_expected(installation TEXT PRIMARY KEY, master_board INTEGER,
 CREATE TABLE hard_stop_seen(installation TEXT NOT NULL, address INTEGER NOT NULL, board INTEGER, bms_serial TEXT,
   observed INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(installation, address)) WITHOUT ROWID;
 CREATE TABLE firmware_seen(id INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, board INTEGER NOT NULL,
-  oem_major INTEGER, oem_minor INTEGER, oem_at INTEGER, oem_seq INTEGER, oem_source TEXT, can_code INTEGER, can_at INTEGER,
+  oem_major INTEGER, oem_minor INTEGER, oem_at INTEGER, oem_seq INTEGER, oem_source TEXT, can_code INTEGER, can_at INTEGER, can_seq INTEGER,
   ext_state TEXT, ext_format INTEGER, base_major INTEGER, base_minor INTEGER, base_rev INTEGER, patch_major INTEGER, patch_minor INTEGER,
-  patch_rev INTEGER, build_id TEXT, image_flags INTEGER, read_caps INTEGER, ext_at INTEGER, ext_seq INTEGER, ext_source TEXT);
+  patch_rev INTEGER, build_id TEXT, image_flags INTEGER, read_caps INTEGER, ext_at INTEGER, ext_seq INTEGER, ext_source TEXT, image_at INTEGER);
 CREATE UNIQUE INDEX firmware_seen_place ON firmware_seen(installation, address, board);
 ";
 

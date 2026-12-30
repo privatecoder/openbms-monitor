@@ -288,7 +288,8 @@ pub enum Effect {
     MasterSerial(SerialValue),
     /// what the add-on read of a pack's firmware (0x51 numbers and CAN code, its 64/03), for the live cache; queued
     /// after the boot's `NewBoot`, so it lands in the resulting generation; `t`: the add-on's time of the read
-    Firmware { address: u8, device: Option<DeviceSeen>, identity: Option<openbms_read::catalog::ExtSeen>, t: i64 },
+    /// each part with the add-on's own time of that read
+    Firmware { address: u8, device: Option<(DeviceSeen, i64)>, identity: Option<(openbms_read::catalog::ExtSeen, i64)> },
     RoundEnd,
 }
 
@@ -309,6 +310,9 @@ pub struct Feeder {
     denied: bool,
     bus: Option<String>,
     packs: BTreeMap<u8, MetaPackView>,
+    /// per pack the add-on's time of the device info and of the identity last handed to the live cache in this boot:
+    /// a repeated or older part is not handed on again (its age stays the first receipt's)
+    firmware_t: BTreeMap<u8, (Option<i64>, Option<i64>)>,
     skew: Option<i64>,
     sent_view: Option<FeedView>,
     sent_at_mono: i64,
@@ -383,6 +387,8 @@ impl Feeder {
         if changed {
             out.push(Effect::NewBoot);
             self.packs.clear();
+            // the order of the new boot's reads starts again (its clock may have restarted)
+            self.firmware_t.clear();
             self.measured = false;
             // the offset belongs to the boot's clock: known again with this boot's first pack message (a retained meta
             // carries no usable time)
@@ -413,11 +419,18 @@ impl Feeder {
             if let Some(part) = &p.params {
                 self.params(p.address, part);
             }
-            let device = p.device.as_ref().and_then(|d| d.value.as_ref().ok().map(|v| (crate::ai_live::device_of(v), d.t)));
-            let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::info_seen(i), d.t)));
+            let last = self.firmware_t.entry(p.address).or_default();
+            let newer = |t: i64, before: &mut Option<i64>| {
+                let n = before.is_none_or(|b| t > b);
+                if n {
+                    *before = Some(t);
+                }
+                n
+            };
+            let device = p.device.as_ref().and_then(|d| d.value.as_ref().ok().map(|v| (crate::ai_live::device_of(v), d.t))).filter(|d| newer(d.1, &mut last.0));
+            let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::info_seen(i), d.t))).filter(|i| newer(i.1, &mut last.1));
             if device.is_some() || identity.is_some() {
-                let t = device.map(|d| d.1).max(identity.map(|i| i.1)).unwrap_or(0);
-                out.push(Effect::Firmware { address: p.address, device: device.map(|d| d.0), identity: identity.map(|i| i.0), t });
+                out.push(Effect::Firmware { address: p.address, device, identity });
             }
         }
         if !self.master_sent {
@@ -777,14 +790,15 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             let _ = app.emit("feed", FeedView { gen: *gen, ..v });
         }
         Effect::NewBoot => *gen = new_boot(state, installation),
-        Effect::Firmware { address, device, identity, t } => {
-            // never stored (feed observations are live only); the generation is the one `NewBoot` started
+        Effect::Firmware { address, device, identity } => {
+            // never stored (feed observations are live only); the generation is the one `NewBoot` started; each part
+            // keeps its own source time
             if let Some(tk) = state.ai_live.ticket(*gen, None, address) {
                 let now = std::time::Instant::now();
-                if let Some((oem, can)) = device {
+                if let Some(((oem, can), t)) = device {
                     state.ai_live.device(&tk, oem, can, crate::ai_live::ObsSource::Feed, now, t);
                 }
-                if let Some(seen) = identity {
+                if let Some((seen, t)) = identity {
                     state.ai_live.identity(&tk, seen, crate::ai_live::ObsSource::Feed, now, t);
                 }
             }
@@ -1000,8 +1014,9 @@ mod tests {
         let boot = e.iter().position(|x| matches!(x, Effect::NewBoot)).unwrap();
         let fw = e.iter().position(|x| matches!(x, Effect::Firmware { .. })).unwrap();
         assert!(boot < fw);
-        let Effect::Firmware { address, identity, t, .. } = &e[fw] else { unreachable!() };
-        assert_eq!((*address, identity.map(|i| i.state()), *t), (0, Some("proven"), 7), "a supported version, listed or not");
+        let Effect::Firmware { address, identity, .. } = &e[fw] else { unreachable!() };
+        let (identity, t) = (*identity).unwrap();
+        assert_eq!((*address, identity.state(), t), (0, "proven", 7), "a supported version, listed or not");
         // as `apply` does: the boot's new link first, then the effect on it
         let state = AppState::default();
         crate::new_link(&state, None);
@@ -1009,10 +1024,35 @@ mod tests {
         crate::new_link(&state, None);
         let gen = crate::link_now(&state).gen;
         let tk = state.ai_live.ticket(gen, None, 0).unwrap();
-        state.ai_live.identity(&tk, identity.unwrap(), crate::ai_live::ObsSource::Feed, std::time::Instant::now(), *t);
+        state.ai_live.identity(&tk, identity, crate::ai_live::ObsSource::Feed, std::time::Instant::now(), t);
         assert!(state.ai_live.ticket(old, None, 0).is_none());
         let g = state.ai_live.copy();
         assert_eq!((g.link, g.meta[&0].firmware.ext.as_ref().map(|o| o.source)), (gen, Some(crate::ai_live::ObsSource::Feed)));
+    }
+
+    /// Each part keeps its own time; a repeated or older part is not handed on again within a boot; a new boot (its
+    /// clock may have restarted) starts the order again.
+    #[test]
+    fn feed_firmware_parts_keep_their_times_and_order_per_boot() {
+        let mut f = Feeder::new("seplos");
+        let device = |t: i64| {
+            let mut b = b"PRIVNAME01".to_vec();
+            b.extend([16, 6]);
+            let mut can = b"CAN:Victron".to_vec();
+            can.resize(20, 0);
+            b.extend(can);
+            json!({"t": t, "hex": hex(&b)})
+        };
+        let packs = |dt: i64, it: i64| json!([{"addr": 1, "r51": device(dt), "maint": {"t": it, "hex": ext_identity(0x000F)}}]);
+        let fw = |e: &[Effect]| e.iter().find_map(|x| if let Effect::Firmware { device, identity, .. } = x { Some((device.map(|d| d.1), identity.map(|i| i.1))) } else { None });
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs(10, 90)), 0, 0);
+        assert_eq!(fw(&e), Some((Some(10), Some(90))), "each part with its own time");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs(10, 90)), 0, 1);
+        assert_eq!(fw(&e), None, "a repeated meta hands nothing on again");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs(5, 95)), 0, 2);
+        assert_eq!(fw(&e), Some((None, Some(95))), "an older device info is not taken over a newer one");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b2", true, packs(1, 1)), 0, 3);
+        assert_eq!(fw(&e), Some((Some(1), Some(1))), "a restarted add-on's clock starts again");
     }
 
     #[test]

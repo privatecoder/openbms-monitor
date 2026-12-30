@@ -271,11 +271,14 @@ pub struct Firmware {
 }
 
 /// The board revision of an address on this link and the revision this link's own serial read bound (D6): an
-/// observation with an older ticket is live only (`board_checked: false`) and never stored.
+/// observation with an older ticket is live only (`board_checked: false`) and never stored. `changed`: the board
+/// changed on this link (another, blank or unreadable String 2, a flash, the address left the polling set) and no
+/// serial read bound the new one yet; under a restricted scope nothing of the address is shown meanwhile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoardRev {
     pub rev: u64,
     pub bound: Option<u64>,
+    pub changed: bool,
 }
 
 impl BoardRev {
@@ -285,16 +288,21 @@ impl BoardRev {
     }
 }
 
+/// What was observed about an address. Kept as long as the link (also after the address left the polling set), so
+/// its board revision only grows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PackMeta {
     pub board: BoardRev,
     pub firmware: Firmware,
+    /// the app read 0x51 once on this link after the board was bound (the OEM version for `firmware_seen`)
+    pub oem_asked: bool,
 }
 
-/// The half of a firmware observation the store keeps apart (`firmware_seen`): OEM with the CAN code, or the EXT identity.
+/// One slot of a firmware observation the store keeps (`firmware_seen`), acknowledged on its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Half {
+pub enum Slot {
     Oem,
+    Can,
     Ext,
 }
 
@@ -331,14 +339,19 @@ fn saturated(kwh: f64) -> bool {
     (kwh - 650.0).abs() < 0.05
 }
 
-/// The operating state of a status (0x44 system status & 0x33) or the master's state word: one known bit, else unknown.
-fn operating_state(bits: u16) -> &'static str {
-    match bits & 0x33 {
-        0x01 => "discharging",
-        0x02 => "charging",
-        0x10 => "standby",
-        0x20 => "off",
-        _ => "unknown",
+/// The operating state of a status (0x44 system status) or the master's state word, as the UI reads it (`api.ts`
+/// `packState`): off before charging before discharging before standby.
+pub fn operating_state(bits: u16) -> &'static str {
+    if bits & 0x20 != 0 {
+        "off"
+    } else if bits & 0x02 != 0 {
+        "charging"
+    } else if bits & 0x01 != 0 {
+        "discharging"
+    } else if bits & 0x10 != 0 {
+        "standby"
+    } else {
+        "unknown"
     }
 }
 
@@ -421,6 +434,18 @@ pub fn visible(v: &Value, policy: &Policy) -> bool {
     v["live"] == "ok" && allowed(v["installation"].as_str(), v["bank"].as_str().unwrap_or(""), policy)
 }
 
+/// Under a restricted scope only addresses the bank verdict covers, and none whose board changed without a new
+/// binding, are shown (`covered`); applied when the app builds the snapshot and again to a received one, under the
+/// policy of admission and of publication.
+pub fn narrow(v: &mut Value, policy: &Policy) {
+    if !policy.scope.restricted() {
+        return;
+    }
+    if let Some(list) = v.get_mut("firmware").and_then(Value::as_array_mut) {
+        list.retain(|e| e["covered"] == true);
+    }
+}
+
 pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     if !allowed(g.installation.as_deref(), g.bank.as_str(), policy) {
         return hidden();
@@ -470,6 +495,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     }
     head["packs"] = json!(packs);
     head["firmware"] = firmware(g, now);
+    narrow(&mut head, policy);
     head["recording"] = recording(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
@@ -484,7 +510,8 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
 
 /// What was observed of each address's firmware on this link (D4): the OEM version, the CAN protocol by catalog code
 /// and label, the EXT identity with the catalog's expectation apart; `board_checked` only while every observation shown
-/// was made on the board this link's serial read bound.
+/// was made on the board this link's serial read bound; `covered` while the bank verdict covers the address (the
+/// polling set, or the packs seen of a feed) and its board did not change without a new binding.
 fn firmware(g: &Generation, now: Instant) -> Value {
     let mut refs = crate::catalog::BuildRefs::default();
     let mut out = vec![];
@@ -514,7 +541,8 @@ fn firmware(g: &Generation, now: Instant) -> Value {
         });
         let tickets = [fw.oem.as_ref().map(|o| o.ticket), fw.can.as_ref().map(|o| o.ticket), fw.ext.as_ref().map(|o| o.ticket)];
         let checked = tickets.iter().flatten().all(|t| m.board.checked(t));
-        out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked }));
+        let in_verdict = if g.roster.is_empty() { g.packs.contains_key(a) } else { g.roster.contains(a) };
+        out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked, "covered": in_verdict && !m.board.changed }));
     }
     json!(out)
 }
@@ -955,7 +983,7 @@ mod tests {
         g.meta.insert(1, ext(1, ExtSeen::Proven(info("4558540510060D0106091122334455667788FE007F"))));
         g.meta.insert(2, ext(2, ExtSeen::Negative(Some(info("4558540510060D0104091122334455667788FE000F")))));
         g.meta.insert(3, ext(3, ExtSeen::Negative(None)));
-        let mut m = PackMeta { board: BoardRev { rev: 1, bound: Some(1) }, ..Default::default() };
+        let mut m = PackMeta { board: BoardRev { rev: 1, bound: Some(1), changed: false }, ..Default::default() };
         m.firmware.oem = Some(Obs::new((16, 6), t(4, 1), ObsSource::Scan, now, 9));
         m.firmware.can = Some(Obs::new(None, t(4, 1), ObsSource::Scan, now, 9));
         g.meta.insert(4, m);

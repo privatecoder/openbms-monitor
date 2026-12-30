@@ -112,7 +112,7 @@ pub(crate) fn read(state: &AppState, link: &Link, bus: Bus, address: u8) -> Resu
     // for this very read and the read kept with it
     // another board than at the last read here: its finding is dropped; at the master also the profile, so the
     // identity is asked again for this read (a replaced master never keeps its predecessor's flags)
-    bank::board_read(state, link.gen, address, bms_serial.as_deref());
+    bank::board_read(state, link.gen, address, string2(serials.as_ref()));
     crate::profile::reask_identity(state, &link, address);
     let patch = crate::profile::pack_patch(state, &link, address, bms_serial.as_deref());
     if let (Some(s), Some(serial)) = (&serials, &bms_serial) {
@@ -168,14 +168,24 @@ fn verdict(inst: &str, address: u8, serial: &str, refs: &[BoardRef], places: &[S
     }
 }
 
+/// What a serial read over the binary service showed of String 2 (`bank::String2`): no read or no answer decides
+/// nothing; an answer without canonical bytes is a board without a usable serial.
+fn string2(s: Option<&Serials>) -> bank::String2<'_> {
+    match s {
+        Some(s) if !matches!(s.bms, openbms_proto::SerialValue::NoAnswer | openbms_proto::SerialValue::Unavailable) => bank::String2::answered(s.canonical.as_deref()),
+        _ => bank::String2::NoAnswer,
+    }
+}
+
 /// The String 2 of a strictly known board at `address` over the CAN socket, read now (the parameter read's rule for a
 /// kept snapshot): None for any other answer. A board not yet confirmed is noted for „Übernehmen“ as on every read.
 pub(crate) fn known_serial(state: &AppState, link: &Link, bus: Bus, address: u8) -> Option<String> {
     let inst = link.installation.as_deref()?;
     let s = with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(read_serials(&mut Conn { c, bus }, address))).ok()?.ok()?;
     bank::set_uart1(state, link.gen, address, offered(&s.bms));
+    // an answer without a canonical String 2 is another board too, before the early return
+    crate::profile::observe_board(state, link, address, string2(Some(&s)));
     let serial = s.canonical.clone()?;
-    crate::profile::observe_board(state, link, address, Some(&serial));
     let (refs, places) = crate::maint::with_store(state, |st| Ok((st.current_refs(inst)?, st.serial_places(&serial)?))).ok()?;
     match verdict(inst, address, &serial, &refs, &places) {
         Verdict::Known => {
@@ -198,7 +208,7 @@ pub(crate) fn serial_numbers(state: &AppState, link: &Link, bus: Bus, address: u
     bank::set_uart1(state, link.gen, address, offered(&s.bms));
     // the board seen at this address on this connection (`bank::board_read`): another one later drops this one's
     // firmware finding; at the master also its profile
-    crate::profile::observe_board(state, link, address, s.canonical.as_deref());
+    crate::profile::observe_board(state, link, address, string2(Some(&s)));
     // the master's String 1 as before when the binary one is missing
     if address == 0 && !matches!(s.battery, SerialValue::Set { .. }) {
         if let Ok(b) = with_conn(&state.conn, &state.flashing, |c| c.master_battery_serial()) {
@@ -414,7 +424,7 @@ pub(crate) fn prepare(state: &AppState, link: &Link, address: u8, expected: Expe
     // The strict session still checks its target again immediately before the write.
     if expected.serial().is_some_and(|s| !bank::board_matches(state, link.gen, address, s)) {
         let serial = with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(target_serial(&mut Conn { c, bus: Bus::CanSocketBus }, address)))??;
-        bank::board_read(state, link.gen, address, Some(&serial));
+        bank::board_read(state, link.gen, address, bank::String2::Real(&serial));
         crate::profile::reask_identity(state, link, address);
         expected.check(&serial)?;
     }
@@ -518,6 +528,20 @@ fn mark_gone(state: &AppState, installation: &str, address: u8, board: i64, at: 
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// What the CAN socket's serial read tells the bank about the board, before any early return: an answer without
+    /// canonical bytes is a board without a usable serial; no answer or a command not offered decides nothing.
+    #[test]
+    fn a_noncanonical_answer_is_a_board_without_a_serial() {
+        let s = |bms: SerialValue, canonical: Option<&str>| Serials { bms, battery: SerialValue::NoAnswer, canonical: canonical.map(String::from) };
+        let set = SerialValue::Set { value: " SYN-A".into(), truncated: false };
+        assert_eq!(string2(Some(&s(set.clone(), None))), bank::String2::Blank);
+        assert_eq!(string2(Some(&s(SerialValue::Empty, None))), bank::String2::Blank);
+        assert_eq!(string2(Some(&s(set, Some("SYN-A")))), bank::String2::Real("SYN-A"));
+        assert_eq!(string2(Some(&s(SerialValue::NoAnswer, None))), bank::String2::NoAnswer);
+        assert_eq!(string2(Some(&s(SerialValue::Unavailable, None))), bank::String2::NoAnswer);
+        assert_eq!(string2(None), bank::String2::NoAnswer);
+    }
 
     pub(crate) fn raw(text: &str) -> Vec<u8> {
         let mut v = text.as_bytes().to_vec();

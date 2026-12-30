@@ -209,16 +209,17 @@ fn pack_settings(db: &Connection) -> rusqlite::Result<()> {
 }
 
 /// 16: the firmware a board was seen running (`firmware_seen`, one row per installation, place and board row): the
-/// 0x51 OEM numbers with the CAN protocol's catalog code, and the 64/03 identity's numbers, each half with its own
-/// time, order and source; never a text of the answer. And the owner of a pending bootloader record (`installation`):
+/// 0x51 OEM numbers, the CAN protocol's catalog code and the 64/03 identity's numbers, each with its own time and
+/// order, never a text of the answer; and `image_at`, when the board's image may have changed last (a flash or a
+/// recovery of it began): nothing observed before it counts again. And the owner of a pending bootloader record (`installation`):
 /// set when an installation-bound flash writes it; NULL for every earlier row and for bench and recovery attempts,
 /// which stay global safety state that no installation's reader sees.
 fn firmware_evidence(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS firmware_seen(id INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, board INTEGER NOT NULL,
-           oem_major INTEGER, oem_minor INTEGER, oem_at INTEGER, oem_seq INTEGER, oem_source TEXT, can_code INTEGER, can_at INTEGER,
+           oem_major INTEGER, oem_minor INTEGER, oem_at INTEGER, oem_seq INTEGER, oem_source TEXT, can_code INTEGER, can_at INTEGER, can_seq INTEGER,
            ext_state TEXT, ext_format INTEGER, base_major INTEGER, base_minor INTEGER, base_rev INTEGER, patch_major INTEGER, patch_minor INTEGER,
-           patch_rev INTEGER, build_id TEXT, image_flags INTEGER, read_caps INTEGER, ext_at INTEGER, ext_seq INTEGER, ext_source TEXT);
+           patch_rev INTEGER, build_id TEXT, image_flags INTEGER, read_caps INTEGER, ext_at INTEGER, ext_seq INTEGER, ext_source TEXT, image_at INTEGER);
          CREATE UNIQUE INDEX IF NOT EXISTS firmware_seen_place ON firmware_seen(installation, address, board);",
     )?;
     let mut stmt = db.prepare("SELECT name FROM pragma_table_info('bootloader_pending')")?;
@@ -855,6 +856,8 @@ impl Store {
             self.clear_patch_proof(inst, *address)?;
             self.clear_hard_stop(inst, *address)?;
         }
+        // with them what the boards were seen running (also in a recovery, and for every place of an ambiguous serial)
+        self.forget_firmware(places, now)?;
         if let ([(inst, address)], Some((serial, release))) = (places, proof) {
             self.set_patch_proof(inst, *address, serial, release, "flash", now)?;
             return Ok(true);
@@ -886,14 +889,18 @@ impl Store {
             self.db
                 .execute(
                     "UPDATE firmware_seen SET oem_major = ?4, oem_minor = ?5, oem_at = ?6, oem_seq = ?7, oem_source = ?8 WHERE installation = ?1 AND address = ?2 AND board = ?3
-                       AND (oem_at IS NULL OR ?6 > oem_at OR (?6 = oem_at AND ?7 > oem_seq))",
+                       AND (image_at IS NULL OR ?6 >= image_at) AND (oem_at IS NULL OR ?6 > oem_at OR (?6 = oem_at AND ?7 > oem_seq))",
                     params![inst, address, board, major, minor, at, seq as i64, source],
                 )
                 .map_err(e)?;
         }
         if let Some(code) = can {
             self.db
-                .execute("UPDATE firmware_seen SET can_code = ?4, can_at = ?5 WHERE installation = ?1 AND address = ?2 AND board = ?3 AND (can_at IS NULL OR ?5 >= can_at)", params![inst, address, board, code, at])
+                .execute(
+                    "UPDATE firmware_seen SET can_code = ?4, can_at = ?5, can_seq = ?6 WHERE installation = ?1 AND address = ?2 AND board = ?3
+                       AND (image_at IS NULL OR ?5 >= image_at) AND (can_at IS NULL OR ?5 > can_at OR (?5 = can_at AND ?6 > can_seq))",
+                    params![inst, address, board, code, at, seq as i64],
+                )
                 .map_err(e)?;
         }
         Ok(())
@@ -912,7 +919,8 @@ impl Store {
             .execute(
                 "UPDATE firmware_seen SET ext_state = ?4, ext_format = ?5, base_major = ?6, base_minor = ?7, base_rev = ?8, patch_major = ?9, patch_minor = ?10,
                    patch_rev = ?11, build_id = ?12, image_flags = ?13, read_caps = ?14, ext_at = ?15, ext_seq = ?16, ext_source = ?17
-                 WHERE installation = ?1 AND address = ?2 AND board = ?3 AND (ext_at IS NULL OR ?15 > ext_at OR (?15 = ext_at AND ?16 > ext_seq))",
+                 WHERE installation = ?1 AND address = ?2 AND board = ?3 AND (image_at IS NULL OR ?15 >= image_at)
+                   AND (ext_at IS NULL OR ?15 > ext_at OR (?15 = ext_at AND ?16 > ext_seq))",
                 params![
                     inst, address, board, seen.state(), i.map(|i| i.format), i.map(|i| i.base[0]), i.map(|i| i.base[1]),
                     i.map(|i| i.base[2]).filter(|r| *r != openbms_proto::ExtInfo::REVISION_UNKNOWN), i.map(|i| i.patch[0]), i.map(|i| i.patch[1]),
@@ -924,12 +932,23 @@ impl Store {
         Ok(())
     }
 
-    /// A flash of these places begins: what their current boards were seen running no longer holds (neither an old EXT
-    /// nor an old negative may come back through one half). Rows of earlier boards stay.
-    pub fn forget_firmware(&self, places: &[(String, u8)]) -> Result<(), String> {
+    /// The image of these places' current boards may change now (a flash or a recovery begins, or ends without a
+    /// clear owner): what they were seen running no longer holds, neither an old EXT nor an old negative may come back
+    /// through one slot, and nothing observed before `now` counts again (`image_at`, also for a stored parameter read's
+    /// patch). Rows of earlier boards stay.
+    pub fn forget_firmware(&self, places: &[(String, u8)], now: i64) -> Result<(), String> {
         for (inst, address) in places {
             if let Some(b) = self.current_board(inst, *address)? {
-                self.db.execute("DELETE FROM firmware_seen WHERE installation = ?1 AND address = ?2 AND board = ?3", params![inst, address, b.id]).map_err(e)?;
+                self.db.execute("INSERT OR IGNORE INTO firmware_seen(installation, address, board) VALUES (?1, ?2, ?3)", params![inst, address, b.id]).map_err(e)?;
+                self.db
+                    .execute(
+                        "UPDATE firmware_seen SET oem_major = NULL, oem_minor = NULL, oem_at = NULL, oem_seq = NULL, oem_source = NULL, can_code = NULL, can_at = NULL,
+                           can_seq = NULL, ext_state = NULL, ext_format = NULL, base_major = NULL, base_minor = NULL, base_rev = NULL, patch_major = NULL,
+                           patch_minor = NULL, patch_rev = NULL, build_id = NULL, image_flags = NULL, read_caps = NULL, ext_at = NULL, ext_seq = NULL,
+                           ext_source = NULL, image_at = MAX(?4, COALESCE(image_at, ?4)) WHERE installation = ?1 AND address = ?2 AND board = ?3",
+                        params![inst, address, b.id, now],
+                    )
+                    .map_err(e)?;
             }
         }
         Ok(())
@@ -2122,10 +2141,16 @@ mod tests {
         let serial = "SYN-SHARED";
         let value = SerialValue::Set { value: serial.into(), truncated: false };
         let (a, b) = (s.create_installation("A", None, vec![]).unwrap(), s.create_installation("B", None, vec![]).unwrap());
-        for inst in [&a.id, &b.id] {
+        // what each board was seen running: a proven identity at A, a negative at B
+        let seen = |inst: &str| s.db.query_row("SELECT ext_state, oem_major, image_at FROM firmware_seen WHERE installation = ?1 AND address = 2", [inst], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?))).unwrap();
+        for (inst, state) in [(&a.id, "proven"), (&b.id, "negative")] {
             s.board_seen(inst, 2, &value, &SerialValue::NoAnswer, 1).unwrap();
             s.set_patch_proof(inst, 2, serial, "old", "flash", 1).unwrap();
             s.note_hard_stop(inst, 2, 1).unwrap();
+            let board = s.firmware_board(inst, 2, serial).unwrap().unwrap();
+            let ext = if state == "proven" { openbms_read::catalog::ExtSeen::Proven(openbms_proto::ExtInfo::parse(&[0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x08, 0xDF, 0xEC, 0x54, 0x1B, 0xB3, 0x19, 0xD0, 0x39, 0xFE, 0x00, 0x7F]).unwrap()) } else { openbms_read::catalog::ExtSeen::Negative(None) };
+            s.put_firmware_ext(inst, 2, board, &ext, 1, 1, "pack_probe").unwrap();
+            s.put_firmware_oem(inst, 2, board, Some((16, 6)), None, 1, 1, "scan").unwrap();
         }
         let key = "serial:/dev/example";
         let record = s.add_pending(key, crate::maint::RECOVERY_PACK, "new", None, 2).unwrap();
@@ -2133,13 +2158,18 @@ mod tests {
         let finish = || s.finish_recovery(record, key, Some((2, serial, Some("new"))), "recovered", 3);
         assert!(finish().unwrap_err().contains("evidence write failed"));
         assert!(s.patch_proof(&a.id, 2).unwrap().is_some());
+        assert_eq!(seen(&a.id), (Some("proven".into()), Some(16), None), "rolled back with the rest");
         assert_eq!(s.all_pending().unwrap().len(), 1);
         s.db.execute_batch("DROP TRIGGER fail_evidence").unwrap();
         assert_eq!(finish().unwrap(), (true, false, true), "both places must be reported as ambiguous, no proof stored");
         for inst in [&a.id, &b.id] {
             assert!(s.patch_proof(inst, 2).unwrap().is_none());
             assert!(s.hard_stops(inst).unwrap().is_empty());
+            // neither the old proven nor the old negative identity survives the recovery
+            assert_eq!(seen(inst), (None, None, Some(3)));
         }
+        let unowned: i64 = s.db.query_row("SELECT COUNT(*) FROM bootloader_pending WHERE installation IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(unowned, 0, "a recovery record stays unowned");
         assert!(s.all_pending().unwrap().is_empty());
     }
 

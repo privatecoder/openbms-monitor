@@ -302,20 +302,29 @@ fn note(state: &AppState, gen: u64, address: u8, seen: Seen) {
 
 /// `note`, and whether the raw String 2 behind it was canonical (None: leaves what was noted).
 fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical: Option<bool>) {
-    let known = matches!(seen, Seen::Known);
+    let failed = matches!(seen, Seen::Failed);
+    // what the bank holds after the note: a known pack whose String 2 (on the CAN socket from canonical bytes) is the
+    // place's board binds the live observations; anything else decided unbinds them; a failed read changes nothing
+    let mut bind = None;
     if let Ok(mut b) = state.bank.lock() {
         if b.gen == gen {
             b.note(address, seen);
             if let Some(c) = canonical {
                 b.canonical.insert(address, c);
             }
+            let known = matches!(b.packs.get(&address), Some(Seen::Known)) && (b.pack_bus || b.canonical.get(&address) == Some(&true));
+            bind = Some(known);
         }
     }
-    // this link's serial read matched the place's board: the live observations from here on are bound to it (D6), and
-    // what was observed on it is stored now (no store lock is held where a pack is noted)
-    if known {
-        state.ai_live.bound(gen, address);
-        crate::maint::firmware_flush(state, gen);
+    // the cache follows under the established order (bank first, released here), and what was observed on a bound
+    // board is stored now (no store lock is held where a pack is noted)
+    match bind {
+        Some(true) => {
+            state.ai_live.bound(gen, address);
+            crate::maint::firmware_flush(state, gen);
+        }
+        Some(false) if !failed => state.ai_live.unbound(gen, address),
+        _ => {}
     }
     // every identity transition updates the live verdict at once, not only with the next answer
     crate::ai_live_refresh(state, gen);
@@ -359,10 +368,46 @@ pub(crate) fn set_live(state: &AppState, gen: u64, address: u8, finding: openbms
     }
 }
 
+/// What a serial read showed of String 2: a real serial, an answer without one (empty, placeholder, not canonical on
+/// the CAN socket), or no answer (which decides nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum String2<'a> {
+    Real(&'a str),
+    Blank,
+    NoAnswer,
+}
+
+impl<'a> String2<'a> {
+    /// A read of String 2 as `SerialValue`: a real serial; no answer or a command the bus does not carry decides
+    /// nothing; empty, the placeholder or a truncated value is an answer without a real one.
+    pub(crate) fn of(v: &'a SerialValue) -> Self {
+        match v {
+            SerialValue::NoAnswer | SerialValue::Unavailable => String2::NoAnswer,
+            v => real(v).map_or(String2::Blank, String2::Real),
+        }
+    }
+    /// An answer whose canonical String 2 is `canonical` (None: answered, but none real or canonical).
+    pub(crate) fn answered(canonical: Option<&'a str>) -> Self {
+        canonical.map_or(String2::Blank, String2::Real)
+    }
+}
+
 /// A real String 2 binds subsequent findings at this address. A finding made before the first serial, or for a
 /// different serial, cannot describe the newly identified board. The CAN master's profile follows the same rule.
-pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: Option<&str>) -> bool {
-    let (Ok(mut b), Some(s)) = (state.bank.lock(), serial) else { return false };
+/// An answer without a real String 2 after a real one is another board too (`forget_board`): whatever answers now
+/// starts unbound, and the board returning needs a new binding, also with the serial seen before.
+pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: String2) -> bool {
+    let s = match serial {
+        String2::Real(s) => s,
+        String2::Blank => {
+            if state.bank.lock().is_ok_and(|b| b.gen == gen && b.boards_read.contains_key(&address)) {
+                forget_board(state, gen, address);
+            }
+            return false;
+        }
+        String2::NoAnswer => return false,
+    };
+    let Ok(mut b) = state.bank.lock() else { return false };
     if b.gen != gen {
         return false;
     }
@@ -693,7 +738,7 @@ pub(crate) fn check(state: &AppState, link: &Link, address: u8) -> Result<(Ident
             return Err(failed(address, "connection"));
         }
     };
-    crate::profile::observe_board(state, link, address, real(&read));
+    crate::profile::observe_board(state, link, address, String2::of(&read));
     let id = crate::maint::with_store(state, |s| identity(s, inst, address, &read)).map_err(|e| {
         eprintln!("bank check {address}: {e:?}");
         failed(address, "store")

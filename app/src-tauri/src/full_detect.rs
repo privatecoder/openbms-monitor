@@ -470,7 +470,8 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { read_session(&mut Ascii { c }, address, link.gen) } else { read_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen) })
     })??;
-    crate::profile::observe_board(state, &link, address, read.serial.as_deref());
+    // None: not read in this session (no claim about the board)
+    crate::profile::observe_board(state, &link, address, read.serial.as_deref().map_or(crate::bank::String2::NoAnswer, crate::bank::String2::Real));
     Ok(read)
 }
 
