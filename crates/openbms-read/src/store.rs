@@ -63,7 +63,9 @@ const Q_SNAPSHOT_PLACES: &str = "SELECT DISTINCT address FROM param_snapshots WH
 const Q_SHOWN_OF: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) ORDER BY at DESC, id DESC LIMIT 1";
 const Q_LIMITS_BLOCK: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
-  AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) AND length(block) <= ?5 ORDER BY at DESC, id DESC LIMIT 1000";
+  AND kind IN ('read', 'written') AND bms_serial = ?3 AND length(block) <= ?4 ORDER BY at DESC, id DESC LIMIT 1";
+/// A board's earlier serials (bounded like the boards).
+const Q_BOARD_ALIASES: &str = "SELECT DISTINCT serial FROM serial_alias WHERE board = ?1 LIMIT ?2";
 /// A parameter block is 169 bytes; a larger stored one is never decoded.
 const MAX_BLOCK: i64 = 1024;
 const Q_SHOWN_ANY: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
@@ -295,16 +297,23 @@ fn assignment_of(stored: &str) -> Option<(String, f64)> {
 
 /// The block `cell_limits` takes for a place: the newest read or written one of its current board (its String 2 or an
 /// alias), bounded in SQL.
-/// The newest whose serial names this board alone (an alias another board of the place also has names none).
+/// The newest whose serial names this board alone (an alias another board of the place also has names none): the
+/// board's serials are resolved first, then each one's newest block taken, so no number of ambiguous blocks hides it.
 pub fn limits_block(c: &Connection, inst: &str, board: &Board) -> Res<Option<Snap>> {
-    let mut st = c.prepare_cached(Q_LIMITS_BLOCK).or_fail()?;
-    let rows: Vec<Snap> = st.query_map(params![inst, board.address, board.bms_serial, board.id, MAX_BLOCK], snap_row).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
-    for s in rows {
-        if board_id_of(c, inst, board.address, s.bms_serial.as_deref())? == Some(board.id) {
-            return Ok(Some(s));
+    let mut serials: Vec<String> = vec![board.bms_serial.clone()];
+    let mut st = c.prepare_cached(Q_BOARD_ALIASES).or_fail()?;
+    serials.extend(st.query_map(params![board.id, MAX_BOARDS as i64], |r| r.get::<_, String>(0)).or_fail()?.collect::<rusqlite::Result<Vec<_>>>().or_fail()?);
+    let mut best: Option<Snap> = None;
+    for serial in serials {
+        if board_id_of(c, inst, board.address, Some(&serial))? != Some(board.id) {
+            continue;
+        }
+        let s = c.query_row(Q_LIMITS_BLOCK, params![inst, board.address, serial, MAX_BLOCK], snap_row).optional().or_fail()?;
+        if let Some(s) = s.filter(|s| best.as_ref().is_none_or(|b| (s.at, s.id) > (b.at, b.id))) {
+            best = Some(s);
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
 /// Groups (pack membership only, names dropped) and pairs, read leniently like `groups.ts` / `pairs.ts`.

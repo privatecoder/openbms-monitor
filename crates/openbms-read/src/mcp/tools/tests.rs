@@ -1133,6 +1133,23 @@ fn cell_limits_attribute_rows_and_blocks_to_the_current_board_only() {
     assert_eq!(v["packs"][0]["snapshot"], Value::Null, "only an ambiguous block: none");
 }
 
+/// The current board's block is found behind any number of newer ambiguous ones (no cut list) (review B).
+#[test]
+fn cell_limits_find_the_boards_block_behind_many_ambiguous_ones() {
+    let dir = crate::fixture::temp_dir("tools-cell-many");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES(10, 'inst-a', 1, 'OLDA', 1, 1, 0)", []).unwrap();
+    m.execute("INSERT INTO serial_alias(board, serial, at) VALUES(2, 'OLDA', 1)", []).unwrap();
+    let tx = m.unchecked_transaction().unwrap();
+    for k in 0..1_200i64 {
+        tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 1, 'OLDA', ?1, 'read', ?2)", params![base + 10_000 + k, crate::fixture::param_block(1, [0; 8])]).unwrap();
+    }
+    tx.commit().unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"]["t_ms"], json!(base + 3_000));
+}
+
 /// A row is the current board's from the start of its current stay (kept apart from reconfirmations): another board's
 /// readings before that board came back are not taken for it, a reconfirmed board keeps its older rows, and where the
 /// start is unknown and another board was ever at the place the row is unclear (review B).
