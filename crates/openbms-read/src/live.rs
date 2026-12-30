@@ -239,6 +239,8 @@ pub struct PairLive {
     /// the source's newest read time (ms) and when it arrived here
     pub clock: Option<(i64, Instant)>,
     pub last: Vec<crate::derive::pairs::Check>,
+    /// when `last` was computed, on the source's clock
+    pub last_at: Option<i64>,
 }
 
 /// An installation's groups (pack membership only, names never) and pairs, copied at the link's begin and on every
@@ -646,13 +648,39 @@ impl Generation {
         }
         // the check as the dashboard runs it on every new answer, with the last result as its hysteresis
         self.pairs.last = self.pair_checks(now);
+        self.pairs.last_at = self.window_now(now);
     }
 
-    /// The check over the answers in the window as of `now`, with the last result as its hysteresis.
+    /// The check over the answers in the window as of `now`, with the last result as its hysteresis stepped through
+    /// every change of the window since it was computed (an answer leaving it), as the dashboard re-checks whenever the
+    /// means change; on a copy, so a read never changes the cache.
     fn pair_checks(&self, now: Instant) -> Vec<crate::derive::pairs::Check> {
-        let means = self.pair_means(now);
+        use crate::derive::pairs;
+        let Some(wnow) = self.window_now(now) else { return vec![] };
+        let valid = self.valid_pairs();
         let soc = |a: u8| self.packs.get(&a).filter(|p| p.telemetry.fresh(now, p.interval)).and_then(|p| p.telemetry.value.as_ref()).map(|t| t.soc);
-        crate::derive::pairs::check_pairs(&self.valid_pairs(), |a| means.get(&a).map(|m| m.0), &self.pairs.last, soc, |a| means.get(&a).map(|m| m.1))
+        let mut steps: Vec<i64> = valid
+            .iter()
+            .flat_map(|(p, m)| [p, m])
+            .flat_map(|a| self.pairs.samples.get(a).into_iter().flatten())
+            .map(|x| x.t + pairs::WINDOW_MS + 1)
+            .filter(|e| self.pairs.last_at.is_some_and(|l| *e > l) && *e < wnow)
+            .collect();
+        steps.sort_unstable();
+        steps.dedup();
+        steps.push(wnow);
+        let mut last = self.pairs.last.clone();
+        for at in steps {
+            let means = self.pair_means_at(at);
+            last = pairs::check_pairs(&valid, |a| means.get(&a).map(|m| m.0), &last, soc, |a| means.get(&a).map(|m| m.1));
+        }
+        last
+    }
+
+    /// "Now" on the source's clock (`windowNow`): its newest read time plus the local time since it arrived.
+    fn window_now(&self, now: Instant) -> Option<i64> {
+        let (read, at) = self.pairs.clock?;
+        Some(read + i64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(i64::MAX / 2))
     }
 
     /// A pack whose answers no longer belong to this pair check (it left the polling set, its board changed): its
@@ -670,9 +698,12 @@ impl Generation {
     /// Per pack of a valid pair its mean current and output voltage over the pair's paired answers in the window, as of
     /// `now` on the source's clock (`windowNow`).
     fn pair_means(&self, now: Instant) -> BTreeMap<u8, (f64, f64, usize)> {
+        self.window_now(now).map_or_else(BTreeMap::new, |w| self.pair_means_at(w))
+    }
+
+    /// The same at `wnow` on the source's clock.
+    fn pair_means_at(&self, wnow: i64) -> BTreeMap<u8, (f64, f64, usize)> {
         use crate::derive::pairs;
-        let Some((read, at)) = self.pairs.clock else { return BTreeMap::new() };
-        let wnow = read + i64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(i64::MAX / 2);
         let none = vec![];
         let mut out = BTreeMap::new();
         for (p, m) in self.valid_pairs() {
@@ -1585,6 +1616,31 @@ pub(crate) mod tests {
         // the first answers left the window: three samples, and the figures are theirs
         let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(61_000));
         assert_eq!((s["pairs"][0]["samples"].clone(), s["pairs"][0]["total_a"].clone(), s["pairs"][0]["share_pct"].clone()), (json!(3), json!(-80.0), json!(100.0)));
+    }
+
+    /// The hysteresis steps where the window changes, also without an arrival or a read: the weak note set when an
+    /// answer left the window at 60 s is kept at 71 s (72.5 % < 75 %), whether something read at 61 s or not (review C).
+    #[test]
+    fn the_pair_hysteresis_steps_at_each_expiry() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2)] });
+        for (k, minus) in [40.0, 16.0, 29.0, 29.0, 29.0].into_iter().enumerate() {
+            let ms = k as i64 * 10_000;
+            for (a, i) in [(1u8, -40.0), (2, -minus)] {
+                let mut t = telemetry(i);
+                t.address = a;
+                let at = t0 + Duration::from_millis(ms as u64);
+                g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+                g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+            }
+        }
+        let p = Policy { enabled: true, ..Policy::default() };
+        assert_eq!(snapshot(&g, &p, t0 + Duration::from_millis(40_000))["pairs"][0]["weak"], Value::Null);
+        assert_eq!(snapshot(&g, &p, t0 + Duration::from_millis(61_000))["pairs"][0]["weak"], json!(2));
+        let s = snapshot(&g, &p, t0 + Duration::from_millis(71_000));
+        assert_eq!((s["pairs"][0]["share_pct"].clone(), s["pairs"][0]["weak"].clone()), (json!(72.5), json!(2)));
     }
 
     /// Under a restricted share the bank summary says nothing a hidden master's marker or slave count would give away:
