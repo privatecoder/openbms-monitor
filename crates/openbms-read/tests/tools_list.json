@@ -50,7 +50,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; what the recording does for it (target, retention) and the span it holds per pack and of the master.",
+      "description": "Places of one installation: boards (masked serials), cell type, the device assigned now, newest parameter snapshot, last firmware log; counts; what the recording does for it (target, retention) and the span it holds per pack and of the master.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -863,6 +863,42 @@
         "type": "object"
       },
       "name": "diagnosis_history",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "External devices (active balancers) of the installation in time: each settings revision (start, stop, trigger mV, configured current, condition) with its period, and per pack which device was assigned when (unassigned periods included). Neutral labels only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "device_history",
       "outputSchema": {
         "type": "object"
       }

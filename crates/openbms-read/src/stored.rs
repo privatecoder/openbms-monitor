@@ -133,6 +133,111 @@ pub fn diagnosis(v: &Value) -> Diagnosis {
     Diagnosis { offsets, zero_at: ms(&v["zeroAt"]), zero_refs: v["zeroRefs"].is_object().then(|| refs(&v["zeroRefs"])), snapshots }
 }
 
+// ---------------------------------------------------------------------------------------------
+// devices (`devices.ts` `parseDevices`)
+
+/// One settings revision of a device, effective from `from` until `to` (the next one, or the device's end).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DeviceRev {
+    pub device: usize,
+    pub from: i64,
+    pub to: Option<i64>,
+    pub start_mv: Option<f64>,
+    pub stop_mv: Option<f64>,
+    pub stop_cell_mv: Option<f64>,
+    pub trigger_mv: f64,
+    /// the configured current (shown in the app, no effect on the model)
+    pub max_a: Option<f64>,
+    /// "always" | "charging" | "not-discharging"
+    pub condition: &'static str,
+}
+
+/// One period of a pack's assignment: a device (its number) or none.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AssignPeriod {
+    pub pack: u8,
+    pub from: i64,
+    pub to: Option<i64>,
+    pub device: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DeviceHistory {
+    /// per device (numbered 1.. in the order of the stored definitions with an id, as `sanitize::devices`): its end
+    pub devices: Vec<Option<i64>>,
+    pub revisions: Vec<DeviceRev>,
+    pub assignments: Vec<AssignPeriod>,
+}
+
+const WHENS: &[&str] = &["always", "charging", "not-discharging"];
+
+/// Entries sorted by time; of several at the same time the one stored last counts (`devices.ts` `last`).
+fn in_time<T>(mut v: Vec<(i64, usize, T)>) -> Vec<(i64, T)> {
+    v.sort_by_key(|(from, i, _)| (*from, *i));
+    let mut out: Vec<(i64, T)> = vec![];
+    for (from, _, x) in v {
+        match out.last_mut() {
+            Some(last) if last.0 == from => *last = (from, x),
+            _ => out.push((from, x)),
+        }
+    }
+    out
+}
+
+/// The devices' revisions and assignments in time: a revision lasts until the next (or the device's deletion; one from
+/// after it never applied), an assignment until the next, and one of a deleted device ends with it (none after). Ids
+/// and names are dropped: a device is its number.
+pub fn devices(v: &Value) -> DeviceHistory {
+    let defs: Vec<&Value> = v["defs"].as_array().into_iter().flatten().filter(|d| d["id"].is_string()).collect();
+    let ids: Vec<&str> = defs.iter().filter_map(|d| d["id"].as_str()).collect();
+    let mut h = DeviceHistory { devices: defs.iter().map(|d| ms(&d["to"])).collect(), ..Default::default() };
+    for (n, d) in defs.iter().enumerate() {
+        let end = h.devices[n];
+        let revs = in_time(d["revs"].as_array().into_iter().flatten().enumerate().filter_map(|(i, r)| Some((ms(&r["from"])?, i, r))).collect());
+        let revs: Vec<(i64, &Value)> = revs.into_iter().filter(|(from, _)| end.is_none_or(|e| *from < e)).collect();
+        for (k, (from, r)) in revs.iter().enumerate() {
+            let next = revs.get(k + 1).map(|x| x.0).or(end);
+            h.revisions.push(DeviceRev {
+                device: n + 1,
+                from: *from,
+                to: next,
+                start_mv: num(&r["start_mv"]),
+                stop_mv: num(&r["stop_mv"]),
+                stop_cell_mv: num(&r["stop_cell_mv"]),
+                trigger_mv: num(&r["trigger_mv"]).unwrap_or(5.0),
+                max_a: num(&r["max_a"]),
+                condition: r["when"].as_str().and_then(|w| WHENS.iter().find(|x| **x == w).copied()).unwrap_or("always"),
+            });
+        }
+    }
+    let mut packs: Vec<(u8, &Value)> = v["assign"].as_object().into_iter().flatten().filter_map(|(k, l)| Some((address(k)?, l))).collect();
+    packs.sort_by_key(|p| p.0);
+    for (pack, list) in packs {
+        let list = in_time(list.as_array().into_iter().flatten().enumerate().filter_map(|(i, a)| Some((ms(&a["from"])?, i, a["device"].as_str()))).collect());
+        for (k, (from, dev)) in list.iter().enumerate() {
+            let next = list.get(k + 1).map(|x| x.0);
+            let n = dev.and_then(|d| ids.iter().position(|x| *x == d));
+            match n.and_then(|n| h.devices[n].map(|e| (n, e))) {
+                // the device ends inside this period: unassigned from its end on
+                Some((n, e)) if e > *from && next.is_none_or(|x| e < x) => {
+                    h.assignments.push(AssignPeriod { pack, from: *from, to: Some(e), device: Some(n + 1) });
+                    h.assignments.push(AssignPeriod { pack, from: e, to: next, device: None });
+                }
+                Some((_, e)) if e <= *from => h.assignments.push(AssignPeriod { pack, from: *from, to: next, device: None }),
+                _ => h.assignments.push(AssignPeriod { pack, from: *from, to: next, device: n.map(|n| n + 1) }),
+            }
+        }
+    }
+    h
+}
+
+impl DeviceHistory {
+    /// The device assigned to `pack` now (`assignedNow`: the last assignment, a device not deleted).
+    pub fn now(&self, pack: u8) -> Option<usize> {
+        self.assignments.iter().rfind(|a| a.pack == pack).and_then(|a| a.device).filter(|n| self.devices[n - 1].is_none())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

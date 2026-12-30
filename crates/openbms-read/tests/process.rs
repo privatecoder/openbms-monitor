@@ -277,6 +277,9 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert_eq!(fw["master"]["release"], "EMU1101-EXT Full 1.6.8");
     let dh = m.ok("diagnosis_history", json!({ "installation": "inst-a" }));
     assert_eq!((dh["zero"]["offsets"][0]["inner_mv"].as_i64(), dh["snapshots"][0]["rows"][0]["inner_mohm"].as_f64()), (Some(10), Some(2.5)));
+    let dev = m.ok("device_history", json!({ "installation": "inst-a" }));
+    assert_eq!((dev["devices"][0]["label"].as_str(), dev["assignments"][0]["device"].as_str()), (Some("Device 1"), Some("d1")));
+    assert_eq!(o["places"][1]["device"]["label"], "Device 1");
     let sessions = m.ok("recording_sessions", json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 7_200_000) }));
     assert_eq!((sessions["sessions"][0]["bus"].as_str(), sessions["sessions"][0]["source"].as_str()), (Some("unknown"), Some("unknown")), "no bus text, no file name");
     assert!(m.ok("system_rows", json!({ "installation": "inst-a", "from": t(base), "to": t(base + 600_000) }))["rows"].as_array().unwrap().len() > 10);

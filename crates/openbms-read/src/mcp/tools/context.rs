@@ -79,6 +79,54 @@ pub fn diagnosis_history(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out::of(json!({ "zero": zero, "snapshots": items, "cursor": next, "min_current_a": stored::MIN_CURRENT_A, "help_id": "topic.diagnosis" }), vec![inst.id]))
 }
 
+/// The device of number `n` as it leaves the process.
+pub fn device_ref(n: usize) -> Value {
+    json!(format!("d{n}"))
+}
+
+/// The devices' settings revisions and the packs' assignments in time (`devices.data`), paged over one list
+/// (revisions, then assignments) under the revision of the setting; the devices and their end on the first page.
+pub fn device_history(ctx: &Ctx, args: &Value) -> Res<Out> {
+    let id = str_arg(args, "installation")?;
+    let limit = opt_u64(args, "limit", 50, 100)? as usize;
+    let m = ctx.maint()?;
+    let inst = ctx.resolve(&m, id)?;
+    let resume = Cursor::resume(super::cursor_arg(args)?, "device_history", &inst.id, ctx.policy.scope_tag(), 0, 2..=2)?;
+    let text = crate::store::devices_text(&m.conn, &inst.id)?;
+    drop(m);
+    let rev = revision(text.as_deref());
+    if resume.as_ref().is_some_and(|c| c.key[1] != rev) {
+        return Err(Fail::new(Code::DataChanged, 145));
+    }
+    let h = text.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).map(|v| stored::devices(&v)).unwrap_or_default();
+    let devices: Vec<Value> = match resume {
+        None => h.devices.iter().enumerate().map(|(i, end)| json!({ "device": device_ref(i + 1), "label": crate::sanitize::device_label(i + 1), "deleted_t": out::t_opt(*end), "deleted_t_ms": end })).collect(),
+        Some(_) => vec![],
+    };
+    let entries = h.revisions.iter().map(|r| {
+        ("revision", json!({ "device": device_ref(r.device), "from_t": out::t(r.from), "from_t_ms": r.from, "to_t": out::t_opt(r.to), "to_t_ms": r.to,
+            "start_mv": out::mv_f(r.start_mv), "stop_mv": out::mv_f(r.stop_mv), "stop_cell_mv": out::mv_f(r.stop_cell_mv), "trigger_mv": out::mv_f(Some(r.trigger_mv)),
+            "max_a": out::f(r.max_a, 2), "condition": r.condition }))
+    }).chain(h.assignments.iter().map(|a| {
+        ("assignment", json!({ "pack": a.pack, "from_t": out::t(a.from), "from_t_ms": a.from, "to_t": out::t_opt(a.to), "to_t_ms": a.to, "device": a.device.map(device_ref) }))
+    }));
+    let start = resume.as_ref().map_or(0, |c| c.key[0].max(0) as usize);
+    let (mut revisions, mut assignments, mut next) = (vec![], vec![], None);
+    let mut budget = Budget::new(2048 + out::cost(&json!(devices)).0);
+    for (i, (kind, item)) in entries.enumerate().skip(start) {
+        ctx.deadline.check()?;
+        if i - start == limit || !budget.take(&item) {
+            if i == start {
+                return Err(Fail::new(Code::RangeTooLarge, 146));
+            }
+            next = Some(Cursor { tool: "device_history".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter: 0, key: vec![i as i64, rev], hwm: 0 }.encode());
+            break;
+        }
+        if kind == "revision" { revisions.push(item) } else { assignments.push(item) }
+    }
+    Ok(Out::of(json!({ "devices": devices, "revisions": revisions, "assignments": assignments, "cursor": next, "help_id": "topic.balancers" }), vec![inst.id]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +258,86 @@ mod tests {
         let v = diagnosis_history(&ctx(&dir), &json!({ "installation": "inst-a", "limit": 30 })).unwrap().value;
         assert_eq!(v["snapshots"].as_array().unwrap().len(), 30);
         crate::mcp::size::assert_fits("diagnosis_history", &v);
+    }
+
+    fn set_devices(m: &Connection, v: &Value) {
+        m.execute("UPDATE devices SET data = ?1 WHERE installation = 'inst-a'", [v.to_string()]).unwrap();
+    }
+
+    fn devices() -> Value {
+        json!({
+            "defs": [
+                { "id": "private-device-id", "name": "Private Device Name", "kind": "active-balancer", "profile": null, "to": null, "revs": [
+                    { "from": 100, "start_mv": 3400, "stop_cell_mv": 3380, "trigger_mv": 10, "stop_mv": 4, "when": "charging", "max_a": 4.5 },
+                    { "from": 300, "trigger_mv": 8, "when": "Private when" },
+                    // the same time as the one before: the later one counts (`last` in devices.ts)
+                    { "from": 300, "trigger_mv": 6, "when": "not-discharging" },
+                    { "from": 200, "trigger_mv": 9 } ] },
+                { "id": "private-gone", "name": "Private Device Two", "kind": "active-balancer", "to": 500, "revs": [ { "from": 150, "trigger_mv": 5 }, { "from": 600, "trigger_mv": 7 } ] },
+            ],
+            "assign": {
+                "1": [ { "from": 100, "device": "private-device-id" }, { "from": 400, "device": null }, { "from": 450, "device": "private-device-id" } ],
+                "2": [ { "from": 160, "device": "private-gone" } ],
+                "3": [ { "from": 170, "device": "unknown-id" } ],
+                "x": [ { "from": 1, "device": "private-device-id" } ],
+            },
+        })
+    }
+
+    #[test]
+    fn devices_have_revisions_in_time_and_assignments_with_their_gaps_and_no_names() {
+        let (dir, m) = fixture("ctx-devices");
+        set_devices(&m, &devices());
+        let v = device_history(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
+        let text = v.to_string();
+        assert!(!text.contains("Private") && !text.contains("private"), "{text}");
+        let devs: Vec<Value> = v["devices"].as_array().unwrap().iter().map(|d| json!([d["device"], d["label"], d["deleted_t_ms"]])).collect();
+        assert_eq!(devs, vec![json!(["d1", "Device 1", null]), json!(["d2", "Device 2", 500])]);
+        let revs: Vec<(String, i64, Value, i64)> = v["revisions"].as_array().unwrap().iter().map(|r| (r["device"].as_str().unwrap().into(), r["from_t_ms"].as_i64().unwrap(), r["to_t_ms"].clone(), r["trigger_mv"].as_i64().unwrap())).collect();
+        assert_eq!(revs, vec![
+            ("d1".into(), 100, json!(200), 10), ("d1".into(), 200, json!(300), 9), ("d1".into(), 300, Value::Null, 6),
+            // a deleted device's revisions end with it; one after its end never applied
+            ("d2".into(), 150, json!(500), 5),
+        ]);
+        let r0 = &v["revisions"][0];
+        assert_eq!((r0["start_mv"].as_i64(), r0["stop_cell_mv"].as_i64(), r0["stop_mv"].as_i64(), r0["max_a"].as_f64(), r0["condition"].as_str()), (Some(3400), Some(3380), Some(4), Some(4.5), Some("charging")));
+        assert_eq!((v["revisions"][1]["condition"].as_str(), v["revisions"][1]["max_a"].is_null()), (Some("always"), true));
+        let a: Vec<(i64, i64, Value, Value)> = v["assignments"].as_array().unwrap().iter().map(|x| (x["pack"].as_i64().unwrap(), x["from_t_ms"].as_i64().unwrap(), x["to_t_ms"].clone(), x["device"].clone())).collect();
+        assert_eq!(a, vec![
+            (1, 100, json!(400), json!("d1")), (1, 400, json!(450), Value::Null), (1, 450, Value::Null, json!("d1")),
+            // the deleted device's assignment ends with it, unassigned after
+            (2, 160, json!(500), json!("d2")), (2, 500, Value::Null, Value::Null),
+            (3, 170, Value::Null, Value::Null),
+        ]);
+        assert_eq!(v["help_id"], "topic.balancers");
+        // the overview names the device assigned now
+        let o = super::super::inst::installation_overview(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
+        let dev: Vec<(u64, Value)> = o["places"].as_array().unwrap().iter().map(|p| (p["address"].as_u64().unwrap(), p["device"].clone())).collect();
+        assert_eq!(dev[1], (1, json!({ "device": "d1", "label": "Device 1" })));
+        assert_eq!(dev[2], (2, Value::Null), "a deleted device is no device now");
+    }
+
+    #[test]
+    fn device_pages_end_when_the_setting_changes() {
+        let (dir, m) = fixture("ctx-devices-pages");
+        set_devices(&m, &devices());
+        let c = ctx(&dir);
+        let mut args = json!({ "installation": "inst-a", "limit": 2 });
+        let (mut n, mut pages) = (0, 0);
+        loop {
+            let v = device_history(&c, &args).unwrap().value;
+            n += v["revisions"].as_array().unwrap().len() + v["assignments"].as_array().unwrap().len();
+            pages += 1;
+            match v["cursor"].as_str() {
+                Some(cur) => args["cursor"] = json!(cur),
+                None => break,
+            }
+        }
+        assert_eq!((n, pages), (10, 5));
+        let first = device_history(&c, &json!({ "installation": "inst-a", "limit": 2 })).unwrap().value;
+        let mut d = devices();
+        d["defs"][0]["revs"].as_array_mut().unwrap().push(json!({ "from": 900, "trigger_mv": 3 }));
+        set_devices(&m, &d);
+        assert_eq!(device_history(&c, &json!({ "installation": "inst-a", "limit": 2, "cursor": first["cursor"] })).err().unwrap().code, Code::DataChanged);
     }
 }

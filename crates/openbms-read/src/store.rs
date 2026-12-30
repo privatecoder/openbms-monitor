@@ -211,11 +211,16 @@ pub fn layout(c: &Connection, inst: &str) -> Res<(Vec<Vec<u8>>, Vec<Pair>)> {
 
 /// The stored devices setting (JSON; its names and ids are replaced before anything is returned).
 pub fn devices(c: &Connection, inst: &str) -> Res<serde_json::Value> {
+    Ok(devices_text(c, inst)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+}
+
+/// The devices setting's text (bounded), for its strict parser and the revision of a cursor over it.
+pub fn devices_text(c: &Connection, inst: &str) -> Res<Option<String>> {
     let row: Option<(bool, Option<String>)> = c.query_row(Q_DEVICES, params![inst, MAX_DEVICES], |r| Ok((r.get(0)?, r.get(1)?))).optional().or_fail()?;
     match row {
         Some((false, _)) => Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 88)),
-        Some((true, t)) => Ok(t.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()),
-        None => Ok(serde_json::Value::Null),
+        Some((true, t)) => Ok(t),
+        None => Ok(None),
     }
 }
 

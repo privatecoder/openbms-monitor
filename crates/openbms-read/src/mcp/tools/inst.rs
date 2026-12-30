@@ -146,8 +146,10 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
         let types = store::cell_types(&m.conn, &inst.id)?;
+        let devices = crate::stored::devices(&store::devices(&m.conn, &inst.id)?);
         let latest: Vec<store::Snap> = store::latest_per_place(&m.conn, &inst.id, &boards)?.into_iter().map(|x| x.0).collect();
-        let mut addresses: BTreeSet<u8> = boards.iter().map(|b| b.address).chain(types.iter().map(|t| t.0)).chain(latest.iter().map(|s| s.address)).collect();
+        let mut addresses: BTreeSet<u8> =
+            boards.iter().map(|b| b.address).chain(types.iter().map(|t| t.0)).chain(latest.iter().map(|s| s.address)).chain(devices.assignments.iter().map(|a| a.pack)).collect();
         let c = store::counts(&m.conn, &inst.id)?;
         let mut places = vec![];
         let mut budget = Budget::new(1024);
@@ -165,7 +167,8 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
                 json!({ "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS), "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS), "t": out::t(l.at) })
             });
             let cell_type = types.iter().find(|t| t.0 == a).map(|t| cells::type_label(&t.1, &bundled, &user));
-            let place = json!({ "address": a, "boards": bs, "cell_type": cell_type, "newest_parameter_snapshot": snap, "last_firmware_log": log });
+            let device = devices.now(a).map(|n| json!({ "device": super::context::device_ref(n), "label": sanitize::device_label(n) }));
+            let place = json!({ "address": a, "boards": bs, "cell_type": cell_type, "device": device, "newest_parameter_snapshot": snap, "last_firmware_log": log });
             if !budget.take(&place) {
                 return Err(Fail::new(Code::RangeTooLarge, 84));
             }
