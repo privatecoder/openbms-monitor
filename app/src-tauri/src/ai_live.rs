@@ -679,6 +679,21 @@ impl Cache {
         }
     }
 
+    /// The link and its installation now, for a producer that reads the store for it.
+    pub fn link_installation(&self) -> (u64, Option<String>) {
+        self.gen.read().map(|g| (g.link, g.installation.clone())).unwrap_or_default()
+    }
+
+    /// The open bootloader records of link `link`'s installation `inst`, as the store gives them now (read under the
+    /// store lock, so a later refresh never lands before an earlier one).
+    pub fn pending(&self, link: u64, inst: &str, list: Vec<openbms_read::live::PendingLive>) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link && g.installation.as_deref() == Some(inst) {
+                g.pending = Some((inst.to_string(), list));
+            }
+        }
+    }
+
     /// The store kept the observation `seq` of that slot: acknowledged only when it is still the one in the cache.
     pub fn stored(&self, link: u64, address: u8, slot: Slot, seq: u64) {
         let Ok(mut g) = self.gen.write() else { return };
@@ -1781,6 +1796,33 @@ mod tests {
 
     /// Under a restricted scope only addresses the bank verdict covers are shown, and none whose board changed until a
     /// serial read binds the new one; the same rule applies to a received snapshot narrowed before publication.
+    /// The open bootloader records are this link's installation's only: a refresh for another link or installation is
+    /// dropped, a later one replaces the list (a clear removes it), and a hidden link shows nothing of them.
+    #[test]
+    fn the_open_bootloader_records_are_shown_for_their_own_link_and_installation() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let (_, rev) = c.packs_of(1).unwrap();
+        c.set_bank(1, rev, Bank::Confirmed);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let snap = |c: &Cache, p: &Policy| openbms_read::live::snapshot(&c.copy(), p, Instant::now());
+        assert!(snap(&c, &all)["pending_bootloader"].is_null(), "unknown until the store gave them");
+        let rec = |a: u8| openbms_read::live::PendingLive { address: a, release: "16.06.13", since: 5 };
+        c.pending(2, "a", vec![rec(3)]);
+        c.pending(1, "b", vec![rec(3)]);
+        assert!(snap(&c, &all)["pending_bootloader"].is_null(), "another link's or installation's");
+        c.pending(1, "a", vec![rec(3), rec(4)]);
+        let addresses = |v: &serde_json::Value| v["pending_bootloader"].as_array().unwrap().iter().map(|p| p["address"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(addresses(&snap(&c, &all)), vec![3, 4]);
+        assert_eq!(snap(&c, &all)["pending_bootloader"][0]["release"], "16.06.13");
+        c.pending(1, "a", vec![rec(4)]);
+        assert_eq!(addresses(&snap(&c, &all)), vec![4], "a cleared record is gone");
+        let other = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["b".into()].into() }, ..Policy::default() };
+        assert!(snap(&c, &other).get("pending_bootloader").is_none(), "a hidden link says nothing");
+        c.begin(2, Some("a".into()), Some(1));
+        assert!(snap(&c, &all)["pending_bootloader"].is_null(), "a new link starts unknown");
+    }
+
     #[test]
     fn restricted_scope_shows_firmware_only_of_covered_addresses() {
         let c = Cache::default();

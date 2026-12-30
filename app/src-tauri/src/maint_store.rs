@@ -1144,6 +1144,26 @@ impl Store {
         rows.map_err(e)
     }
 
+    /// The open bootloader records an installation owns (step 16) that apply to it, the newest per address: none with
+    /// another board's String 2 than a board (or alias) of this installation at that address (as the MCP reader's
+    /// `Q_PENDING`). Never an endpoint.
+    pub fn owned_pending(&self, inst: &str) -> Result<Vec<openbms_read::live::PendingLive>, String> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT pack, release, since FROM (
+                   SELECT pack, release, since, ROW_NUMBER() OVER (PARTITION BY pack ORDER BY id DESC) AS newest FROM bootloader_pending p
+                   WHERE installation = ?1 AND cleared IS NULL AND pack BETWEEN 0 AND 15 AND (how IS NULL OR how IN ('flashed', 'preflight', 'answered', 'confirmed'))
+                     AND (bms_serial IS NULL
+                       OR EXISTS (SELECT 1 FROM boards b WHERE b.installation = ?1 AND b.address = p.pack AND b.bms_serial = p.bms_serial)
+                       OR EXISTS (SELECT 1 FROM serial_alias s JOIN boards b ON b.id = s.board WHERE b.installation = ?1 AND b.address = p.pack AND s.serial = p.bms_serial)))
+                 WHERE newest = 1 ORDER BY pack LIMIT 16",
+            )
+            .map_err(e)?;
+        let rows = stmt.query_map([inst], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).map_err(e)?.collect::<rusqlite::Result<Vec<_>>>().map_err(e)?;
+        Ok(rows.into_iter().map(|(address, release, since)| openbms_read::live::PendingLive { address, release: openbms_read::catalog::release(Some(&release)), since }).collect())
+    }
+
     pub fn pending_on(&self, endpoint: &str) -> Result<Vec<Pending>, String> {
         self.pending_where("AND endpoint = ?1", Some(endpoint))
     }
@@ -2735,6 +2755,27 @@ mod tests {
         assert!(err.is_some(), "the outcome's error is told apart");
         let result: Option<String> = s.db.query_row("SELECT result FROM logs WHERE id = ?1", [log], |r| r.get(0)).unwrap();
         assert_eq!(result.as_deref(), Some("ok"));
+    }
+
+    /// What the live state lists: the installation's own open records that apply, the newest per address; never an
+    /// unowned (bench, recovery, legacy) one, one of another board, or a cleared one.
+    #[test]
+    fn the_owned_pending_records_are_the_installations_applicable_ones() {
+        let s = Store::open(&temp("owned-pending")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let b = s.create_installation("B", None, vec![]).unwrap();
+        let set = |v: &str| SerialValue::Set { value: v.into(), truncated: false };
+        s.board_seen(&a.id, 3, &set("SYN-3"), &SerialValue::NoAnswer, 1).unwrap();
+        s.add_pending_with("serial:/dev/p", 3, "16.06.12", Some("SYN-3"), Some(&a.id), 2, |_| Ok(())).unwrap();
+        let newest = s.add_pending_with("serial:/dev/p", 3, "16.06.13", None, Some(&a.id), 3, |_| Ok(())).unwrap();
+        s.add_pending_with("serial:/dev/p", 4, "16.06.13", Some("SYN-OTHER"), Some(&a.id), 2, |_| Ok(())).unwrap();
+        s.add_pending_with("serial:/dev/p", 5, "16.06.13", None, Some(&b.id), 2, |_| Ok(())).unwrap();
+        s.add_pending_with("serial:/dev/p", 6, "16.06.13", None, None, 2, |_| Ok(())).unwrap();
+        s.add_pending("serial:/dev/p", crate::maint::RECOVERY_PACK, "new", None, 2).unwrap();
+        let list = s.owned_pending(&a.id).unwrap();
+        assert_eq!(list.iter().map(|p| (p.address, p.release, p.since)).collect::<Vec<_>>(), vec![(3, "16.06.13", 3)]);
+        s.clear_pending(newest, "confirmed", 4).unwrap();
+        assert_eq!(s.owned_pending(&a.id).unwrap().iter().map(|p| p.since).collect::<Vec<_>>(), vec![2], "the older open one of that board");
     }
 
     #[test]

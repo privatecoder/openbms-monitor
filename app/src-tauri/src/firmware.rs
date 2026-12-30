@@ -1139,6 +1139,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         let pending = s.add_pending_with(&key, address, &info.release, target.as_deref(), installation.as_deref(), now, |s| s.replace_image_evidence(&places, None, now).map(|_| ()))?;
         Ok((pending, places))
     }).map_err(to_text)?;
+    maint::live_pending(&state);
     maint::event(&state, installation.as_deref(), &format!("flash start address={address} release={} custom={} bank={bank} marker={} places={} log={}", info.release, info.custom, marker.unwrap_or("-"), places.len(), log_path.display()));
     let patch_image = known::patch_image(&info.sha256);
     // the bit-3 direction of the image flashed (None: no patch functions)
@@ -1252,6 +1253,8 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             Err(_) => FirmwareDone { attempt, ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending, log_error: None, comparison: None, recovered_at: None, recovery: false, mismatch: None, identity, evidence },
         };
         let state = app.state::<AppState>();
+        // the records changed (cleared, or kept open): the live list follows
+        maint::live_pending(&state);
         maint::event(&state, installation.as_deref(), &format!("flash done address={address} ok={} stage={:?} error={:?} log_error={:?} compare={} mismatch={:?} evidence={:?}", done.ok, done.stage, done.error, done.log_error, done.comparison.as_ref().map_or("-", |c| c.verdict), done.mismatch, done.evidence));
         // the series' decision first, so the outcome can name a stop; the flash slot is still held, nothing starts meanwhile
         let step = in_series.as_ref().map(|(run, info)| {
@@ -1334,6 +1337,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
     // written before anything is sent, so a crash or a break after W F E leaves it: every normal flash is refused until
     // it is settled (a recovery itself is not)
     let record = maint::with_store(&state, |s| s.add_pending(&key, maint::RECOVERY_PACK, &info.release, None, crate::history::now_ms())).map_err(to_text)?;
+    maint::live_pending(&state);
     maint::event(&state, None, &format!("recovery start release={} custom={} log={}", info.release, info.custom, log_path.display()));
     let store = state.maint.clone();
     let attempt = next_attempt();
@@ -1390,6 +1394,7 @@ pub async fn firmware_recovery_start(app: AppHandle, state: State<'_, AppState>,
             Err(_) => FirmwareDone { attempt, ok: false, error: Some(l.pick("Interner Fehler", "internal error").into()), stage: last.map(stage_name), written: written(last), before: None, after: None, log, pending: kept, log_error: None, comparison: None, recovered_at: None, recovery: true, mismatch: None, identity, evidence },
         };
         let state = app.state::<AppState>();
+        maint::live_pending(&state);
         maint::event(&state, None, &format!("recovery done ok={} found={:?} stage={:?} error={:?} mismatch={:?} evidence={:?}", done.ok, done.recovered_at, done.stage, done.error, done.mismatch, done.evidence));
         if let Some(id) = log_id {
             let _ = maint::with_store_arc(&store, |s| s.set_log_result(id, log_result(&done, &info)));

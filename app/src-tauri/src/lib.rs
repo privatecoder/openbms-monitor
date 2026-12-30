@@ -590,6 +590,8 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     let gen = link_now(&state).gen;
     let pending = (!can && installation.is_some()).then(|| bank::PendingLink { key: key.clone(), control });
     bank::begin(&state, gen, !can, pending);
+    // the open bootloader records of this installation, from the link's begin on
+    maint::live_pending(&state);
     bank::set_profile(&state, gen, found.clone());
     // the master's profile was read while this connection was set up, before anything else happened on its link
     if can {

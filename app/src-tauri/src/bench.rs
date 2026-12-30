@@ -84,7 +84,9 @@ pub async fn bench_scan(app: AppHandle, state: State<'_, AppState>, port: String
         let addresses: Vec<u8> = packs.iter().map(|p| p.address).collect();
         let pending = maint::with_store(&state, |s| s.pending_on(&key))?;
         let answered = maint::answered_with_serial(&pending, &addresses, &mut link);
-        maint::with_store(&state, |s| s.clear_answered(&key, &answered, crate::history::now_ms()))?;
+        let cleared = maint::with_store(&state, |s| s.clear_answered(&key, &answered, crate::history::now_ms()));
+        maint::live_pending(&state);
+        cleared?;
     }
     let cancelled = state.scan_cancel.swap(false, Ordering::SeqCst);
     Ok(BenchScan { traffic: 0, packs, cancelled })

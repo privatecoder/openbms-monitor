@@ -123,6 +123,7 @@ pub fn worst_generation(now: Instant) -> Generation {
     g.master.marker = Some(Obs::new(crate::live::MarkerFacts { marker: Some("foreign"), slaves: Some(255), polling: Some("unverified") }, t0, ObsSource::MarkerSet, now, i64::MAX / 4));
     g.system.attempt(now, Some(worst_system()));
     // the recorder of this link and installation with a full target
+    g.pending = Some(("inst-worst-case-0000000000000000".into(), (0..16).map(|address| crate::live::PendingLive { address, release: "EMU1101-EXT Full 1.6.8", since: 1_700_000_000_000 }).collect()));
     g.recording = Some(crate::live::Recording {
         enabled: true, active: false, held: true, held_reason: Some("foreign"), link: Some(1), site: g.installation.clone(), packs: Some((0..16).collect()), system: true,
         interval_s: 300, first_row: Some(i64::MAX / 4), last_row: Some(i64::MAX / 4), saved_packs: (0..16).collect(), saved_system: true,
@@ -189,6 +190,7 @@ fn the_worst_live_snapshot_fits_the_result_and_the_transport() {
     let v = crate::live::snapshot(&g, &policy, now);
     assert_eq!((v["packs"].as_array().unwrap().len(), v["firmware"].as_array().unwrap().len()), (16, 16));
     assert!(v["recording"].is_object());
+    assert_eq!(v["pending_bootloader"].as_array().map(Vec::len), Some(16));
     assert!(v["master"].is_object() && v["firmware"][0]["diagnostics"]["access"] == "stale");
     let (bytes, _) = assert_fits("live_state", &v);
     assert!(bytes <= crate::live::MAX_RESPONSE);

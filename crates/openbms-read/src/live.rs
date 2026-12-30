@@ -214,6 +214,28 @@ pub struct Generation {
     pub oem_aliases: BTreeMap<(u8, u64), u64>,
     /// the master's profile and marker as this link read them (address 0 only)
     pub master: MasterLive,
+    /// the open bootloader records of this link's installation as the store last gave them (installation, records);
+    /// shown only for that installation
+    pub pending: Option<(String, Vec<PendingLive>)>,
+}
+
+/// A pack of this link's installation that may hang in its bootloader: a record an installation-bound flash wrote
+/// (step 16), still open and applicable to a board of this installation there; its release from the catalog only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingLive {
+    pub address: u8,
+    pub release: &'static str,
+    pub since: i64,
+}
+
+/// The open bootloader records of this link's installation; null until the store gave them for it.
+fn pending(g: &Generation) -> Value {
+    match &g.pending {
+        Some((inst, list)) if g.installation.as_ref() == Some(inst) => {
+            json!(list.iter().map(|p| json!({ "address": p.address, "release": p.release, "since_t": out::t(p.since), "since_t_ms": p.since })).collect::<Vec<_>>())
+        }
+        _ => Value::Null,
+    }
 }
 
 /// What this link read of the master (address 0): its profile (identity kind, release gates) and its marker, each with
@@ -299,7 +321,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None }
     }
 }
 
@@ -732,6 +754,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["master"] = master(g, now);
     narrow(&mut head, policy);
     head["recording"] = recording(g);
+    head["pending_bootloader"] = pending(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
         Some(s) => {
