@@ -600,6 +600,55 @@ fn a_snapshot_names_the_patch_it_was_read_under() {
     assert_eq!((cmp["snapshot"]["read_under"]["source"].as_str(), cmp["compare_to"]["read_under"]["source"].as_str()), (Some("master"), Some("flash")));
 }
 
+/// Overlapping intervals of one key count once in the duration, each in the count; an open one runs to the end of the
+/// range; pages go by pack and keep their filters.
+#[test]
+fn the_events_summary_unites_overlapping_intervals_per_pack_and_key() {
+    let dir = crate::fixture::temp_dir("tools-ev-summary");
+    let base = crate::fixture::rich(&dir, POLICY);
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute_batch("DELETE FROM events;").unwrap();
+        for (pack, key, sev, start, end) in [
+            (0, "alarm.ev1.b1", "warning", base, Some(base + 600_000)),
+            (0, "alarm.ev1.b1", "warning", base + 300_000, Some(base + 900_000)),
+            // begins before the range: only its part inside counts
+            (0, "alarm.ev1.b1", "warning", base - 600_000, Some(base + 60_000)),
+            (0, "alarm.ev1.b2", "protection", base + 1_000_000, None),
+            (1, "alarm.ev1.b1", "warning", base + 100_000, Some(base + 200_000)),
+            (1, "Private event key", "Private severity", base, Some(base + 1000)),
+        ] {
+            h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES(1, ?1, ?2, ?3, ?4, ?5)", params![pack, key, sev, start, end]).unwrap();
+        }
+    }
+    let c = ctx(&dir, 10);
+    let to = base + 3_600_000;
+    let args = json!({ "installation": "inst-a", "from": t(base), "to": t(to) });
+    let v = rec::events_summary(&c, &args).unwrap().value;
+    let p0 = &v["packs"][0];
+    assert_eq!(p0["pack"], 0);
+    let b1 = p0["keys"].as_array().unwrap().iter().find(|k| k["key"] == "alarm.ev1.b1").unwrap();
+    assert_eq!((b1["count"].as_u64(), b1["duration_s"].as_i64(), b1["open_at_end"].as_bool()), (Some(3), Some(900), Some(false)), "the union, clipped to the range");
+    let b2 = p0["keys"].as_array().unwrap().iter().find(|k| k["key"] == "alarm.ev1.b2").unwrap();
+    assert_eq!((b2["count"].as_u64(), b2["duration_s"].as_i64(), b2["open_at_end"].as_bool(), b2["severity"].as_str()), (Some(1), Some((to - base - 1_000_000) / 1000), Some(true), Some("protection")));
+    assert!(b2["help_id"].is_string());
+    let unknown = v["packs"][1]["keys"].as_array().unwrap().iter().find(|k| k["key"] == "unknown").unwrap();
+    assert_eq!((unknown["severity"].as_str(), unknown["help_id"].is_null()), (Some("unknown"), true));
+    assert!(!v.to_string().contains("Private"));
+    // by severity, a page per pack, the filters bound to the cursor
+    let mut a = json!({ "installation": "inst-a", "from": t(base), "to": t(to), "severity": "warning", "limit": 1 });
+    let p1 = rec::events_summary(&c, &a).unwrap().value;
+    assert_eq!((p1["packs"].as_array().unwrap().len(), p1["packs"][0]["keys"].as_array().unwrap().len()), (1, 1));
+    a["cursor"] = p1["cursor"].clone();
+    let p2 = rec::events_summary(&c, &a).unwrap().value;
+    assert_eq!((p2["packs"][0]["pack"].as_u64(), p2["cursor"].is_null()), (Some(1), true));
+    a["severity"] = json!("fault");
+    assert_eq!(rec::events_summary(&c, &a).err().unwrap().code, Code::InvalidArgument);
+    // at most 31 days
+    let long = json!({ "installation": "inst-a", "from": t(base - 32 * 86_400_000), "to": t(base) });
+    assert_eq!(rec::events_summary(&c, &long).err().unwrap().field, Some("to"));
+}
+
 pub(crate) mod firmware_state {
     use super::*;
     use crate::mcp::tools::firmware;

@@ -536,6 +536,80 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "Alarms and states summed per pack and key over at most 31 days: how many intervals, their united duration within the range (overlaps count once), whether one is still open at its end.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "lang": {
+            "default": "en",
+            "enum": [
+              "en",
+              "de"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 16,
+            "description": "Packs per page",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "packs": {
+            "description": "Pack addresses (default: every recorded pack)",
+            "items": {
+              "maximum": 15,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "warning",
+              "protection",
+              "fault"
+            ],
+            "type": "string"
+          },
+          "to": {
+            "description": "End, RFC 3339 (at most 31 days after from)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "events_summary",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Per pack and local day: cell spread and rest spread percentiles, cycles, warmest cell, balancing; per pair the current share; cycle rate of the whole period. Default: the last 30 days.",
       "inputSchema": {
         "additionalProperties": false,

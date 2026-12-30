@@ -241,6 +241,8 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert_eq!(ev["events"][1]["severity"], "unknown");
     assert!(ev["events"][0]["title"].is_string());
 
+    let es = m.ok("events_summary", range.clone());
+    assert_eq!((es["packs"][0]["keys"][0]["key"].as_str(), es["packs"][1]["keys"][0]["key"].as_str()), (Some("alarm.ev1.b0"), Some("unknown")));
     let h = m.ok("health_report", json!({ "installation": "inst-a" }));
     assert_eq!(h["pairs_from"], "stored");
     assert!(!h["packs"].as_array().unwrap().is_empty());
