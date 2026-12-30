@@ -1155,6 +1155,26 @@ fn cell_limits_take_the_users_override_of_a_bundled_model() {
     band["charge_derating"] = json!({ "basis": "C", "points": [{ "temp_min_c": 40, "temp_max_c": 10, "value": 0.5 }] });
     user(json!([band]));
     assert_eq!(discharge(), json!(280.0));
+    // the app's schema refuses the whole file: a missing required field, or a valid override beside a broken entry
+    let mut missing = bundled.clone();
+    missing.as_object_mut().unwrap().remove("manufacturer");
+    user(json!([missing]));
+    assert_eq!(discharge(), json!(280.0), "a required field missing");
+    let mut sibling = bundled.clone();
+    sibling["id"] = json!("own-model");
+    sibling["capacity"]["nominal_ah"] = json!("100");
+    user(json!([bundled, sibling]));
+    assert_eq!(discharge(), json!(280.0), "a broken sibling refuses the override too");
+    let private = crate::cells::user(crate::db::DataRoot::at(&crate::fixture::temp_dir("tools-cell-override-private")).as_ref());
+    assert!(private.is_empty());
+    let mut own = bundled.clone();
+    own["id"] = json!("user-private-model");
+    user(json!([bundled, own, sibling]));
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][1]["cell_type"], "unknown", "the label from the same refused file: no user model");
+    user(json!([bundled, own]));
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][1]["cell_type"], "User model 2");
     user(json!([]));
     assert_eq!(discharge(), json!(280.0), "removed: the bundled one again");
 }

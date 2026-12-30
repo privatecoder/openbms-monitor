@@ -308,7 +308,11 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
     drop(h);
 
     std::fs::write(dir.join("mqtt.json"), "{\"inst-a\":{\"password\":\"dummy-secret-pw\"}}").unwrap();
-    std::fs::write(dir.join("cells.user.json"), "[{\"id\":\"user-private-model\",\"manufacturer\":\"Private Maker\",\"capacity\":{\"nominal_ah\":100},\"notes\":\"Private note\"}]").unwrap();
+    // a model the app would load (its schema), private text in every text field
+    let user = serde_json::json!([{ "schema_version": 1, "id": "user-private-model", "entry_version": 1, "updated": "2026-01-01", "manufacturer": "Private Maker",
+        "model": "Private Maker model", "chemistry": "LFP", "datasheet": { "title": "Private note title", "source_type": "manufacturer_pdf", "url": "https://example.com/private-note.pdf" },
+        "capacity": { "nominal_ah": 100 }, "notes": "Private note" }]);
+    std::fs::write(dir.join("cells.user.json"), user.to_string()).unwrap();
     std::fs::write(dir.join("ai-access.json"), policy).unwrap();
     base
 }

@@ -15,27 +15,15 @@ pub fn bundled_ids() -> Vec<String> {
     bundled().iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect()
 }
 
-/// The user's models in file order (their position gives `User model <n>`).
+/// The user's models in file order (their position gives `User model <n>`), as the app's database takes them
+/// (`cells/store.ts`): the whole file only when the app would load it (`cells_schema::db_ok`, its `dbErrors`), otherwise
+/// none, as the app then works with the bundled models alone. One read serves models and labels alike.
 pub fn user(root: Option<&DataRoot>) -> Vec<Value> {
-    root.and_then(|r| r.read_small(crate::schema::USER_CELLS_FILE, MAX_USER_BYTES))
-        .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
-        .unwrap_or_default()
-}
-
-/// The user's models as the app's database takes them (`cells/store.ts`): the whole file only when it passes the app's
-/// checks the reader can make (a list of entries with a string id, no id twice, no derating band whose start lies above
-/// its end); otherwise none, as the app then works with the bundled models alone. The full JSON Schema is not evaluated
-/// here; only numbers are ever read from an entry.
-pub fn user_valid(root: Option<&DataRoot>) -> Vec<Value> {
-    let list = user(root);
-    let mut ids = std::collections::BTreeSet::new();
-    let band_ok = |p: &Value, lo: &str, hi: &str| !matches!((p[lo].as_f64(), p[hi].as_f64()), (Some(a), Some(b)) if a > b);
-    let ok = list.iter().all(|c| {
-        c.is_object()
-            && c["id"].as_str().is_some_and(|id| ids.insert(id.to_string()))
-            && c["charge_derating"]["points"].as_array().is_none_or(|ps| ps.iter().all(|p| band_ok(p, "temp_min_c", "temp_max_c") && band_ok(p, "soc_min_pct", "soc_max_pct")))
-    });
-    if ok { list } else { vec![] }
+    let Some(v) = root.and_then(|r| r.read_small(crate::schema::USER_CELLS_FILE, MAX_USER_BYTES)).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return vec![] };
+    if !crate::cells_schema::db_ok(&v) {
+        return vec![];
+    }
+    v.as_array().cloned().unwrap_or_default()
 }
 
 /// A place's stored cell type as shown: the bundled id, `User model <n>`, or `unknown`.

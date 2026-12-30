@@ -19,6 +19,7 @@ import type { Cell } from "./cells/types";
 import { allowedChargeRate, effectiveChargeRange } from "./cells/rules";
 import { allowedChargeA, allowedDischargeA, standardChargeA } from "./cells/packCheck";
 import { paramFindings, paramLimits } from "./cells/paramCheck";
+import { dbErrors } from "./cells/validate";
 
 // The MCP server's Rust mirrors of UI rules (crates/openbms-read/src/derive/vectors.rs): the TS originals over the same
 // inputs give the same results, so neither side can change alone.
@@ -149,6 +150,12 @@ describe("the MCP server's mirrors match the UI's rules", () => {
     const R = (VECTORS as unknown as { pack_rows: { report: HealthReport; out: PackRow[] }[] }).pack_rows;
     expect(R.length).toBe(8);
     for (const c of R) expect(packRows(c.report), JSON.stringify(c.report.packs.map((p) => p.pack))).toEqual(c.out);
+  });
+
+  it("takes a user cell file exactly when dbErrors finds nothing", () => {
+    const U = (VECTORS as unknown as { user_cells: { name: string; file: unknown; ok: boolean }[] }).user_cells;
+    expect(U.length).toBeGreaterThan(20);
+    for (const c of U) expect(dbErrors(c.file).length === 0, `${c.name}: ${dbErrors(c.file).join("; ")}`).toBe(c.ok);
   });
 
   it("says why a pack is not full like whyNotFull", () => {

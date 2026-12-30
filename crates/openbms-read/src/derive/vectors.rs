@@ -465,6 +465,74 @@ fn pack_row_cases() -> Value {
         .collect::<Vec<_>>())
 }
 
+/// User cell files the app takes or refuses (`cells/validate.ts` `dbErrors`), each a change of one valid entry: every
+/// keyword of the schema once on each side (required, type, a string number, enum, const, integer, minimum, exclusive
+/// minimum, maximum, minItems, pattern, both formats, additional properties, oneOf, not), then duplicate ids and the
+/// band order.
+fn user_cell_cases() -> Value {
+    let base = json!({ "schema_version": 1, "id": "own-model", "entry_version": 1, "updated": "2026-02-28", "manufacturer": "Maker", "model": "M1", "chemistry": "LFP",
+        "datasheet": { "title": "Sheet", "source_type": "manufacturer_pdf", "url": "https://example.com/sheet.pdf", "sha256": "0".repeat(64) },
+        "capacity": { "nominal_ah": 100, "test_condition": { "rate": { "value": 0.5, "basis": "C" }, "temperature_c": 25 } },
+        "voltage": { "nominal_v": 3.2, "charge_cutoff_v": 3.65 }, "current": { "max_continuous_charge_a": 50, "standard_charge": { "value": 0.5, "basis": "C" } },
+        "temperature": { "charge_min_c": 0, "charge_max_c": 55 },
+        "charge_derating": { "basis": "C", "points": [{ "temp_c": 25, "value": 1 }, { "temp_min_c": 0, "temp_max_c": 10, "soc_min_pct": 0, "soc_max_pct": 90, "value": 0.2 }] },
+        "provenance": { "capacity.nominal_ah": { "verified": true, "page": 2, "source": "https://example.com/other.pdf" } }, "notes": "n" });
+    let with = |f: &dyn Fn(&mut Value)| {
+        let mut c = base.clone();
+        f(&mut c);
+        json!([c])
+    };
+    let mut cases: Vec<(&str, Value)> = vec![
+        ("valid", json!([base.clone()])),
+        ("empty list", json!([])),
+        ("not a list", json!({ "id": "x" })),
+        ("bundled database", json!(crate::cells::bundled())),
+        ("missing manufacturer", with(&|c| { c.as_object_mut().unwrap().remove("manufacturer"); })),
+        ("missing datasheet url", with(&|c| { c["datasheet"].as_object_mut().unwrap().remove("url"); })),
+        ("string number", with(&|c| c["capacity"]["nominal_ah"] = json!("100"))),
+        ("null value", with(&|c| c["voltage"]["nominal_v"] = Value::Null)),
+        ("unknown chemistry", with(&|c| c["chemistry"] = json!("LiPo"))),
+        ("schema version 2", with(&|c| c["schema_version"] = json!(2))),
+        ("schema version 1.0", with(&|c| c["schema_version"] = json!(1.0))),
+        ("entry version 1.5", with(&|c| c["entry_version"] = json!(1.5))),
+        ("entry version 2.0", with(&|c| c["entry_version"] = json!(2.0))),
+        ("entry version 0", with(&|c| c["entry_version"] = json!(0))),
+        ("negative current", with(&|c| c["current"]["max_continuous_charge_a"] = json!(-1))),
+        ("zero capacity", with(&|c| c["capacity"]["nominal_ah"] = json!(0))),
+        ("soc above 100", with(&|c| c["charge_derating"]["points"][1]["soc_max_pct"] = json!(150))),
+        ("no derating points", with(&|c| c["charge_derating"]["points"] = json!([]))),
+        ("id with capitals", with(&|c| c["id"] = json!("Own_Model"))),
+        ("id starting with a dash", with(&|c| c["id"] = json!("-own"))),
+        ("short sha256", with(&|c| c["datasheet"]["sha256"] = json!("abc"))),
+        ("upper-case sha256", with(&|c| c["datasheet"]["sha256"] = json!("A".repeat(64)))),
+        ("date out of range", with(&|c| c["updated"] = json!("2026-02-30"))),
+        ("leap day", with(&|c| c["updated"] = json!("2024-02-29"))),
+        ("date with time", with(&|c| c["updated"] = json!("2026-02-28T10:00:00Z"))),
+        ("uri without scheme", with(&|c| c["datasheet"]["url"] = json!("example.com/sheet.pdf"))),
+        ("uri with a space", with(&|c| c["datasheet"]["url"] = json!("https://example.com/a sheet.pdf"))),
+        ("uri with an escape", with(&|c| c["datasheet"]["url"] = json!("https://example.com/a%20sheet.pdf"))),
+        ("mailto uri", with(&|c| c["provenance"]["capacity.nominal_ah"]["source"] = json!("mailto:someone@example.com"))),
+        ("extra property", with(&|c| c["secret"] = json!("x"))),
+        ("extra in voltage", with(&|c| c["voltage"]["max_v"] = json!(4))),
+        ("extra in a provenance entry", with(&|c| c["provenance"]["capacity.nominal_ah"]["extra"] = json!(1))),
+        ("provenance without verified", with(&|c| c["provenance"]["capacity.nominal_ah"] = json!({ "note": "x" }))),
+        ("point with temp_c and a band", with(&|c| c["charge_derating"]["points"][0]["temp_min_c"] = json!(0))),
+        ("point without temperature", with(&|c| c["charge_derating"]["points"][0] = json!({ "value": 1 }))),
+        ("rate without basis", with(&|c| c["current"]["standard_charge"] = json!({ "value": 0.5 }))),
+        ("linear interpolation", with(&|c| c["charge_derating"]["interpolation"] = json!("linear"))),
+        ("cubic interpolation", with(&|c| c["charge_derating"]["interpolation"] = json!("cubic"))),
+        ("band from above its end", with(&|c| c["charge_derating"]["points"][1]["temp_min_c"] = json!(20))),
+        ("soc band from above its end", with(&|c| { c["charge_derating"]["points"][1]["soc_min_pct"] = json!(95); })),
+        ("page 2.5", with(&|c| c["provenance"]["capacity.nominal_ah"]["page"] = json!(2.5))),
+    ];
+    let dup = json!([base.clone(), base.clone()]);
+    cases.push(("duplicate id", dup));
+    let mut other = base.clone();
+    other["id"] = json!("other-model");
+    cases.push(("two models", json!([base.clone(), other])));
+    json!(cases.into_iter().map(|(name, file)| json!({ "name": name, "ok": crate::cells_schema::db_ok(&file), "file": file })).collect::<Vec<_>>())
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let resolutions: Vec<Value> = [3.0f64, -3.0, 0.5, 10.0, -123.4, 400.0].iter().map(|i| json!([i, crate::stored::resolution_mohm(*i)])).collect();
@@ -485,6 +553,7 @@ fn the_mcp_vectors_are_current() {
         "cells": cell_cases(),
         "why_not_full": why_cases(),
         "pack_rows": pack_row_cases(),
+        "user_cells": user_cell_cases(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");

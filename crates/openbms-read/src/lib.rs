@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod cells;
+pub mod cells_schema;
 pub mod db;
 pub mod derive;
 pub mod diag;
