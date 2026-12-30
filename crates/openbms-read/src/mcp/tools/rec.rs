@@ -447,7 +447,7 @@ pub fn events(ctx: &Ctx, args: &Value) -> Res<Out> {
 }
 
 /// (key, severity) → intervals clipped to the range (start, end, still open at its end), in start order.
-type Intervals = std::collections::BTreeMap<(&'static str, &'static str), Vec<(i64, i64, bool)>>;
+type Intervals = std::collections::BTreeMap<(&'static str, &'static str), Vec<(i64, i64, bool, bool)>>;
 
 /// Events of one pack read for a summary: far above a month of any real bank; beyond it the range is too large.
 const MAX_SUMMARY_EVENTS: usize = 100_000;
@@ -471,7 +471,11 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
     let filter = filter_hash(args, &["from", "to", "packs", "severity"]);
     let resume = Cursor::resume(super::cursor_arg(args)?, "events_summary", &inst.id, ctx.policy.scope_tag(), filter, 1..=1)?;
     let h = ctx.history()?;
-    let sessions = "session IN (SELECT id FROM sessions WHERE site = ?1) AND start <= ?3 AND COALESCE(end, ?3) >= ?2 AND (?4 IS NULL OR severity = ?4)";
+    // one end for every step (finding the packs, choosing the events, summing them): an open event lasts as far as its
+    // session was recorded, never past now
+    let now = chrono::Utc::now().timestamp_millis();
+    let end = format!("COALESCE(end, MIN(COALESCE((SELECT last FROM sessions s WHERE s.id = events.session), {now}), {now}))");
+    let sessions = format!("session IN (SELECT id FROM sessions WHERE site = ?1) AND start <= ?3 AND {end} > ?2 AND (?4 IS NULL OR severity = ?4)");
     let hwm: i64 = match &resume {
         Some(c) => c.hwm,
         None => h.conn.query_row(&format!("SELECT IFNULL(MAX(id), 0) FROM events WHERE {sessions}"), params![inst.id, from, to, severity], |r| r.get(0)).or_fail()?,
@@ -491,12 +495,7 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
         None => None,
     };
     let todo: Vec<u8> = packs.into_iter().filter(|p| after.is_none_or(|a| *p > a)).collect();
-    // an open event lasts as far as its session was recorded, never past now
-    let mut st = h
-        .conn
-        .prepare(&format!("SELECT key, severity, start, end, (SELECT last FROM sessions s WHERE s.id = events.session) FROM events WHERE {sessions} AND id <= ?5 AND pack = ?6 ORDER BY start, id LIMIT ?7"))
-        .or_fail()?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let mut st = h.conn.prepare(&format!("SELECT key, severity, start, end, {end} FROM events WHERE {sessions} AND id <= ?5 AND pack = ?6 ORDER BY start, id LIMIT ?7")).or_fail()?;
     let mut budget = Budget::new(1024);
     let (mut items, mut next): (Vec<Value>, Option<String>) = (vec![], None);
     for (i, pack) in todo.iter().enumerate() {
@@ -514,17 +513,16 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
             if n > MAX_SUMMARY_EVENTS {
                 return Err(Fail::new(Code::RangeTooLarge, 147));
             }
-            let (key, sev, start, end, last): (String, String, i64, Option<i64>, Option<i64>) = (r.get(0).or_fail()?, r.get(1).or_fail()?, r.get(2).or_fail()?, r.get(3).or_fail()?, r.get(4).or_fail()?);
-            // still open at the end of what is known of it
-            let open = end.is_none_or(|e| e > to);
-            let until = end.unwrap_or_else(|| last.unwrap_or(now).min(now)).min(to).max(start);
-            per.entry((catalog::alarm_key(&key), catalog::known(Some(&sev), catalog::SEVERITIES))).or_default().push((start.max(from), until, open));
+            let (key, sev, start, end, until): (String, String, i64, Option<i64>, i64) = (r.get(0).or_fail()?, r.get(1).or_fail()?, r.get(2).or_fail()?, r.get(3).or_fail()?, r.get(4).or_fail()?);
+            // open at the range's end only when it reaches it (closed after it, or open and recorded up to it)
+            let at_end = until >= to && end.is_none_or(|e| e > to);
+            per.entry((catalog::alarm_key(&key), catalog::known(Some(&sev), catalog::SEVERITIES))).or_default().push((start.max(from), until.min(to), at_end, end.is_none()));
         }
         let keys: Vec<Value> = per
             .into_iter()
             .map(|((k, sev), iv)| {
                 let (mut total, mut cur): (i64, Option<(i64, i64)>) = (0, None);
-                for (s, e, _) in &iv {
+                for (s, e, _, _) in &iv {
                     cur = match cur {
                         Some((cs, ce)) if *s <= ce => Some((cs, ce.max(*e))),
                         Some((cs, ce)) => {
@@ -536,7 +534,7 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
                 }
                 total += cur.map_or(0, |(s, e)| (e - s).max(0));
                 let known = k != "unknown";
-                json!({ "key": k, "severity": sev, "count": iv.len(), "duration_s": total / 1000, "open_at_end": iv.iter().any(|x| x.2),
+                json!({ "key": k, "severity": sev, "count": iv.len(), "duration_s": total / 1000, "open_at_end": iv.iter().any(|x| x.2), "open_when_last_seen": iv.iter().any(|x| x.3),
                     "help_id": known.then_some(k), "title": if known { catalog::title(lang, k) } else { None } })
             })
             .collect();

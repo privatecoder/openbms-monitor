@@ -688,7 +688,38 @@ fn an_open_event_lasts_only_as_far_as_its_session() {
     // the range reaches ten days after the session ended
     let v = rec::events_summary(&c, &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 10 * 86_400_000) })).unwrap().value;
     let k = &v["packs"][0]["keys"][0];
-    assert_eq!((k["duration_s"].as_i64(), k["open_at_end"].as_bool()), (Some((session_end - base) / 1000), Some(true)));
+    assert_eq!((k["duration_s"].as_i64(), k["open_at_end"].as_bool()), (Some((session_end - base) / 1000), Some(false)), "its session never reached the end");
+}
+
+/// An open event of a session that stopped recording ends where the session did, in finding the packs, choosing the
+/// events and summing them: a range wholly after it sees nothing, and before a later interval of the same key it takes
+/// nothing away; it is not open at the end of a range its session never reached.
+#[test]
+fn an_open_event_of_a_dead_session_has_one_end_everywhere() {
+    let dir = crate::fixture::temp_dir("tools-ev-dead");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let session_end = base + 7_200_000;
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute_batch("DELETE FROM events;").unwrap();
+        h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES (1, 0, 'alarm.ev1.b2', 'protection', ?1, NULL)", [base]).unwrap();
+    }
+    let c = ctx(&dir, 10);
+    let after = json!({ "installation": "inst-a", "from": t(session_end + 3_600_000), "to": t(session_end + 7_200_000) });
+    let v = rec::events_summary(&c, &after).unwrap().value;
+    assert_eq!(v["packs"], json!([]), "a range after the session's end: {v}");
+    {
+        let h = Connection::open(dir.join("history.sqlite")).unwrap();
+        h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES (2, 0, 'alarm.ev1.b2', 'protection', ?1, ?2)", params![session_end + 4_000_000, session_end + 4_600_000]).unwrap();
+        h.execute("UPDATE sessions SET site = 'inst-a', last = ?1 WHERE id = 2", [session_end + 9_000_000]).unwrap();
+    }
+    let v = rec::events_summary(&c, &after).unwrap().value;
+    let k = &v["packs"][0]["keys"][0];
+    assert_eq!((k["count"].as_u64(), k["duration_s"].as_i64()), (Some(1), Some(600)), "the dead session's event takes nothing away: {v}");
+    // a range reaching past the session's end: counted to it, not open at the range's end
+    let over = json!({ "installation": "inst-a", "from": t(base), "to": t(session_end + 600_000) });
+    let k = rec::events_summary(&c, &over).unwrap().value["packs"][0]["keys"][0].clone();
+    assert_eq!((k["duration_s"].as_i64(), k["open_at_end"].as_bool(), k["open_when_last_seen"].as_bool()), (Some((session_end - base) / 1000), Some(false), Some(true)));
 }
 
 pub(crate) mod firmware_state {
