@@ -20,7 +20,7 @@ use crate::{with_link, AppState, Link};
 use openbms_proto::access::{self, Action, Channel, Reason, State};
 use openbms_proto::full_detect::{self, Limits, Mode, Policy, Setting, Violation};
 use openbms_proto::maint::{CAP_FULL_DETECT, CAP_SOC_SNAPSHOT};
-use openbms_proto::{serial, uart1, ExtInfo, Parameters, SerialValue, SocSnapshot};
+use openbms_proto::{uart1, ExtInfo, Parameters, SocSnapshot};
 use openbms_transport::{Bus, Connection, SwitchFailure};
 use serde::{Deserialize, Serialize};
 
@@ -31,8 +31,8 @@ pub(crate) trait FdIo {
     fn snapshot(&mut self, address: u8, policy: bool) -> openbms_transport::Result<SocSnapshot>;
     fn policy_read(&mut self, address: u8) -> openbms_transport::Result<Policy>;
     fn policy_set(&mut self, address: u8, s: &Setting) -> Result<Policy, SwitchFailure>;
-    /// the pack's String 2 as a board identity; None: not checkable (no answer, not canonical, a placeholder)
-    fn board(&mut self, address: u8) -> Option<String>;
+    /// The board observation and the strictly checkable serial from one String 2 read.
+    fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>);
     /// a fresh 0x47 of the pack (binary on the CAN socket, ASCII on RS485-1/2)
     fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters>;
 }
@@ -53,8 +53,10 @@ impl FdIo for Conn<'_> {
     fn policy_set(&mut self, address: u8, s: &Setting) -> Result<Policy, SwitchFailure> {
         self.c.set_full_detect(address, s)
     }
-    fn board(&mut self, address: u8) -> Option<String> {
-        self.serial(address, uart1::CMD_STRING2).ok().and_then(|raw| serial::canonical(&raw))
+    fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>) {
+        let seen = crate::bank::String2Read::of_uart1(&self.serial(address, uart1::CMD_STRING2));
+        let serial = seen.real();
+        (seen, serial)
     }
     fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
         self.params(address)
@@ -82,11 +84,8 @@ impl FdIo for Ascii<'_> {
     fn policy_set(&mut self, address: u8, s: &Setting) -> Result<Policy, SwitchFailure> {
         self.c.set_full_detect(address, s)
     }
-    fn board(&mut self, address: u8) -> Option<String> {
-        match self.c.bms_serial_canonical(address) {
-            Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value),
-            _ => None,
-        }
+    fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>) {
+        crate::bank::String2Read::ascii_check(self.c.bms_serial_canonical(address))
     }
     fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
         self.c.parameters(address)
@@ -253,9 +252,16 @@ pub(crate) fn snapshot_session(dev: &mut impl FdIo, address: u8, detail: bool) -
 }
 
 /// The read's session: fresh 64/03 (bit 6), the pack's String 2, 64/0A, a fresh 0x47 (limits and Group0).
+#[cfg(test)]
 pub(crate) fn read_session(dev: &mut impl FdIo, address: u8, gen: u64) -> Result<FdRead, String> {
+    read_session_seen(dev, address, gen, &mut Default::default())
+}
+
+/// `read_session`, and what String 2 showed of the board in `seen`, also when the session is refused after it.
+pub(crate) fn read_session_seen(dev: &mut impl FdIo, address: u8, gen: u64, seen: &mut crate::bank::String2Read) -> Result<FdRead, String> {
     let info = announces(dev, address, CAP_FULL_DETECT)?;
-    let serial = dev.board(address);
+    let (observed, serial) = dev.board_seen(address);
+    *seen = observed;
     let policy = dev.policy_read(address).map_err(|e| read_error(dev.channel(), e))?;
     let fresh = fresh_params(dev, address).ok();
     let limits = fresh.as_ref().and_then(Limits::of);
@@ -316,7 +322,7 @@ fn check_limits(s: &Setting, fresh: Option<&Parameters>) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_session<D: FdIo + Dev>(dev: &mut D, inst: &str, address: u8, expected: &str, build_id: &str, facts: &Facts, s: &Setting) -> Session<Policy> {
     let id = identity(dev, inst, address, Expected::Board(expected), facts);
-    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, ..Default::default() };
+    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, others: id.others, ..Default::default() };
     let serial = match id.serial {
         Ok(s) => s,
         Err(e) => {
@@ -344,13 +350,20 @@ fn save_uart1<D: FdIo + Dev>(dev: &mut D, address: u8, build_id: &str, s: &Setti
     set_and_read(dev, address, s)
 }
 
+#[cfg(test)]
+pub(crate) fn write_session_uart0(dev: &mut impl FdIo, address: u8, expected: &str, build_id: &str, s: &Setting) -> Result<Policy, String> {
+    write_session_uart0_seen(dev, address, expected, build_id, s, &mut Default::default())
+}
+
 /// The RS485-1/2 write's port session (after the right-bank check): fresh 64/03 with bit 6 and the same build, the
 /// pack's fresh String 2 is the expected board, the limits of a fresh ASCII 0x47 for Monitor/Active (OEM needs none),
 /// one 64/0B, then a separate 64/0A. No release bit on this way.
-pub(crate) fn write_session_uart0(dev: &mut impl FdIo, address: u8, expected: &str, build_id: &str, s: &Setting) -> Result<Policy, String> {
+fn write_session_uart0_seen(dev: &mut impl FdIo, address: u8, expected: &str, build_id: &str, s: &Setting, seen: &mut crate::bank::String2Read) -> Result<Policy, String> {
     let info = announces(dev, address, CAP_FULL_DETECT)?;
     same_build(&info, build_id)?;
-    match dev.board(address) {
+    let (observed, serial) = dev.board_seen(address);
+    *seen = observed;
+    match serial {
         Some(b) if b == expected => {}
         _ => return Err(uart1_refusal("board-changed")),
     }
@@ -412,7 +425,9 @@ pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, address: u8, 
         if checked.unchecked {
             return Err(uart1_refusal("unchecked"));
         }
-        return with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(write_session_uart0(&mut Ascii { c }, address, &stored, build_id, s)))?;
+        return crate::bank::observe_write(state, link, address, |seen| {
+            with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(write_session_uart0_seen(&mut Ascii { c }, address, &stored, build_id, s, seen)))?
+        });
     }
     // what this connection proved for exactly this pack (the master's profile, a slave's own 64/03): a known lack of the
     // capability or of the release refuses here; the session asks both fresh again
@@ -467,11 +482,17 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     let PackAction { guard: _guard, link, bus } = PackAction::read(state, address, "fd_read")?;
     same_link(&link, gen)?;
     let channel = on_bus(Action::ReadFullDetect, bus)?;
+    let mut seen = crate::bank::String2Read::NoAnswer;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        Ok(if channel == Channel::Uart0 { read_session(&mut Ascii { c }, address, link.gen) } else { read_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen) })
-    })??;
-    crate::profile::observe_board(state, &link, address, read.serial.as_deref());
-    Ok(read)
+        Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, address, link.gen, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen, &mut seen) })
+    });
+    let read = read?;
+    if read.is_ok() {
+        crate::profile::observe_board(state, &link, address, seen.as_read());
+    } else {
+        crate::bank::board_read(state, link.gen, address, seen.as_read());
+    }
+    read
 }
 
 /// „Speichern“: one explicit set of the pack's setting, read back separately. `expected`, `build_id` and `gen` are those
@@ -501,6 +522,7 @@ fn write_command(state: &AppState, installation: Option<&str>, address: u8, sett
 
 #[cfg(test)]
 mod tests {
+    use openbms_proto::SerialValue;
     use super::*;
     use crate::uart1_id::tests::{block, board, facts, raw, with_group0, Bank};
     use openbms_proto::full_detect::Effective;
@@ -596,12 +618,17 @@ mod tests {
             self.sent.push(format!("64/0B@{address} {:02X}{:02X}{:02X}", s.info()[1], s.info()[2], s.info()[3]));
             self.set.take().expect("one set")
         }
-        fn board(&mut self, address: u8) -> Option<String> {
+        fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>) {
             if self.channel == Channel::Uart1 {
-                return self.bank.serial(address, uart1::CMD_STRING2).ok().and_then(|raw| serial::canonical(&raw));
+                let seen = crate::bank::String2Read::of_uart1(&self.bank.serial(address, uart1::CMD_STRING2));
+                let serial = seen.real();
+                return (seen, serial);
             }
             self.sent.push(format!("A4@{address}"));
-            self.bank.strings2.get(&address).cloned().flatten().and_then(|raw| serial::canonical(&raw))
+            let reply = self.bank.strings2.get(&address).and_then(Option::as_ref)
+                .ok_or(E::Timeout(Duration::from_millis(1)))
+                .and_then(|raw| openbms_proto::serial::parse_ascii_serial_canonical(raw).map_err(E::Proto));
+            crate::bank::String2Read::ascii_check(reply)
         }
         fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
             Dev::params(self, address)
@@ -639,6 +666,30 @@ mod tests {
 
     fn sets(d: &Script) -> usize {
         d.sent.iter().filter(|s| s.starts_with("64/0B")).count()
+    }
+
+    #[test]
+    fn a_refused_full_detection_write_reports_the_second_serial_check() {
+        use crate::bank;
+        for (reply, current) in [(Some(raw("")), None), (Some(raw("SYN-B")), Some("SYN-B")), (Some(raw(" SYN-1")), Some("SYN-1")), (None, Some("SYN-1"))] {
+            let state = AppState::default();
+            crate::new_link(&state, None);
+            let link = crate::link_now(&state);
+            bank::begin(&state, link.gen, true, None);
+            bank::board_read(&state, link.gen, 1, bank::String2::Real("SYN-1"));
+            bank::uart1_known(&state, &link, 1, "SYN-1");
+            let before = state.ai_live.copy().meta[&1].board.rev;
+            let mut dev = uart0(Ok(pol("0100000000")), vec![]);
+            dev.bank.strings2.insert(1, reply);
+            let result = bank::observe_write(&state, &link, 1, |seen| write_session_uart0_seen(&mut dev, 1, "SYN-1", BUILD_168, &Setting::OEM, seen));
+            assert_eq!(result, Err(uart1_refusal("board-changed")));
+            assert_eq!(dev.sent, ["64/03@1", "A4@1"]);
+            let after = state.ai_live.copy();
+            let board = &after.meta[&1].board;
+            assert_eq!(board.token, current.map(bank::board_token));
+            assert_eq!(board.bound, (current == Some("SYN-1")).then_some(before));
+            assert_eq!(board.rev == before, current == Some("SYN-1"));
+        }
     }
 
     #[test]

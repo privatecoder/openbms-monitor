@@ -50,7 +50,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; recording retention.",
+      "description": "Places of one installation: boards (masked serials), cell type, newest parameter snapshot, last firmware log; counts; what the recording does for it (target, retention) and the span it holds per pack and of the master.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -164,7 +164,11 @@
                 "soc_pct",
                 "voltage_v",
                 "temp_max_c",
-                "temp_min_c"
+                "temp_min_c",
+                "remaining_ah",
+                "ambient_c",
+                "mosfet_c",
+                "cycles"
               ],
               "type": "string"
             },
@@ -182,7 +186,22 @@
           },
           "system": {
             "default": false,
+            "description": "The master's current, SOC, voltage, CCL, DCL and CVL",
             "type": "boolean"
+          },
+          "system_metrics": {
+            "description": "More master series besides the six of system (implies system)",
+            "items": {
+              "enum": [
+                "ccl_a",
+                "dcl_a",
+                "cvl_v",
+                "cell_max_v",
+                "cell_min_v"
+              ],
+              "type": "string"
+            },
+            "type": "array"
           },
           "to": {
             "description": "End, RFC 3339",
@@ -299,6 +318,98 @@
         "type": "object"
       },
       "name": "history_rows",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Stored rows of the master's values (current, SOC, voltage, CCL, DCL, CVL, cell extremes); at most 2 days per call.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "system_rows",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Recording sessions overlapping a period: span, bus, live or imported; the first page counts them and gives the newest event start.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "from": {
+            "description": "Start, RFC 3339",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "to": {
+            "description": "End, RFC 3339",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "name": "recording_sessions",
       "outputSchema": {
         "type": "object"
       }
@@ -643,6 +754,32 @@
         "type": "object"
       },
       "name": "firmware_logs",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Per place what is known of its current board's firmware, each with its own time: what the app saw it run, CAN protocol, the patch a parameter read was taken under, version proof, hard stop seen, open bootloader record, last flash log; a summary, conflicts, earlier boards; the master's last read.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "firmware_state",
       "outputSchema": {
         "type": "object"
       }

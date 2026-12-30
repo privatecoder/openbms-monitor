@@ -10,7 +10,7 @@ use crate::mcp::cursor::{filter_hash, Cursor};
 use crate::mcp::out::{self, Budget};
 use crate::sanitize;
 use crate::store::{self, Inst};
-use rusqlite::OptionalExtension;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -77,11 +77,52 @@ pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out { value: json!({ "installations": out, "snapshots": "independent" }), insts: ids, live: false })
 }
 
-/// Retention of the recording (`history.meta` key `settings`), numbers only.
-fn retention(h: &crate::db::ReadTxn) -> Res<Value> {
-    let raw: Option<String> = h.conn.query_row("SELECT value FROM meta WHERE key = 'settings'", [], |r| r.get(0)).optional().or_fail()?;
+/// One end of a recording, each by its own seek on the primary key (a combined MIN/MAX walks the whole range).
+pub const Q_PACK_FIRST: &str = "SELECT t FROM pack WHERE site = ?1 AND pack = ?2 ORDER BY t ASC LIMIT 1";
+pub const Q_PACK_LAST: &str = "SELECT t FROM pack WHERE site = ?1 AND pack = ?2 ORDER BY t DESC LIMIT 1";
+pub const Q_SYSTEM_FIRST: &str = "SELECT t FROM system WHERE site = ?1 ORDER BY t ASC LIMIT 1";
+pub const Q_SYSTEM_LAST: &str = "SELECT t FROM system WHERE site = ?1 ORDER BY t DESC LIMIT 1";
+
+fn edge(h: &crate::db::ReadTxn, sql: &str, p: impl rusqlite::Params) -> Res<Option<i64>> {
+    h.conn.query_row(sql, p, |r| r.get(0)).optional().or_fail()
+}
+
+/// The settings JSON is a few KiB; a larger one is not decoded.
+const MAX_SETTINGS: i64 = 64 * 1024;
+
+/// What the recording does for this installation (`history.meta` key `settings`, numbers only): enabled, its effective
+/// target (every pack, a list or none; the master's values by its own choice or the global one) and the retention; and
+/// the extremes of what it holds per pack and of the master, by the primary key only.
+fn recording(h: &crate::db::ReadTxn, inst: &str) -> Res<Value> {
+    let raw: Option<String> = h.conn.query_row("SELECT CASE WHEN length(CAST(value AS BLOB)) <= ?1 THEN value END FROM meta WHERE key = 'settings'", [MAX_SETTINGS], |r| r.get(0)).optional().or_fail()?.flatten();
     let s: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
-    Ok(json!({ "enabled": s["enabled"].as_bool().unwrap_or(false), "keep_full_days": s["keep_full_days"].as_u64(), "keep_minutes_days": s["keep_minutes_days"].as_u64(), "interval_s": s["interval_s"].as_u64() }))
+    // this installation's own target only: never the keys of the others
+    let target = s["targets"].get(inst);
+    let packs = match target.map(|t| &t["packs"]) {
+        Some(Value::Array(a)) => json!(a.iter().filter_map(|p| p.as_u64().filter(|p| *p <= 15)).collect::<Vec<_>>()),
+        _ => json!("all"),
+    };
+    let system = target.and_then(|t| t["system"].as_bool()).or(s["system"].as_bool()).unwrap_or(true);
+    let sid: Option<i64> = h.conn.query_row("SELECT id FROM sites WHERE site = ?1", [inst], |r| r.get(0)).optional().or_fail()?;
+    let mut extrema_packs = vec![];
+    let mut extrema_system = Value::Null;
+    if let Some(sid) = sid {
+        for p in crate::query::series::site_packs(&h.conn, inst).map_err(|e| h.fail_of(&e))? {
+            let (first, last) = (edge(h, Q_PACK_FIRST, params![sid, p])?, edge(h, Q_PACK_LAST, params![sid, p])?);
+            if first.is_some() {
+                extrema_packs.push(json!({ "pack": p, "first_t": out::t_opt(first), "last_t": out::t_opt(last) }));
+            }
+        }
+        let (first, last) = (edge(h, Q_SYSTEM_FIRST, params![sid])?, edge(h, Q_SYSTEM_LAST, params![sid])?);
+        if first.is_some() {
+            extrema_system = json!({ "first_t": out::t_opt(first), "last_t": out::t_opt(last) });
+        }
+    }
+    Ok(json!({
+        "enabled": s["enabled"].as_bool().unwrap_or(false), "packs": packs, "system": system, "interval_s": s["interval_s"].as_u64(),
+        "keep_full_days": s["keep_full_days"].as_u64(), "keep_minutes_days": s["keep_minutes_days"].as_u64(),
+        "extrema": { "packs": extrema_packs, "system": extrema_system },
+    }))
 }
 
 // Snapshot references use the cursor envelope under a distinct tool name. Global row numbers
@@ -133,13 +174,13 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         }
         (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }))
     };
-    let retention = match ctx.history() {
-        Ok(h) => retention(&h)?,
+    let recording = match ctx.history() {
+        Ok(h) => recording(&h, &inst.id)?,
         Err(f) if f.code == Code::NoRecording => Value::Null,
         Err(f) => return Err(f),
     };
     Ok(Out {
-        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording_retention": retention, "snapshots": "independent" }),
+        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording, "snapshots": "independent" }),
         insts: vec![inst.id], live: false
     })
 }
@@ -173,7 +214,8 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
         let current = boards.iter().find(|b| b.address == s.address && b.current);
         let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
         let item = json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
-            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?, "switches_unconfirmed": unconfirmed });
+            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?, "switches_unconfirmed": unconfirmed,
+            "read_under": read_under(store::snapshot_patch(&m.conn, &inst.id, s.id)?) });
         if i == limit || !budget.take(&item) {
             if i == 0 {
                 return Err(Fail::new(Code::RangeTooLarge, 86));
@@ -207,6 +249,11 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
     };
     // the rule on the requested block's own predecessors at its place
     let unconfirmed = store::unconfirmed(&m.conn, &inst.id, &snap)?;
+    let under = read_under(store::snapshot_patch(&m.conn, &inst.id, snap.id)?);
+    let other_under = match (&other, &other_inst) {
+        (Some(o), Some(oi)) => read_under(store::snapshot_patch(&m.conn, &oi.id, o.id)?),
+        _ => Value::Null,
+    };
     drop(m);
     let p = openbms_proto::Parameters::parse(&snap.block).map_err(|_| Fail::new(Code::LayoutUnknown, 73))?;
     let q = match &other {
@@ -249,12 +296,20 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
             switches.push(v);
         }
     }
-    let head = |s: &store::Snap, token: &str| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) });
+    let head = |s: &store::Snap, token: &str, under: &Value| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS), "read_under": under });
     Ok(Out {
-        value: json!({ "snapshot": head(&snap, id), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
+        value: json!({ "snapshot": head(&snap, id, &under), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token, &other_under)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
             "note": "Group0 bits 3..7 depend on the firmware the block was read under; no name is given for them." }),
         insts,
         live: false,
+    })
+}
+
+/// The patch a block was read under, as the app kept it with the read (`read_under`); Group0 bits 3..7 stay raw.
+fn read_under(r: Option<store::ReadUnder>) -> Value {
+    r.map_or(Value::Null, |r| {
+        json!({ "source": r.source, "role": r.role, "release": r.release, "patch_version": format!("{}.{}", r.patch_version[0], r.patch_version[1]),
+            "image_flags": r.image_flags, "read_caps": r.read_caps, "t": out::t_opt(r.at) })
     })
 }
 

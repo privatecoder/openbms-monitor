@@ -11,9 +11,15 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - A pack is addressed 0..15 (DIP switch). Pack 0 is the master on the CAN socket bus.
 
 ## Recording: raw and minute rows
-- The recording stores samples ("raw rows": every poll, once a minute or every five minutes, as set) of the packs chosen for it and, if switched on, the master's values. It keeps them for some days (default 30), then merges them into one row per minute ("minute rows"); minute rows are kept indefinitely by default or deleted after a set period (`installation_overview` gives the retention). Where recording was off or a pack was not chosen, there is no data: a gap is not a fault.
+- The recording stores samples ("raw rows": every poll, once a minute or every five minutes, as set) of the packs chosen for it and, if switched on, the master's values. It keeps them for some days (default 30), then merges them into one row per minute ("minute rows"); minute rows are kept indefinitely by default or deleted after a set period (`installation_overview.recording` gives the retention, what is recorded for this installation and the span held per pack and of the master). Where recording was off or a pack was not chosen, there is no data: a gap is not a fault. `recording_sessions` lists the sessions of a period (bus, recorded live or imported).
 - A raw row is one stored sample. A minute row carries means (current, SOC, voltage, remaining capacity) and extremes: its cell minimum and maximum can come from different moments; `spread_hi_mv` is the largest simultaneous cell spread seen in that minute. Balancing in a minute row is the OR of its answers.
-- Rows from before the range columns existed are marked `resolution: "uncertain"`.
+- Rows from before the range columns existed are marked `resolution: "uncertain"`. A master row (`system_rows`) with one sample can be a raw row or a minute row with one sample (`raw_or_minute`).
+
+## Live state
+- `live_state` gives per pack the values, freshness and, only while the status is fresh, the operating state, MOSFET and heater switches, limits not normal (unknown codes listed apart), the event bytes and the alarms by severity (a key is its own `help_id`). A stale or missing status gives none of these (`status_coverage: "unknown"`), never an old value.
+- `current_a` is the effective current (the idle current while the reported one is 0); `reported_current_a` is the raw one. An energy counter of 650.0 kWh is ambiguous: the firmware sends that once the counter reaches 6500 kWh (`energy_*_saturated: true`).
+- `firmware` lists what this connection saw of each address: the OEM version (0x51), the CAN protocol by catalog code and label (an unknown text is `unknown`), and the EXT identity (`state`: proven, negative or undecided; actual flags and capabilities apart from `catalog_*`; an unlisted build only as `build_ref`). `board_checked: false` means it was seen before this connection's serial read bound the board. With a restricted share only addresses the bank check covers are listed (`covered`), none whose board just changed.
+- `recording` is the recorder of this connection and installation (target, held and why, the rows it saved); null otherwise.
 
 ## Units and signs
 - Units are in the field names: `_a` ampere, `_v` volt, `_mv` millivolt, `_pct` percent, `_c` degree Celsius, `_ah` ampere-hours, `_s` seconds.
@@ -33,11 +39,12 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - Use the opaque snapshot id returned by `parameter_snapshots` or `installation_overview` for `parameter_snapshot` and `compare_to`. List again after a server restart or a scope change. Different references may identify the same snapshot.
 - Configuration: `installation_overview`, `parameter_snapshots`, `parameter_snapshot`, `cell_datasheet`.
 - The packs' own history archive: `bms_history`. Firmware updates: `firmware_logs`.
+- Which firmware a pack runs: `firmware_state` (per place on its current board: what the app saw it run, the patch its last parameter read was taken under, a version proof, a hard stop it showed, an open bootloader record, the last flash log; `summary.basis` says which counts, `conflicts` where they disagree). A flash log is never taken for running firmware, and nothing from before the last time the board's image may have changed counts for the summary (`image_changed_t`: the start or end of the latest flash or recovery of it; for history from before this was recorded, the place's newest flash log): such a parameter read or proof is marked `before_image_change`, a read with the conflict `parameter_read_before_flash`. `parameter_snapshots` items carry the patch they were read under (`read_under`).
 - Background: `help_topic` with an id from the results (`help_id`) or from this guide's tools.
 
 ## Limits
 - Results are capped at about 80 KB and 20 000 numbers; lists continue with `cursor` (a cursor belongs to its call: same tool, installation and filters). A page that would not fit gets fewer days; `range_too_large` means even a small one does not fit: ask for a shorter range, or fewer packs or metrics.
-- Ranges: `history_rows` at most 2 days, `cell_analysis` 31 days, `health_report` 366 days (default the last 30), `daily_summary` 400 days.
+- Ranges: `history_rows` and `system_rows` at most 2 days, `cell_analysis` 31 days, `health_report` 366 days (default the last 30), `daily_summary` 400 days.
 - Labels follow creation order: after an installation is deleted or merged, the numbers of later ones can shift; the ids stay.
 - `sql_query` (expert): the views hold every installation; add `WHERE site = :site` for the given one.
 - If a tool answers `not_enabled`, the user has to switch AI access (or the expert SQL switch) on in the app, and reconnect the server after changing the expert switch.

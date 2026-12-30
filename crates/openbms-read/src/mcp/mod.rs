@@ -7,6 +7,8 @@ pub mod cursor;
 pub mod out;
 pub mod run;
 pub mod server;
+#[cfg(test)]
+pub mod size;
 pub mod tools;
 
 use crate::db::DataRoot;

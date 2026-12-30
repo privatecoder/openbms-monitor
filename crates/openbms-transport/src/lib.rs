@@ -1391,6 +1391,29 @@ mod tests {
         assert!(ascii.max_ms.unwrap() >= 80, "{ascii:?}");
     }
 
+    /// An optional 0x51 on the probe path (`scan`) that stays silent leaves the polling's longer wait for the pack as it
+    /// was; the ordinary read (`device_info`) would take the pack off it (why the app's one 0x51 per board goes the
+    /// probe way).
+    #[test]
+    fn a_silent_probe_leaves_the_next_reads_longer_wait_alone() {
+        let script = || vec![(Status::request(1).unwrap(), STATUS1.to_vec())];
+        // without the probe: the second status answers after 80 ms, within the longer wait
+        let (mut c, _) = late(script(), vec![0, 80], true);
+        assert!(c.status(1).is_ok());
+        assert!(c.status(1).is_ok());
+        // a silent probe in between: the same
+        let (mut c, writes) = late(script(), vec![0, 0, 80], true);
+        assert!(c.status(1).is_ok());
+        assert!(c.scan([1]).unwrap().is_empty());
+        assert!(c.status(1).is_ok(), "the probe changed nothing of the next read's wait");
+        assert_eq!(*writes.lock().unwrap(), 3);
+        // the ordinary read in between: taken off the longer wait
+        let (mut c, _) = late(script(), vec![0, 0, 80], true);
+        assert!(c.status(1).is_ok());
+        assert!(c.device_info(1).is_err());
+        assert!(matches!(c.status(1), Err(Error::Timeout(d)) if d == Duration::from_millis(50)));
+    }
+
     #[test]
     fn a_pack_that_never_answered_and_one_silent_through_the_longer_wait_get_the_floor() {
         // never answered on this connection: the floor

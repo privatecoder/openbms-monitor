@@ -196,7 +196,8 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let o = m.ok("installation_overview", json!({ "installation": "inst-a" }));
     let serials: Vec<&str> = o["places"].as_array().unwrap().iter().flat_map(|p| p["boards"].as_array().unwrap().iter().map(|b| b["bms_serial"].as_str().unwrap())).collect();
     assert_eq!(serials, ["…6789", "****", "****"], "12, 4 and 3 characters");
-    assert_eq!(o["recording_retention"]["keep_full_days"], 7);
+    assert_eq!(o["recording"]["keep_full_days"], 7);
+    assert_eq!((o["recording"]["packs"].as_str(), o["recording"]["extrema"]["packs"].as_array().unwrap().len()), (Some("all"), 2));
     assert_eq!(o["places"][1]["last_firmware_log"]["release"], "unknown");
     assert_eq!(o["places"][1]["last_firmware_log"]["result"], "unknown");
 
@@ -269,6 +270,14 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert!(arch["records"][1].get("t").is_none());
 
     assert_eq!(m.ok("firmware_logs", json!({ "installation": "inst-a" }))["logs"].as_array().unwrap().len(), 2);
+    let fw = m.ok("firmware_state", json!({ "installation": "inst-a" }));
+    assert_eq!(fw["places"][0]["summary"]["release"], "EMU1101-EXT Full 1.6.8");
+    assert_eq!(fw["places"][1]["observed"]["ext"]["build_ref"], "unlisted-1", "an unlisted build only by reference");
+    assert_eq!(fw["places"][2]["bootloader_pending"]["board"], "current");
+    assert_eq!(fw["master"]["release"], "EMU1101-EXT Full 1.6.8");
+    let sessions = m.ok("recording_sessions", json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 7_200_000) }));
+    assert_eq!((sessions["sessions"][0]["bus"].as_str(), sessions["sessions"][0]["source"].as_str()), (Some("unknown"), Some("unknown")), "no bus text, no file name");
+    assert!(m.ok("system_rows", json!({ "installation": "inst-a", "from": t(base), "to": t(base + 600_000) }))["rows"].as_array().unwrap().len() > 10);
     let ds = m.ok("cell_datasheet", json!({}));
     assert!(ds["models"].as_array().unwrap().iter().any(|x| x["id"] == "User model 1" && x["capacity"]["nominal_ah"] == 100));
     assert!(m.ok("help_topic", json!({ "id": "topic.healthReport", "lang": "de" }))["page"].is_string());
@@ -356,14 +365,14 @@ fn a_newer_layout_asks_for_a_restart_and_leaves_the_file_alone() {
         let c = rusqlite::Connection::open(data.join("history.sqlite")).unwrap();
         c.execute("UPDATE meta SET value = '5' WHERE key = 'migration'", []).unwrap();
         let m = rusqlite::Connection::open(data.join("maintenance.sqlite")).unwrap();
-        m.pragma_update(None, "user_version", 14).unwrap();
+        m.pragma_update(None, "user_version", openbms_read::schema::MAINT_USER_VERSION - 1).unwrap();
     }
     let before = files(&data);
     let mut m = Mcp::legacy(&data, &live);
     assert_eq!(m.code("latest_values", json!({ "installation": "inst-a" })), "layout_older", "the store is read first");
     {
         let c = rusqlite::Connection::open(data.join("maintenance.sqlite")).unwrap();
-        c.pragma_update(None, "user_version", 15).unwrap();
+        c.pragma_update(None, "user_version", openbms_read::schema::MAINT_USER_VERSION).unwrap();
     }
     assert_eq!(m.code("latest_values", json!({ "installation": "inst-a" })), "layout_newer");
     let (out, err) = m.finish();

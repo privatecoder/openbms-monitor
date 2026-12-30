@@ -442,3 +442,386 @@ fn the_newest_block_is_the_newest_by_time() {
     assert_eq!(detail["snapshot"]["t_ms"], p1["newest_parameter_snapshot"]["t_ms"]);
     assert_ne!(detail["snapshot"]["t_ms"], 1);
 }
+
+#[test]
+fn sessions_tell_live_from_imported_by_the_writers_without_any_file_name() {
+    let dir = crate::fixture::temp_dir("tools-sessions");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    // an import file literally named "live", one with an empty name, a live RS485 session, an unknown combination
+    h.execute_batch(&format!(
+        "INSERT INTO sessions(id, site, bus, source, first, last) VALUES (10, 'inst-a', '', 'live', {b}, {b}), (11, 'inst-a', '', '', {b1}, {b1}),
+           (12, 'inst-a', 'pack', 'live', {b2}, NULL), (13, 'inst-a', 'can', 'Private name.jsonl', {b3}, {b3}), (14, 'inst-a', 'pack', 'live', NULL, NULL);",
+        b = base + 1, b1 = base + 2, b2 = base + 3, b3 = base + 4
+    ))
+    .unwrap();
+    let mut c = ctx(&dir, 10);
+    let args = json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 86_400_000), "limit": 2 });
+    let p1 = rec::recording_sessions(&c, &args).unwrap().value;
+    assert_eq!(p1["sessions_total"], 5, "the session without rows is not counted");
+    assert!(p1["last_event_t"].is_string());
+    let mut all = p1["sessions"].as_array().unwrap().clone();
+    // a session written after the first page stays out (the high-water mark)
+    h.execute(&format!("INSERT INTO sessions(id, site, bus, source, first, last) VALUES (20, 'inst-a', 'mqtt', 'live', {}, {})", base + 2, base + 2), []).unwrap();
+    let mut a = args.clone();
+    let mut cursor = p1["cursor"].clone();
+    while cursor.is_string() {
+        a["cursor"] = cursor;
+        let p = rec::recording_sessions(&c, &a).unwrap().value;
+        assert!(p.get("sessions_total").is_none(), "counted on the first page only");
+        all.extend(p["sessions"].as_array().unwrap().iter().cloned());
+        cursor = p["cursor"].clone();
+    }
+    let kinds: Vec<(Value, Value)> = all.iter().map(|s| (s["bus"].clone(), s["source"].clone())).collect();
+    assert_eq!(kinds, vec![(json!("unknown"), json!("unknown")), (Value::Null, json!("import")), (Value::Null, json!("import")), (json!("rs485"), json!("live")), (json!("can"), json!("unknown"))]);
+    assert!(!serde_json::to_string(&all).unwrap().contains("Private"));
+    // a cursor is not taken over by a narrowed scope
+    a["cursor"] = p1["cursor"].clone();
+    c.policy.scope = crate::policy::Scope::Only { installations: ["inst-a".to_string()].into() };
+    assert_eq!(rec::recording_sessions(&c, &a).err().unwrap().code, Code::UnknownInstallation, "the scope narrowed: refused like an unknown installation");
+}
+
+#[test]
+fn system_rows_page_through_at_most_two_days() {
+    let dir = crate::fixture::temp_dir("tools-system-rows");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 10);
+    let mut args = json!({ "installation": "inst-a", "from": t(base), "to": t(base + 7_200_000), "limit": 300 });
+    let p1 = rec::system_rows(&c, &args).unwrap().value;
+    let rows = p1["rows"].as_array().unwrap();
+    assert_eq!((rows.len(), rows[0]["ccl_a"].as_f64(), rows[0]["cell_max_v"].as_f64(), rows[0]["resolution"].as_str()), (300, Some(100.0), Some(3.31), Some("raw_or_minute")));
+    args["cursor"] = p1["cursor"].clone();
+    let p2 = rec::system_rows(&c, &args).unwrap().value;
+    assert!(p2["rows"][0]["t_ms"].as_i64() > rows[299]["t_ms"].as_i64());
+    assert_eq!(rec::system_rows(&c, &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 3 * 86_400_000) })).err().unwrap().code, Code::InvalidArgument);
+}
+
+#[test]
+fn the_new_series_are_reduced_like_the_rows_and_the_defaults_stay() {
+    let dir = crate::fixture::temp_dir("tools-series");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 10);
+    let range = json!({ "installation": "inst-a", "from": t(base), "to": t(base + 7_000_000) });
+    // the defaults are unchanged: five pack metrics, the six master series
+    let mut d = range.clone();
+    d["system"] = json!(true);
+    let v = rec::history_series(&c, &d).unwrap().value;
+    let keys = |x: &Value| x.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&v["packs"]["0"]), vec!["cell_max_v", "cell_min_v", "cell_range_mv", "current_a", "soc_pct"]);
+    assert_eq!(keys(&v["system"]), vec!["ccl_a", "current_a", "cvl_v", "dcl_a", "soc_pct", "voltage_v"]);
+    // the new ones, as the rows hold them (remaining 140.00 Ah, ambient 20.0 °C, power stage 25.0 °C, 120 cycles)
+    let mut n = range.clone();
+    n["metrics"] = json!(["remaining_ah", "ambient_c", "mosfet_c", "cycles"]);
+    n["system_metrics"] = json!(["cell_max_v", "cell_min_v"]);
+    let v = rec::history_series(&c, &n).unwrap().value;
+    let first = |k: &str| v["packs"]["0"][k].as_array().unwrap().iter().find(|x| !x.is_null()).cloned().unwrap();
+    assert_eq!((first("remaining_ah"), first("ambient_c"), first("mosfet_c"), first("cycles")), (json!(140.0), json!(20.0), json!(25.0), json!(120.0)));
+    assert_eq!(keys(&v["system"]).len(), 8, "the six defaults and the two asked for");
+    assert_eq!(v["system"]["cell_max_v"].as_array().unwrap().iter().find(|x| !x.is_null()), Some(&json!(3.31)));
+    assert_eq!(rec::history_series(&c, &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 1), "system_metrics": ["soc_pct"] })).err().unwrap().code, Code::InvalidArgument);
+    // every series at once: the grid gets coarser, the caps hold
+    let mut all = range.clone();
+    all["metrics"] = json!(rec::METRICS);
+    all["system_metrics"] = json!(rec::SYSTEM_METRICS);
+    all["cells_pack"] = json!(1);
+    all["max_points"] = json!(2000);
+    let v = rec::history_series(&c, &all).unwrap().value;
+    crate::mcp::size::assert_fits("history_series", &v);
+    // the latest master row has its cell extremes
+    let l = rec::latest_values(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((l["system"]["cell_max_v"].as_f64(), l["system"]["cell_min_v"].as_f64()), (Some(3.31), Some(3.3)));
+}
+
+#[test]
+fn the_overview_gives_this_installations_recording_target_and_span() {
+    let dir = crate::fixture::temp_dir("tools-recording");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    let o = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let r = &o["recording"];
+    assert_eq!((r["enabled"].as_bool(), r["packs"].as_str(), r["system"].as_bool(), r["keep_full_days"].as_u64()), (Some(true), Some("all"), Some(true), Some(7)));
+    assert_eq!(r["extrema"]["packs"].as_array().unwrap().iter().map(|p| p["pack"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1]);
+    assert!(r["extrema"]["system"]["first_t"].is_string());
+    assert!(!o.to_string().contains("Private target"), "another key's target never");
+    // no packs, only the master's values
+    h.execute("UPDATE meta SET value = '{\"enabled\":true,\"system\":false,\"targets\":{\"inst-a\":{\"packs\":[],\"system\":true}}}' WHERE key = 'settings'", []).unwrap();
+    let r = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value["recording"].clone();
+    assert_eq!((r["packs"].clone(), r["system"].as_bool()), (json!([]), Some(true)));
+}
+
+/// The span of a long recording is two seeks per pack, never a walk over its rows.
+#[test]
+fn the_recordings_span_costs_two_seeks_whatever_its_length() {
+    let dir = crate::fixture::temp_dir("tools-span-seek");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let tx = h.unchecked_transaction().unwrap();
+    for i in 0..30_000i64 {
+        tx.execute("INSERT INTO pack(site, pack, t, session, n) VALUES (1, 0, ?1, 1, 1)", [-1_000_000 - i]).unwrap();
+    }
+    tx.commit().unwrap();
+    for sql in [inst::Q_PACK_FIRST, inst::Q_PACK_LAST] {
+        let mut st = h.prepare(sql).unwrap();
+        let t: i64 = st.query_row(params![1, 0], |r| r.get(0)).unwrap();
+        assert!(t == -1_000_000 - 29_999 || t > 0, "{t}");
+        assert!(st.get_status(rusqlite::StatementStatus::VmStep) < 100, "{sql}");
+    }
+    for sql in [inst::Q_SYSTEM_FIRST, inst::Q_SYSTEM_LAST] {
+        let mut st = h.prepare(sql).unwrap();
+        st.query_row([1], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(st.get_status(rusqlite::StatementStatus::VmStep) < 100, "{sql}");
+    }
+    let o = inst::installation_overview(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(o["recording"]["extrema"]["packs"][0]["first_t"], crate::mcp::out::t(-1_000_000 - 29_999));
+}
+
+#[test]
+fn a_snapshot_names_the_patch_it_was_read_under() {
+    let dir = crate::fixture::temp_dir("tools-read-under");
+    crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    // the fixture's patch text is not in the writer's shape: nothing of it
+    let list = inst::parameter_snapshots(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert!(list["snapshots"].as_array().unwrap().iter().all(|s| s["read_under"].is_null()));
+    let ok = json!({ "source": "master", "role": "master", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 }, "at": 5 });
+    let old = json!({ "source": "flash", "role": "pack", "release": "EMU1101-EXT Light 1.5.4", "caps": { "version": [1, 5] } });
+    m.execute("UPDATE param_snapshots SET patch = ?1 WHERE address = 0", [ok.to_string()]).unwrap();
+    m.execute("UPDATE param_snapshots SET patch = ?1 WHERE address = 1", [old.to_string()]).unwrap();
+    let list = inst::parameter_snapshots(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let items = list["snapshots"].as_array().unwrap();
+    let zero = items.iter().find(|s| s["address"] == 0).unwrap();
+    assert_eq!(zero["read_under"]["release"], "EMU1101-EXT Full 1.6.8");
+    assert_eq!(zero["read_under"]["image_flags"], 254);
+    let one = items.iter().find(|s| s["address"] == 1).unwrap();
+    assert_eq!((one["read_under"]["patch_version"].as_str(), one["read_under"]["image_flags"].is_null()), (Some("1.5"), true), "an old proof without flags");
+    let cmp = inst::parameter_snapshot(&c, &json!({ "installation": "inst-a", "id": zero["id"], "compare_to": one["id"] })).unwrap().value;
+    assert_eq!((cmp["snapshot"]["read_under"]["source"].as_str(), cmp["compare_to"]["read_under"]["source"].as_str()), (Some("master"), Some("flash")));
+}
+
+pub(crate) mod firmware_state {
+    use super::*;
+    use crate::mcp::tools::firmware;
+
+    fn run(dir: &std::path::Path) -> Value {
+        firmware::firmware_state(&ctx(dir, 10), &json!({ "installation": "inst-a" })).unwrap().value
+    }
+
+    fn fixture(name: &str) -> (std::path::PathBuf, Connection) {
+        let dir = crate::fixture::temp_dir(name);
+        crate::fixture::rich(&dir, POLICY);
+        let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+        (dir, m)
+    }
+
+    #[test]
+    fn evidence_of_a_board_with_the_same_suffix_is_another_boards() {
+        let (dir, m) = fixture("fw-suffix");
+        // the proof names a board whose serial ends like the current one's
+        m.execute("UPDATE patch_proof SET bms_serial = 'OTHER0006789' WHERE address = 0", []).unwrap();
+        m.execute("UPDATE firmware_seen SET ext_state = NULL, oem_major = NULL WHERE address = 0", []).unwrap();
+        m.execute("UPDATE param_snapshots SET patch = NULL", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["proof"]["board"].as_str(), p["summary"]["basis"].as_str()), (Some("previous"), Some("none")));
+        assert_eq!(p["proof"]["release"], "EMU1101-EXT Full 1.6.8");
+    }
+
+    #[test]
+    fn a_mismatched_tuple_is_not_listed() {
+        let (dir, m) = fixture("fw-tuple");
+        // the listed ID with another base
+        m.execute("UPDATE firmware_seen SET base_minor = 5 WHERE address = 0", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["observed"]["ext"]["release"].is_null(), p["observed"]["ext"]["build_id"].is_null(), p["observed"]["ext"]["build_ref"].as_str()), (true, true, Some("unlisted-1")));
+        assert_eq!(p["summary"]["release"], Value::Null);
+        assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "observed_vs_proof"));
+    }
+
+    #[test]
+    fn a_changed_board_moves_its_evidence_to_the_earlier_ones() {
+        let (dir, m) = fixture("fw-changed");
+        let fw = run(&dir);
+        let p = &fw["places"][1];
+        assert_eq!(p["earlier_boards"].as_array().unwrap().len(), 1);
+        assert_eq!((p["earlier_boards"][0]["board"].as_str(), p["earlier_boards"][0]["oem"]["version"].as_str()), (Some("unclear"), Some("16.05")));
+        assert_eq!(p["earlier_boards_more"], false);
+        for i in 0..6 {
+            m.execute("INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at) VALUES ('inst-a', 1, ?1, 16, 6, ?2)", params![100 + i, i]).unwrap();
+        }
+        let p = &run(&dir)["places"][1];
+        assert_eq!((p["earlier_boards"].as_array().unwrap().len(), p["earlier_boards_more"].as_bool()), (4, Some(true)));
+    }
+
+    #[test]
+    fn a_log_never_becomes_the_running_firmware() {
+        let (dir, m) = fixture("fw-log");
+        m.execute_batch(
+            "DELETE FROM firmware_seen WHERE address = 0; DELETE FROM patch_proof; UPDATE param_snapshots SET patch = NULL;
+             INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', 0, 9999999999999, 'flash', 'failed', 'x.log', 'EMU1101-EXT Full 1.6.8'),
+               ('inst-a', 2, 9999999999999, 'flash', 'ok', 'y.log', 'EMU1101-EXT Full 1.6.8');",
+        )
+        .unwrap();
+        let fw = run(&dir);
+        let p = &fw["places"][0];
+        assert_eq!((p["flash_logs"]["last_result"].as_str(), p["summary"]["release"].is_null(), p["summary"]["basis"].as_str()), (Some("failed"), true, Some("none")));
+        // a successful transfer is no running firmware either
+        assert_eq!(fw["places"][2]["summary"]["basis"], "none");
+    }
+
+    #[test]
+    fn a_later_flash_without_an_ext_read_back_and_a_negative_without_numbers() {
+        let (dir, m) = fixture("fw-negative");
+        // after a flash only the OEM half came back: the old EXT is gone; the stored proof stands until something else
+        m.execute("UPDATE firmware_seen SET ext_state = NULL, ext_format = NULL WHERE address = 0", []).unwrap();
+        m.execute("UPDATE param_snapshots SET patch = NULL", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["observed"]["ext"].is_null(), p["summary"]["basis"].as_str(), p["summary"]["oem_version"].as_str()), (true, Some("proof"), Some("16.06")));
+        // a negative without numbers overrides the proof
+        m.execute("UPDATE firmware_seen SET ext_state = 'negative', ext_at = 5 WHERE address = 0", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!(p["observed"]["ext"]["state"], "negative");
+        assert!(p["observed"]["ext"].get("patch_major").is_none());
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].is_null()), (Some("observed"), true));
+        assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "observed_vs_proof"));
+    }
+
+    /// A board read under EXT, then flashed with only the OEM half read back: the read's patch stays shown, marked as
+    /// from before the image changed, and no longer makes the summary; a proof from after the flash does.
+    #[test]
+    fn a_read_from_before_a_flash_never_makes_the_summary() {
+        let (dir, m) = fixture("fw-before-flash");
+        let patch = json!({ "source": "master", "role": "master", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 } });
+        m.execute("UPDATE param_snapshots SET patch = ?1 WHERE address = 0", [patch.to_string()]).unwrap();
+        let read_at: i64 = m.query_row("SELECT MAX(at) FROM param_snapshots WHERE address = 0 AND kind IN ('read', 'written')", [], |r| r.get(0)).unwrap();
+        // the flash began after the read: the row holds only the OEM read-back and the boundary
+        m.execute("DELETE FROM patch_proof", []).unwrap();
+        m.execute(
+            "UPDATE firmware_seen SET ext_state = NULL, ext_format = NULL, can_code = NULL, can_at = NULL, oem_at = ?1, image_at = ?2 WHERE address = 0",
+            params![read_at + 2000, read_at + 1000],
+        )
+        .unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].is_null(), p["summary"]["oem_version"].as_str()), (Some("observed"), true, Some("16.06")));
+        assert_eq!((p["parameter_read"]["before_image_change"].as_bool(), p["parameter_read"]["t"].is_string()), (Some(true), true));
+        assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "parameter_read_before_flash"));
+        // a proof set after the flash counts
+        m.execute("INSERT INTO patch_proof VALUES('inst-a', 0, 'SYN123456789', 'EMU1101-EXT Full 1.6.8', 'flash', ?1)", [read_at + 3000]).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].as_str()), (Some("proof"), Some("EMU1101-EXT Full 1.6.8")));
+        // the read's time is the snapshot's own
+        assert_eq!(p["parameter_read"]["t"], crate::mcp::out::t(read_at));
+    }
+
+    /// A file from before step 16 (no image boundary): an EXT read at 10, then a successful OEM flash logged at 20. The
+    /// log is the boundary: the read no longer makes the summary, before and after an OEM-only observation.
+    #[test]
+    fn an_upgraded_history_takes_a_later_flash_log_as_the_boundary() {
+        let (dir, m) = fixture("fw-upgraded");
+        let patch = json!({ "source": "live", "role": "pack", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 } });
+        m.execute_batch("DELETE FROM firmware_seen; DELETE FROM patch_proof; DELETE FROM logs; DELETE FROM param_snapshots WHERE address <> 0;").unwrap();
+        m.execute("UPDATE param_snapshots SET at = 10 + id, patch = ?1 WHERE address = 0", [patch.to_string()]).unwrap();
+        m.execute("INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', 0, 1000, 'flash', 'ok', 'x.log', '16.06.13')", []).unwrap();
+        let check = |dir: &std::path::Path| {
+            let p = run(dir)["places"][0].clone();
+            assert_ne!(p["summary"]["basis"], "parameter_read", "{p}");
+            assert_eq!(p["parameter_read"]["before_image_change"], true);
+            assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "parameter_read_before_flash"));
+        };
+        check(&dir);
+        // a scan after the upgrade fills only the OEM half, without a boundary
+        m.execute("INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at, oem_seq, oem_source) VALUES ('inst-a', 0, 1, 16, 6, 2000, 1, 'scan')", []).unwrap();
+        check(&dir);
+    }
+
+    /// The proof a flash or recovery writes has the boundary's own time (`replace_image_evidence`): it counts.
+    #[test]
+    fn the_proof_written_with_the_boundary_counts() {
+        let (dir, m) = fixture("fw-proof-boundary");
+        m.execute_batch(
+            "DELETE FROM logs; UPDATE param_snapshots SET patch = NULL;
+             UPDATE firmware_seen SET oem_major = NULL, oem_minor = NULL, oem_at = NULL, can_code = NULL, can_at = NULL, ext_state = NULL, ext_format = NULL, image_at = 5000000 WHERE address = 0;
+             UPDATE patch_proof SET at = 5000000 WHERE address = 0;",
+        )
+        .unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].as_str(), p["proof"]["before_image_change"].as_bool()), (Some("proof"), Some("EMU1101-EXT Full 1.6.8"), Some(false)));
+        m.execute("UPDATE patch_proof SET at = 4999999 WHERE address = 0", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["proof"]["before_image_change"].as_bool()), (Some("none"), Some(true)));
+    }
+
+    /// The same identity with only another reported revision is listed alike live, stored and in the master read (the
+    /// flash crate's tuple), and the revision is reported apart.
+    #[test]
+    fn a_revision_only_difference_is_listed_alike_everywhere() {
+        let (dir, m) = fixture("fw-revision");
+        m.execute("UPDATE firmware_seen SET patch_rev = 9 WHERE address = 0", []).unwrap();
+        m.execute("UPDATE master_read SET data = json_set(data, '$.patch', '1.6.9') WHERE installation = 'inst-a'", []).unwrap();
+        let v = run(&dir);
+        let e = &v["places"][0]["observed"]["ext"];
+        assert_eq!((e["release"].as_str(), e["patch_rev"].as_u64()), (Some("EMU1101-EXT Full 1.6.8"), Some(9)));
+        assert_eq!(v["master"]["release"], "EMU1101-EXT Full 1.6.8");
+        let live = crate::catalog::ext_view(&crate::catalog::ExtSeen::Proven(openbms_proto::ExtInfo::parse(&[0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x09, 0xDF, 0xEC, 0x54, 0x1B, 0xB3, 0x19, 0xD0, 0x39, 0xFE, 0x00, 0x7F]).unwrap()), &mut Default::default());
+        assert_eq!((live["release"].as_str(), live["patch_rev"].as_u64()), (Some("EMU1101-EXT Full 1.6.8"), Some(9)));
+    }
+
+    #[test]
+    fn the_result_names_its_installation_for_the_check_before_publishing() {
+        let (dir, _m) = fixture("fw-scope");
+        let out = firmware::firmware_state(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap();
+        assert_eq!(out.insts, vec!["inst-a".to_string()]);
+        let mut c = ctx(&dir, 10);
+        c.policy.scope = crate::policy::Scope::Only { installations: ["inst-b".to_string()].into() };
+        assert_eq!(firmware::firmware_state(&c, &json!({ "installation": "inst-a" })).err().unwrap().code, Code::UnknownInstallation);
+    }
+
+    /// 16 places, each with every kind of evidence: a parameter read with its patch on the current board, a proof,
+    /// a hard stop, an open record, a log, a listed (even places) or an unlisted build, four earlier boards of unlisted
+    /// builds and more; long serials. Returns the data folder (policy `policy`).
+    pub(crate) fn worst(name: &str, policy: &str) -> std::path::PathBuf {
+        let dir = crate::fixture::temp_dir(name);
+        crate::fixture::rich(&dir, policy);
+        let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+        let tx = m.unchecked_transaction().unwrap();
+        tx.execute_batch("DELETE FROM param_snapshots;").unwrap();
+        let patch = json!({ "source": "master", "role": "pack", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 }, "at": 2 }).to_string();
+        tx.execute_batch("DELETE FROM boards; DELETE FROM firmware_seen; DELETE FROM patch_proof; DELETE FROM bootloader_pending; DELETE FROM hard_stop_seen;").unwrap();
+        for a in 0..16i64 {
+            let serial = format!("SYN-WORST-{a:02}-0000");
+            tx.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES (?1, 'inst-a', ?2, ?3, 1, 2, 1)", params![1000 + a, a, serial]).unwrap();
+            tx.execute("INSERT INTO patch_proof VALUES('inst-a', ?1, ?2, 'EMU1101-EXT Full 1.6.8', 'flash', 3)", params![a, serial]).unwrap();
+            tx.execute("INSERT INTO hard_stop_seen VALUES('inst-a', ?1, ?2, ?3, 1, 4)", params![a, 1000 + a, serial]).unwrap();
+            tx.execute("INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES('x', ?1, 'EMU1101-EXT Full 1.6.8', 5, ?2, 'inst-a')", params![a, serial]).unwrap();
+            tx.execute("INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', ?1, 6, 'flash', 'ok', ?2, 'EMU1101-EXT Full 1.6.8')", params![a, format!("w{a}.log")]).unwrap();
+            tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block, patch) VALUES ('inst-a', ?1, ?2, 7, 'read', ?3, ?4)", params![a, serial, crate::fixture::param_block(a as u8, [0xFF; 8]), patch]).unwrap();
+            for (k, board) in [1000 + a, 2000 + a, 3000 + a, 4000 + a, 5000 + a, 6000 + a].into_iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at, oem_source, can_code, can_at, ext_state, ext_format, base_major, base_minor,
+                       base_rev, patch_major, patch_minor, patch_rev, build_id, image_flags, read_caps, ext_at, ext_source)
+                     VALUES ('inst-a', ?1, ?2, 255, 99, ?3, 'master_profile', 1, ?3, 'proven', 5, 255, 255, 254, 255, 255, 255, ?4, 255, 127, ?3, 'master_profile')",
+                    params![a, board, 9_999_999_999_999i64 - k as i64, format!("{:016x}", board * 7919)],
+                )
+                .unwrap();
+            }
+            if a % 2 == 0 {
+                // the current board runs a listed build
+                tx.execute("UPDATE firmware_seen SET base_major = 16, base_minor = 6, base_rev = 13, patch_major = 1, patch_minor = 6, patch_rev = 8, build_id = 'dfec541bb319d039', image_flags = 254 WHERE board = ?1", [1000 + a]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_worst_case_fits() {
+        let dir = worst("fw-size", POLICY);
+        let v = run(&dir);
+        assert_eq!(v["places"].as_array().unwrap().len(), 16);
+        let p = &v["places"][0];
+        assert_eq!((p["parameter_read"]["release"].as_str(), p["observed"]["ext"]["release"].as_str()), (Some("EMU1101-EXT Full 1.6.8"), Some("EMU1101-EXT Full 1.6.8")));
+        assert!(v["places"][1]["observed"]["ext"]["build_ref"].is_string());
+        assert_eq!(v["places"][15]["earlier_boards"].as_array().unwrap().len(), 4);
+        crate::mcp::size::assert_fits("firmware_state", &v);
+    }
+}

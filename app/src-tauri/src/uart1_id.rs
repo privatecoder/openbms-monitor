@@ -112,7 +112,7 @@ pub(crate) fn read(state: &AppState, link: &Link, bus: Bus, address: u8) -> Resu
     // for this very read and the read kept with it
     // another board than at the last read here: its finding is dropped; at the master also the profile, so the
     // identity is asked again for this read (a replaced master never keeps its predecessor's flags)
-    bank::board_read(state, link.gen, address, bms_serial.as_deref());
+    bank::board_read(state, link.gen, address, string2(serials.as_ref()));
     crate::profile::reask_identity(state, &link, address);
     let patch = crate::profile::pack_patch(state, &link, address, bms_serial.as_deref());
     if let (Some(s), Some(serial)) = (&serials, &bms_serial) {
@@ -120,7 +120,7 @@ pub(crate) fn read(state: &AppState, link: &Link, bus: Bus, address: u8) -> Resu
         if let (Some(inst), Some((refs, places))) = (link.installation.as_deref(), facts) {
             match verdict(inst, address, serial, &refs, &places) {
                 Verdict::Known => {
-                    bank::uart1_known(state, &link, address);
+                    bank::uart1_known(state, &link, address, serial);
                     // this board is checked just now: kept also while another pack of the connection is foreign
                     let now = now_ms();
                     let id = for_link_checked(state, &link, "parameter snapshot", |st, inst| st.add_param_snapshot_serial(inst, address, serial, SnapshotKind::Read, &parameters.block, now));
@@ -168,18 +168,28 @@ fn verdict(inst: &str, address: u8, serial: &str, refs: &[BoardRef], places: &[S
     }
 }
 
+/// What a serial read over the binary service showed of String 2 (`bank::String2`): no read or no answer decides
+/// nothing; an answer without canonical bytes is a board without a usable serial.
+fn string2(s: Option<&Serials>) -> bank::String2<'_> {
+    match s {
+        Some(s) if !matches!(s.bms, openbms_proto::SerialValue::NoAnswer | openbms_proto::SerialValue::Unavailable) => bank::String2::answered(s.canonical.as_deref()),
+        _ => bank::String2::NoAnswer,
+    }
+}
+
 /// The String 2 of a strictly known board at `address` over the CAN socket, read now (the parameter read's rule for a
 /// kept snapshot): None for any other answer. A board not yet confirmed is noted for „Übernehmen“ as on every read.
 pub(crate) fn known_serial(state: &AppState, link: &Link, bus: Bus, address: u8) -> Option<String> {
     let inst = link.installation.as_deref()?;
     let s = with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(read_serials(&mut Conn { c, bus }, address))).ok()?.ok()?;
     bank::set_uart1(state, link.gen, address, offered(&s.bms));
+    // an answer without a canonical String 2 is another board too, before the early return
+    crate::profile::observe_board(state, link, address, string2(Some(&s)));
     let serial = s.canonical.clone()?;
-    crate::profile::observe_board(state, link, address, Some(&serial));
     let (refs, places) = crate::maint::with_store(state, |st| Ok((st.current_refs(inst)?, st.serial_places(&serial)?))).ok()?;
     match verdict(inst, address, &serial, &refs, &places) {
         Verdict::Known => {
-            bank::uart1_known(state, link, address);
+            bank::uart1_known(state, link, address, &serial);
             Some(serial)
         }
         Verdict::Unconfirmed(why, other) => {
@@ -198,7 +208,7 @@ pub(crate) fn serial_numbers(state: &AppState, link: &Link, bus: Bus, address: u
     bank::set_uart1(state, link.gen, address, offered(&s.bms));
     // the board seen at this address on this connection (`bank::board_read`): another one later drops this one's
     // firmware finding; at the master also its profile
-    crate::profile::observe_board(state, link, address, s.canonical.as_deref());
+    crate::profile::observe_board(state, link, address, string2(Some(&s)));
     // the master's String 1 as before when the binary one is missing
     if address == 0 && !matches!(s.battery, SerialValue::Set { .. }) {
         if let Ok(b) = with_conn(&state.conn, &state.flashing, |c| c.master_battery_serial()) {
@@ -212,7 +222,7 @@ pub(crate) fn serial_numbers(state: &AppState, link: &Link, bus: Bus, address: u
             let facts = crate::maint::with_store(state, |st| Ok((st.current_refs(inst)?, st.serial_places(serial)?))).map_err(|e| format!("{e:?}"))?;
             let v = verdict(inst, address, serial, &facts.0, &facts.1);
             if v == Verdict::Known {
-                bank::uart1_known(state, link, address);
+                bank::uart1_known(state, link, address, serial);
             }
             match v {
                 Verdict::Unconfirmed(why, other) => Some(bank::uart1_unconfirmed(state, link, address, serial, &s.battery, why, other)),
@@ -254,11 +264,15 @@ pub(crate) struct Session<T = ParamWrite> {
     pub gone: Vec<BoardRef>,
     /// the target is not (yet) one to write to: noted for „Übernehmen“
     pub unconfirmed: Option<(String, Why, Option<Other>)>,
+    /// what the target's String 2 read showed of the board, refused or not (`keep` reports it first)
+    pub seen: bank::String2Read,
+    /// String 2 replies from the other places checked for a duplicate.
+    pub others: Vec<(u8, bank::String2Read)>,
 }
 
 impl<T> Default for Session<T> {
     fn default() -> Self {
-        Session { result: None, serial: None, snaps: vec![], gone: vec![], unconfirmed: None }
+        Session { result: None, serial: None, snaps: vec![], gone: vec![], unconfirmed: None, others: vec![], seen: bank::String2Read::NoAnswer }
     }
 }
 
@@ -315,13 +329,18 @@ impl<'a> Expected<'a> {
     }
 }
 
-fn target_serial(dev: &mut impl Dev, address: u8) -> Result<String, String> {
-    match dev.serial(address, uart1::CMD_STRING2) {
+/// The target's checkable String 2 (or the refusal), and what the same read showed of the board (`bank::String2Read`),
+/// refused or not.
+fn target_seen(dev: &mut impl Dev, address: u8) -> (Result<String, String>, bank::String2Read) {
+    let r = dev.serial(address, uart1::CMD_STRING2);
+    let seen = bank::String2Read::of_uart1(&r);
+    let serial = match r {
         Ok(raw) => serial::canonical(&raw).ok_or_else(|| uart1_refusal("unchecked")),
         Err(openbms_transport::Error::Proto(openbms_proto::Error::Uart1(0x81))) => Err(uart1_refusal("no-identity")),
         Err(e) if broken(&e) => Err(crate::error_text(e)),
         Err(_) => Err(uart1_refusal("no-answer")),
-    }
+    };
+    (serial, seen)
 }
 
 /// What the identity check found: the target's checked String 2, or the refusal (nothing went to the target); either
@@ -329,6 +348,10 @@ fn target_serial(dev: &mut impl Dev, address: u8) -> Result<String, String> {
 #[derive(Debug)]
 pub(crate) struct IdCheck {
     pub serial: Result<String, String>,
+    /// what the target's String 2 read showed of the board (also before a refusal)
+    pub seen: bank::String2Read,
+    /// String 2 replies from the other places checked for a duplicate.
+    pub others: Vec<(u8, bank::String2Read)>,
     pub gone: Vec<BoardRef>,
     pub unconfirmed: Option<(String, Why, Option<Other>)>,
 }
@@ -337,7 +360,7 @@ pub(crate) struct IdCheck {
 /// the installation's, the fresh String 2 is canonical and the expected one, the current board of this address, and of
 /// no other address (other places that list it are asked). Only device I/O and comparisons; `facts` came from the store.
 pub(crate) fn identity(dev: &mut impl Dev, inst: &str, address: u8, expected: Expected, facts: &Facts) -> IdCheck {
-    let mut out = IdCheck { serial: Err(String::new()), gone: vec![], unconfirmed: None };
+    let mut out = IdCheck { serial: Err(String::new()), others: vec![], seen: bank::String2Read::NoAnswer, gone: vec![], unconfirmed: None };
     let refuse = |mut out: IdCheck, e: String| {
         out.serial = Err(e);
         out
@@ -347,7 +370,9 @@ pub(crate) fn identity(dev: &mut impl Dev, inst: &str, address: u8, expected: Ex
         Err(e) if broken(&e) => return refuse(out, crate::error_text(e)),
         _ => {}
     }
-    let serial = match target_serial(dev, address) {
+    let (serial, seen) = target_seen(dev, address);
+    out.seen = seen;
+    let serial = match serial {
         Ok(serial) => serial,
         Err(e) => return refuse(out, e),
     };
@@ -368,7 +393,9 @@ pub(crate) fn identity(dev: &mut impl Dev, inst: &str, address: u8, expected: Ex
     }
     // (d): another place lists the same board as current; only another canonical String 2 there clears it
     for r in &s.elsewhere {
-        match dev.serial(r.address, uart1::CMD_STRING2) {
+        let reply = dev.serial(r.address, uart1::CMD_STRING2);
+        out.others.push((r.address, bank::String2Read::of_uart1(&reply)));
+        match reply {
             Ok(other) => match serial::canonical(&other) {
                 Some(o) if o == serial => return refuse(out, serde_json::json!({ "kind": "uart1", "error": "duplicate", "address": r.address }).to_string()),
                 Some(_) => out.gone.push(r.clone()),
@@ -389,7 +416,7 @@ pub(crate) fn identity(dev: &mut impl Dev, inst: &str, address: u8, expected: Ex
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_session(dev: &mut impl Dev, inst: &str, address: u8, expected: Option<&str>, facts: &Facts, base: Values, edited: Values, restore: bool) -> Session {
     let id = identity(dev, inst, address, Expected::Column(expected), facts);
-    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, ..Default::default() };
+    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, others: id.others, ..Default::default() };
     let serial = match id.serial {
         Ok(s) => s,
         Err(e) => {
@@ -413,10 +440,12 @@ pub(crate) fn prepare(state: &AppState, link: &Link, address: u8, expected: Expe
     // A write may be the first action to see a real String 2. Bind the firmware before deriving any write rules.
     // The strict session still checks its target again immediately before the write.
     if expected.serial().is_some_and(|s| !bank::board_matches(state, link.gen, address, s)) {
-        let serial = with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(target_serial(&mut Conn { c, bus: Bus::CanSocketBus }, address)))??;
-        bank::board_read(state, link.gen, address, Some(&serial));
-        crate::profile::reask_identity(state, link, address);
+        let (serial, seen) = with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(target_seen(&mut Conn { c, bus: Bus::CanSocketBus }, address)))?;
+        // what the read showed of the board, before a refusal too
+        bank::board_read(state, link.gen, address, seen.as_read());
+        let serial = serial?;
         expected.check(&serial)?;
+        crate::profile::reask_identity(state, link, address);
     }
     let facts = crate::maint::with_store(state, |s| {
         Ok(Facts {
@@ -478,6 +507,11 @@ fn with_gen(e: String, gen: u64) -> String {
 /// After the port session: the places shown to be gone (only the rows checked, with their time), the snapshots with the
 /// checked String 2, and an unconfirmed target for „Übernehmen“.
 pub(crate) fn keep<T>(state: &AppState, link: &Link, address: u8, session: &Session<T>) {
+    // what the session's String 2 read showed of the board first (a blank or another board ends the one bound)
+    bank::board_read(state, link.gen, address, session.seen.as_read());
+    for (other, seen) in &session.others {
+        bank::board_read(state, link.gen, *other, seen.as_read());
+    }
     let now = now_ms();
     for g in &session.gone {
         for_link(state, link, "board gone", |s, inst| s.board_gone(inst, g.address, g.id, g.current_at, now));
@@ -518,6 +552,20 @@ fn mark_gone(state: &AppState, installation: &str, address: u8, board: i64, at: 
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// What the CAN socket's serial read tells the bank about the board, before any early return: an answer without
+    /// canonical bytes is a board without a usable serial; no answer or a command not offered decides nothing.
+    #[test]
+    fn a_noncanonical_answer_is_a_board_without_a_serial() {
+        let s = |bms: SerialValue, canonical: Option<&str>| Serials { bms, battery: SerialValue::NoAnswer, canonical: canonical.map(String::from) };
+        let set = SerialValue::Set { value: " SYN-A".into(), truncated: false };
+        assert_eq!(string2(Some(&s(set.clone(), None))), bank::String2::Blank);
+        assert_eq!(string2(Some(&s(SerialValue::Empty, None))), bank::String2::Blank);
+        assert_eq!(string2(Some(&s(set, Some("SYN-A")))), bank::String2::Real("SYN-A"));
+        assert_eq!(string2(Some(&s(SerialValue::NoAnswer, None))), bank::String2::NoAnswer);
+        assert_eq!(string2(Some(&s(SerialValue::Unavailable, None))), bank::String2::NoAnswer);
+        assert_eq!(string2(None), bank::String2::NoAnswer);
+    }
 
     pub(crate) fn raw(text: &str) -> Vec<u8> {
         let mut v = text.as_bytes().to_vec();
@@ -598,6 +646,52 @@ pub(crate) mod tests {
         b.reads = vec![Ok(block(1, 3600)), Ok(block(1, readback))];
         b.write = Some(Ok(()));
         b
+    }
+
+    /// The strict check reports what its String 2 read showed of the board, also when it refuses: a blank target, and
+    /// another real board than the expected one.
+    #[test]
+    fn the_strict_check_reports_the_board_it_saw_when_it_refuses() {
+        let f = facts(vec![board(1, "SYN-1", Some(true))]);
+        let mut b = good(3600);
+        b.strings2.insert(1, Some(vec![b' '; 30]));
+        let id = identity(&mut b, "A", 1, Expected::Board("SYN-1"), &f);
+        assert!(id.serial.is_err());
+        assert_eq!(id.seen, bank::String2Read::Blank);
+        let mut b = good(3600);
+        b.strings2.insert(1, Some(raw("SYN-X")));
+        let id = identity(&mut b, "A", 1, Expected::Board("SYN-1"), &f);
+        assert!(id.serial.is_err());
+        assert_eq!(id.seen, bank::String2Read::Real("SYN-X".into()));
+        let s = write_session(&mut b, "A", 1, Some("SYN-1"), &f, Parameters::parse(&block(1, 3600).block).unwrap().values(), Parameters::parse(&block(1, 3600).block).unwrap().values(), false);
+        assert_eq!(s.seen, bank::String2Read::Real("SYN-X".into()), "carried into the session for `keep`");
+    }
+
+    #[test]
+    fn a_refused_session_invalidates_the_board_without_starting_an_identity_probe() {
+        let state = AppState::default();
+        crate::new_link(&state, None);
+        let link = crate::link_now(&state);
+        bank::begin(&state, link.gen, false, None);
+        bank::set_profile(&state, link.gen, crate::profile::of("test", Bus::CanSocketBus, None));
+        let f = facts(vec![board(1, "SYN-1", Some(true)), board(4, "SYN-1", Some(true))]);
+        for address in [1, 4] {
+            bank::board_read(&state, link.gen, address, bank::String2::Real("SYN-1"));
+            bank::uart1_known(&state, &link, address, "SYN-1");
+            let mut dev = good(3600);
+            dev.strings2.insert(address, Some(raw(if address == 1 { "SYN-X" } else { "" })));
+            let (base, edited) = edit(&block(1, 3600), 3650);
+            let session = write_session(&mut dev, "A", 1, Some("SYN-1"), &f, base, edited, false);
+            assert!(matches!(session.result, Some(Err(_))));
+            assert!(dev.written.is_empty());
+            let before = state.ai_live.copy();
+            assert!(before.meta[&address].board.bound.is_some());
+            keep(&state, &link, 1, &session);
+            let after = state.ai_live.copy();
+            assert_eq!(after.meta[&address].board.bound, None);
+            // probe_pack_on takes a ticket before touching the connection, even if it cannot open it.
+            assert_eq!(after.seq, before.seq, "no follow-up probe");
+        }
     }
 
     fn kinds(s: &Session) -> Vec<SnapshotKind> {

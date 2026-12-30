@@ -1052,7 +1052,8 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             (None, None) => vec![],
         };
         let now = crate::history::now_ms();
-        let pending = s.add_pending_with(&key, address, &info.release, target.as_deref(), now, |s| s.replace_image_evidence(&places, None, now).map(|_| ()))?;
+        // the image evidence of its places ends here, what they were seen running included (`replace_image_evidence`)
+        let pending = s.add_pending_with(&key, address, &info.release, target.as_deref(), installation.as_deref(), now, |s| s.replace_image_evidence(&places, None, now).map(|_| ()))?;
         Ok((pending, places))
     }).map_err(to_text)?;
     maint::event(&state, installation.as_deref(), &format!("flash start address={address} release={} custom={} bank={bank} marker={} places={} log={}", info.release, info.custom, marker.unwrap_or("-"), places.len(), log_path.display()));
@@ -1093,6 +1094,8 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
         let mut evidence = ImageEvidence { ambiguous: places.len() > 1, ..Default::default() };
         let mut stored_proof = false;
         let mut board = None;
+        // what the board reports after the flash: its String 2 (an after-only serial too), 0x51 and its 64/03 if it answered
+        let mut readback = None;
         if let Ok(Ok(r)) = &result {
             let serial_after = if in_series.is_some() { maint::canonical_string2(&mut link, address) } else { maint::string2(&mut link, address) };
             let found_after = crate::bench::rs485_marker(&mut link, address);
@@ -1104,6 +1107,7 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             }
             let _ = writeln!(log, "IDENTITY after={} expected={} answered={answered}", found_after.info.map(|i| format!("{} {}", i.version(), i.build_id_hex())).unwrap_or_else(|| "-".into()), known::patch_by_code(&info.sha256).map_or("-", |b| b.build_id));
             board = proof_serial(stored.as_deref(), serial_after.clone());
+            readback = serial_after.clone().map(|s| (s, crate::ai_live::device_of(&r.after), found_after.info.map(|i| crate::ai_live::info_seen(&i))));
             let before = flash_check::Side::new(stored.clone(), Some(&found_before), None, &r.state_before);
             // the post-flash check compares later reads against this state (`firmware_recheck`)
             if let Some(i) = installation.as_deref() {
@@ -1135,6 +1139,23 @@ pub async fn firmware_start(app: AppHandle, state: State<'_, AppState>, port: St
             match update {
                 Ok((ambiguous, stored)) => { evidence.ambiguous |= ambiguous; stored_proof = stored; kept = false; }
                 Err(e) => evidence.error = Some(store_error(e)),
+            }
+        }
+        // the firmware it was seen running (D6): only for an installation-bound flash (one owner) and only when the
+        // String 2 read back is the place's current board; OEM always, EXT only when it answered (the start removed the
+        // old row, so nothing of the image before comes back). A failure only loses this evidence.
+        if let (Some(inst), Some((serial, (oem, can), ext))) = (installation.as_deref(), &readback) {
+            let kept = maint::with_store_arc(&store, |s| s.atomic(|s| {
+                let Some(board) = s.firmware_board(inst, address, serial)? else { return Ok(()) };
+                let now = crate::history::now_ms();
+                s.put_firmware_oem(inst, address, board, *oem, *can, now, 0, "flash")?;
+                if let Some(seen) = ext {
+                    s.put_firmware_ext(inst, address, board, seen, now, 0, "flash")?;
+                }
+                Ok(())
+            }));
+            if let Err(e) = kept {
+                let _ = writeln!(log, "FIRMWARE-SEEN not kept: {e:?}");
             }
         }
         // owed by an image with the patch functions, for its place (a bench board known nowhere has none)

@@ -57,6 +57,16 @@ pub struct PackCols {
     pub delta: Vec<Option<f64>>,
     pub temp_max: Vec<Option<f64>>,
     pub temp_min: Vec<Option<f64>>,
+    /// only with `series_with(.., extra)` (the MCP server): remaining capacity (mean, Ah), ambient and power stage
+    /// temperature (max, °C), cycles (max)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remaining: Vec<Option<f64>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ambient: Vec<Option<f64>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mosfet: Vec<Option<f64>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cycles: Vec<Option<f64>>,
 }
 
 #[derive(Serialize, Default)]
@@ -167,6 +177,12 @@ pub const IN_SITE: &str = "site = (SELECT id FROM sites WHERE site = ?1)";
 /// which must not present a carried value as a measurement).
 #[allow(clippy::too_many_arguments)]
 pub fn series(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], cells_pack: Option<u8>, max_points: usize, bridge: bool) -> Result<Series, String> {
+    series_with(db, site, from, to, packs, cells_pack, max_points, bridge, false)
+}
+
+/// `series`, and with `extra` also the pack columns the charts do not draw (`PackCols::remaining` and on).
+#[allow(clippy::too_many_arguments)]
+pub fn series_with(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], cells_pack: Option<u8>, max_points: usize, bridge: bool, extra: bool) -> Result<Series, String> {
     let to = to.max(from + 1);
     let sessions = "session IN (SELECT id FROM sessions WHERE site = ?1)";
     let in_site = IN_SITE;
@@ -193,23 +209,26 @@ pub fn series(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], cel
 
     let mut packs_out = BTreeMap::new();
     {
-        // current, soc, voltage, cell max, cell min, cell difference, warmest, coldest
-        let mut cols: BTreeMap<u8, [Col; 8]> = BTreeMap::new();
+        // current, soc, voltage, cell max, cell min, cell difference, warmest, coldest; remaining, ambient, power stage,
+        // cycles
+        let mut cols: BTreeMap<u8, [Col; 12]> = BTreeMap::new();
         let mut st = db
-            .prepare(&format!("SELECT pack, t, n, current, soc, voltage, cell_max, cell_min, temp_max, temp_min FROM pack WHERE {in_site} AND {in_packs} AND t >= ?2 AND t <= ?3"))
+            .prepare(&format!(
+                "SELECT pack, t, n, current, soc, voltage, cell_max, cell_min, temp_max, temp_min, remaining, ambient, mosfet, cycles FROM pack WHERE {in_site} AND {in_packs} AND t >= ?2 AND t <= ?3"
+            ))
             .map_err(e2s)?;
         let mut q = st.query(params![site, from, to]).map_err(e2s)?;
         while let Some(r) = q.next().map_err(e2s)? {
             let p: u8 = r.get(0).map_err(e2s)?;
             let Some(b) = grid.bucket(r.get(1).map_err(e2s)?) else { continue };
             let w: i64 = r.get(2).map_err(e2s)?;
-            let mut v = [None; 7];
+            let mut v = [None; 11];
             for (i, x) in v.iter_mut().enumerate() {
                 *x = r.get::<_, Option<i64>>(3 + i).map_err(e2s)?;
             }
-            let [cur, soc, volt, cmax, cmin, tmax, tmin] = v;
+            let [cur, soc, volt, cmax, cmin, tmax, tmin, rem, amb, mos, cyc] = v;
             let c = cols.entry(p).or_insert_with(|| std::array::from_fn(|_| Col::new(n)));
-            for (i, x) in [cur, soc, volt, cmax, cmin, cmax.zip(cmin).map(|(a, b)| a - b), tmax, tmin].into_iter().enumerate() {
+            for (i, x) in [cur, soc, volt, cmax, cmin, cmax.zip(cmin).map(|(a, b)| a - b), tmax, tmin, rem, amb, mos, cyc].into_iter().enumerate() {
                 c[i].acc[b].add(x, w);
             }
         }
@@ -225,6 +244,10 @@ pub fn series(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], cel
                     delta: c[5].finish(Reduce::Max, 1.0, bridge),
                     temp_max: c[6].finish(Reduce::Max, 10.0, bridge),
                     temp_min: c[7].finish(Reduce::Min, 10.0, bridge),
+                    remaining: if extra { c[8].finish(Reduce::Mean, 100.0, bridge) } else { vec![] },
+                    ambient: if extra { c[9].finish(Reduce::Max, 10.0, bridge) } else { vec![] },
+                    mosfet: if extra { c[10].finish(Reduce::Max, 10.0, bridge) } else { vec![] },
+                    cycles: if extra { c[11].finish(Reduce::Max, 1.0, bridge) } else { vec![] },
                 },
             );
         }

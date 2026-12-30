@@ -128,11 +128,192 @@ pub struct Generation {
     pub roster: Vec<u8>,
     pub packs: BTreeMap<u8, PackState>,
     pub system: Part<SystemValues>,
+    /// what was observed about each address apart from its answers (`PackMeta`): never adds an entry to `packs`, so
+    /// `connected`, the roster's coverage and freshness stay the answers' alone
+    pub meta: BTreeMap<u8, PackMeta>,
+    /// the counter of this generation's tickets (`Ticket::seq`)
+    pub seq: u64,
+    /// the recorder as it last reported (`Recording`); shown only for this link and installation
+    pub recording: Option<Recording>,
+    /// the boards (address, token) the app read 0x51 of once on this link (`ai_live::Cache::claim_oem_read`)
+    pub oem_asked: std::collections::BTreeSet<(u8, u64)>,
+    /// Verified serial renames on this link map new tokens to the board's original 0x51 reservation key.
+    pub oem_aliases: BTreeMap<(u8, u64), u64>,
+}
+
+/// The recorder's state, as `history.rs` reports it on every row written and on every change of target, hold,
+/// start, stop and connection.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recording {
+    pub enabled: bool,
+    pub active: bool,
+    pub held: bool,
+    /// "pending" | "confirm" | "foreign"
+    pub held_reason: Option<&'static str>,
+    /// the link generation it records for (None: no connection)
+    pub link: Option<u64>,
+    /// the installation of that connection
+    pub site: Option<String>,
+    /// this installation's target: None every pack, a list only those (empty: none); the master's values
+    pub packs: Option<Vec<u8>>,
+    pub system: bool,
+    pub interval_s: u64,
+    pub first_row: Option<i64>,
+    pub last_row: Option<i64>,
+    pub saved_packs: Vec<u8>,
+    pub saved_system: bool,
+}
+
+/// The recorder of this link and installation, else null (another installation's, or none connected).
+fn recording(g: &Generation) -> Value {
+    let Some(r) = g.recording.as_ref().filter(|r| r.link == Some(g.link) && g.installation.is_some() && r.site == g.installation) else { return Value::Null };
+    json!({
+        "enabled": r.enabled, "active": r.active, "held": r.held, "held_reason": crate::catalog::known(r.held_reason, &["pending", "confirm", "foreign"]),
+        "packs": r.packs.as_ref().map_or(json!("all"), |p| json!(p)), "system": r.system, "interval_s": r.interval_s,
+        "first_row_t": out::t_opt(r.first_row), "last_row_t": out::t_opt(r.last_row), "saved_packs": r.saved_packs, "saved_system": r.saved_system,
+    })
 }
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default() }
+    }
+}
+
+/// Taken *before* the exchange an observation comes from: the link, the polling set (where the producer has one), the
+/// address, its board revision then and an order number. An observation is accepted only while link, poll and board
+/// revision are still the cache's, and only when it is newer than the one it replaces (D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub link: u64,
+    pub poll: Option<u64>,
+    pub address: u8,
+    pub board_rev: u64,
+    pub seq: u64,
+}
+
+/// Why an observation has no value: a fixed word, never a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailKind {
+    Silent,
+    Refused,
+    Malformed,
+    Unsupported,
+    WriteUnverified,
+}
+
+impl FailKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailKind::Silent => "silent",
+            FailKind::Refused => "refused",
+            FailKind::Malformed => "malformed",
+            FailKind::Unsupported => "unsupported",
+            FailKind::WriteUnverified => "write_unverified",
+        }
+    }
+}
+
+/// Where an observation came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObsSource {
+    /// the pack search (0x51)
+    Scan,
+    /// the read-back after a flash
+    Flash,
+    /// the Home Assistant feed
+    Feed,
+    /// a pack's own 64/03
+    PackProbe,
+    /// the CAN socket master's profile read
+    MasterProfile,
+    /// the CAN protocol's read-back after setting it (0xA6)
+    Setting,
+}
+
+impl ObsSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObsSource::Scan => "scan",
+            ObsSource::Flash => "flash",
+            ObsSource::Feed => "feed",
+            ObsSource::PackProbe => "pack_probe",
+            ObsSource::MasterProfile => "master_profile",
+            ObsSource::Setting => "setting",
+        }
+    }
+}
+
+/// One observation: its value (or why there is none), the ticket it was taken under, when it came (local and wall
+/// clock), its source, and the seq the store acknowledged for it (`stored_seq`; None: not stored).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Obs<T> {
+    pub value: Result<T, FailKind>,
+    pub ticket: Ticket,
+    pub at: Instant,
+    pub at_ms: i64,
+    pub source: ObsSource,
+    pub stored_seq: Option<u64>,
+}
+
+impl<T> Obs<T> {
+    pub fn new(value: T, ticket: Ticket, source: ObsSource, at: Instant, at_ms: i64) -> Self {
+        Obs { value: Ok(value), ticket, at, at_ms, source, stored_seq: None }
+    }
+    pub fn age_s(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.at).as_secs()
+    }
+}
+
+/// An address's firmware as observed on this link: the 0x51 OEM version (major, minor), its CAN protocol code (None:
+/// a text the catalog does not offer), and the 64/03 identity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Firmware {
+    pub oem: Option<Obs<(u8, u8)>>,
+    pub can: Option<Obs<Option<u8>>>,
+    pub ext: Option<Obs<crate::catalog::ExtSeen>>,
+}
+
+/// The board revision of an address on this link and the revision this link's own serial read bound (D6): an
+/// observation with an older ticket is live only (`board_checked: false`) and never stored. `changed`: the board
+/// changed on this link (another, blank or unreadable String 2, a flash, the address left the polling set) and no
+/// serial read bound the new one yet; under a restricted scope nothing of the address is shown meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoardRev {
+    pub rev: u64,
+    pub bound: Option<u64>,
+    pub changed: bool,
+    /// a token of the String 2 the bank saw last at the address (`bank::board_token`; never the serial itself)
+    pub token: Option<u64>,
+}
+
+impl BoardRev {
+    /// Made on the board this link's serial read bound.
+    pub fn checked(&self, t: &Ticket) -> bool {
+        self.bound.is_some_and(|b| t.board_rev >= b && t.board_rev == self.rev)
+    }
+}
+
+/// What was observed about an address. Kept as long as the link (also after the address left the polling set), so
+/// its board revision only grows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackMeta {
+    pub board: BoardRev,
+    pub firmware: Firmware,
+}
+
+/// One slot of a firmware observation the store keeps (`firmware_seen`), acknowledged on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Oem,
+    Can,
+    Ext,
+}
+
+impl Generation {
+    /// Whether an observation under `t` may still be applied: same link, same polling set (if it had one), same board.
+    pub fn accepts(&self, t: &Ticket) -> bool {
+        t.link == self.link && t.poll.is_none_or(|p| p == self.poll) && self.meta.get(&t.address).map_or(0, |m| m.board.rev) == t.board_rev
     }
 }
 
@@ -150,13 +331,88 @@ fn telemetry_values(t: &Telemetry) -> Value {
         "spread_mv": out::mv_f((max - min).is_finite().then_some((max - min) * 1000.0)),
         "cells_v": t.cell_voltages.iter().map(|v| f(*v, 3)).collect::<Vec<_>>(), "temps_c": t.cell_temperatures.iter().map(|v| f(*v, 1)).collect::<Vec<_>>(),
         "ambient_c": f(t.ambient_temperature, 1), "mosfet_c": f(t.power_temperature, 1),
+        "port_voltage_v": f(t.port_voltage, 3), "reported_current_a": f(t.current, 2),
+        "idle_current_ma": t.idle_current_ma, "current_offset_ma": t.current_offset_ma,
+        "energy_charged_kwh": out::f(t.energy_charged_kwh, 1), "energy_charged_saturated": t.energy_charged_kwh.map(saturated),
+        "energy_discharged_kwh": out::f(t.energy_discharged_kwh, 1), "energy_discharged_saturated": t.energy_discharged_kwh.map(saturated),
+    })
+}
+
+/// The firmware sends 650.0 kWh once the counter reaches 6500 kWh (`telemetry.rs`): such a reading is ambiguous.
+fn saturated(kwh: f64) -> bool {
+    (kwh - 650.0).abs() < 0.05
+}
+
+/// The operating state of a status (0x44 system status) or the master's state word, as the UI reads it (`api.ts`
+/// `packState`): off before charging before discharging before standby.
+pub fn operating_state(bits: u16) -> &'static str {
+    if bits & 0x20 != 0 {
+        "off"
+    } else if bits & 0x02 != 0 {
+        "charging"
+    } else if bits & 0x01 != 0 {
+        "discharging"
+    } else if bits & 0x10 != 0 {
+        "standby"
+    } else {
+        "unknown"
+    }
+}
+
+/// What a fresh status adds: operating state, switches, limits that are not normal (unknown codes apart), the event
+/// bytes as sent and the alarms with severity and help id.
+fn status_values(s: &openbms_proto::Status) -> Value {
+    use openbms_proto::status::LimitState;
+    let (mut active, mut unknown) = (vec![], vec![]);
+    let mut add = |field: &str, index: Option<usize>, l: &LimitState| {
+        let mut v = json!({ "field": field });
+        if let Some(i) = index {
+            v["index"] = json!(i + 1);
+        }
+        match l {
+            LimitState::Normal => {}
+            LimitState::BelowLimit | LimitState::AboveLimit => {
+                v["state"] = json!(if *l == LimitState::BelowLimit { "below" } else { "above" });
+                active.push(v);
+            }
+            LimitState::Other(code) => {
+                v["code"] = json!(code);
+                unknown.push(v);
+            }
+        }
+    };
+    s.cell_limits.iter().enumerate().for_each(|(i, l)| add("cell", Some(i), l));
+    s.cell_temperature_limits.iter().enumerate().for_each(|(i, l)| add("cell_temperature", Some(i), l));
+    add("ambient", None, &s.ambient_temperature_limit);
+    add("power", None, &s.power_temperature_limit);
+    add("current", None, &s.current_limit);
+    add("pack_voltage", None, &s.pack_voltage_limit);
+    // by severity, each key once: a known key is its own help id (16 packs with every bit set still fit)
+    let mut alarms = serde_json::Map::new();
+    for a in &s.alarms {
+        let sev = serde_json::to_value(a.severity).ok().and_then(|v| v.as_str().map(|s| crate::catalog::known(Some(s), crate::catalog::SEVERITIES))).unwrap_or("unknown");
+        let list = alarms.entry(sev).or_insert_with(|| json!([]));
+        if let Value::Array(l) = list {
+            l.push(json!(crate::catalog::alarm_key(&a.id)));
+        }
+    }
+    json!({
+        "operating_state": operating_state(u16::from(s.system_status)),
+        // wire bit 0 is the discharge MOSFET, bit 1 the charge MOSFET (the accessors), then limiter and heater
+        "switches": { "discharge_mosfet": s.discharge_mosfet_on(), "charge_mosfet": s.charge_mosfet_on(), "current_limiter": s.current_limiter_on(), "heater": s.heater_on() },
+        "limits": { "not_normal": active, "unknown": unknown },
+        "event_bytes": s.events,
+        "alarms": alarms,
     })
 }
 
 fn system_values(s: &SystemValues) -> Value {
     json!({ "current_a": f(s.current, 2), "soc_pct": s.soc, "voltage_v": f(s.voltage, 3), "ccl_a": f(s.charge_current_limit, 2), "dcl_a": f(s.discharge_current_limit, 2),
         "cvl_v": f(s.charge_voltage_limit, 3), "dvl_v": f(s.discharge_voltage_limit, 3), "charge_allowed": s.charge_allowed, "discharge_allowed": s.discharge_allowed,
-        "cell_max_v": f(s.highest_cell_voltage, 3), "cell_min_v": f(s.lowest_cell_voltage, 3), "temp_max_c": f(s.highest_cell_temperature, 1), "temp_min_c": f(s.lowest_cell_temperature, 1) })
+        "cell_max_v": f(s.highest_cell_voltage, 3), "cell_min_v": f(s.lowest_cell_voltage, 3), "temp_max_c": f(s.highest_cell_temperature, 1), "temp_min_c": f(s.lowest_cell_temperature, 1),
+        "state": operating_state(s.state), "alarm_words": [s.alarm_word_current_voltage, s.alarm_word_temperature_misc], "pack_communication_fault": s.pack_communication_fault,
+        "total_capacity_ah": s.total_capacity_ah,
+        "extreme_packs": { "cell_max_v": s.highest_cell_voltage_pack, "cell_min_v": s.lowest_cell_voltage_pack, "temp_max_c": s.highest_cell_temperature_pack, "temp_min_c": s.lowest_cell_temperature_pack } })
 }
 
 /// The snapshot as the endpoint sends it: sanitized and scoped. Under a restricted scope nothing is shown for „Nur ansehen“, an installation out of scope, or a bank that is
@@ -180,6 +436,34 @@ pub fn hidden() -> Value {
 /// A received snapshot passes `policy`: hidden ones stay hidden, visible ones must satisfy the rule here too.
 pub fn visible(v: &Value, policy: &Policy) -> bool {
     v["live"] == "ok" && allowed(v["installation"].as_str(), v["bank"].as_str().unwrap_or(""), policy)
+}
+
+/// Under a restricted scope only addresses the bank verdict covers, and none whose board changed without a new
+/// binding, are shown (`covered`); applied when the app builds the snapshot and again to a received one, under the
+/// policy of admission and of publication.
+pub fn narrow(v: &mut Value, policy: &Policy) {
+    if !policy.scope.restricted() {
+        return;
+    }
+    if let Some(list) = v.get_mut("firmware").and_then(Value::as_array_mut) {
+        list.retain(|e| e["covered"] == true);
+        // the neutral references of unlisted builds numbered again by first appearance among what is left, equal ones
+        // equal: a hidden entry leaves no trace in them
+        let mut seen: Vec<String> = vec![];
+        for e in list.iter_mut() {
+            if let Some(r) = e.get_mut("ext").and_then(|x| x.get_mut("build_ref")).filter(|r| r.is_string()) {
+                let old = r.as_str().unwrap_or_default().to_string();
+                let n = match seen.iter().position(|s| *s == old) {
+                    Some(n) => n,
+                    None => {
+                        seen.push(old);
+                        seen.len() - 1
+                    }
+                };
+                *r = json!(format!("unlisted-{}", n + 1));
+            }
+        }
+    }
 }
 
 pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
@@ -207,14 +491,21 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
             "telemetry_fresh": tf, "telemetry_age_s": p.telemetry.age_s(now), "status_fresh": sf, "status_age_s": p.status.age_s(now),
             "interval_s": p.interval.map(|i| out::f(Some(i.as_secs_f64()), 1)), "values": p.telemetry.value.as_ref().map(telemetry_values),
             "protection_state_known": sf });
-        if sf {
-            let alarms: Vec<&str> = p.status.value.as_ref().map(|s| s.alarms.iter().map(|x| crate::catalog::alarm_key(&x.id)).collect()).unwrap_or_default();
-            v["alarms"] = json!(alarms);
-            v["alarm_coverage"] = json!("known");
-            v["balancing_cells"] = out::cells_of(p.status.value.as_ref().map(|s| s.balancing as i64));
-        } else {
-            v["alarms"] = Value::Null;
-            v["alarm_coverage"] = json!("unknown");
+        match p.status.value.as_ref().filter(|_| sf) {
+            Some(s) => {
+                if let (Value::Object(o), Value::Object(add)) = (&mut v, status_values(s)) {
+                    o.extend(add);
+                }
+                v["alarm_coverage"] = json!("known");
+                v["status_coverage"] = json!("known");
+                v["balancing_cells"] = out::cells_of(Some(s.balancing as i64));
+            }
+            None => {
+                // missing or stale: nothing of the status, not even an old value
+                v["alarms"] = Value::Null;
+                v["alarm_coverage"] = json!("unknown");
+                v["status_coverage"] = json!("unknown");
+            }
         }
         if g.source_kind == Some("mqtt") {
             v["source_time"] = out::t_opt(p.source_time);
@@ -223,6 +514,9 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         packs.push(v);
     }
     head["packs"] = json!(packs);
+    head["firmware"] = firmware(g, now);
+    narrow(&mut head, policy);
+    head["recording"] = recording(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
         Some(s) => {
@@ -232,6 +526,45 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         None => Value::Null,
     };
     head
+}
+
+/// What was observed of each address's firmware on this link (D4): the OEM version, the CAN protocol by catalog code
+/// and label, the EXT identity with the catalog's expectation apart; `board_checked` only while every observation shown
+/// was made on the board this link's serial read bound; `covered` while the bank verdict covers the address (the
+/// polling set, or the packs seen of a feed) and its board did not change without a new binding.
+fn firmware(g: &Generation, now: Instant) -> Value {
+    let mut refs = crate::catalog::BuildRefs::default();
+    let mut out = vec![];
+    for (a, m) in &g.meta {
+        let fw = &m.firmware;
+        if fw.oem.is_none() && fw.can.is_none() && fw.ext.is_none() {
+            continue;
+        }
+        let oem = fw.oem.as_ref().and_then(|o| {
+            let (major, minor) = o.value.as_ref().ok()?;
+            Some(json!({ "version": crate::catalog::oem_text(*major, *minor), "age_s": o.age_s(now), "t_ms": o.at_ms, "source": o.source.as_str() }))
+        });
+        let can = fw.can.as_ref().and_then(|o| {
+            let code = o.value.as_ref().ok()?;
+            Some(match code.and_then(|c| crate::catalog::can_label(c).map(|l| (c, l))) {
+                Some((c, l)) => json!({ "code": c, "label": l, "age_s": o.age_s(now) }),
+                None => json!({ "code": null, "label": "unknown", "age_s": o.age_s(now) }),
+            })
+        });
+        let ext = fw.ext.as_ref().and_then(|o| {
+            let seen = o.value.as_ref().ok()?;
+            let mut v = crate::catalog::ext_view(seen, &mut refs);
+            v["age_s"] = json!(o.age_s(now));
+            v["t_ms"] = json!(o.at_ms);
+            v["source"] = json!(o.source.as_str());
+            Some(v)
+        });
+        let tickets = [fw.oem.as_ref().map(|o| o.ticket), fw.can.as_ref().map(|o| o.ticket), fw.ext.as_ref().map(|o| o.ticket)];
+        let checked = tickets.iter().flatten().all(|t| m.board.checked(t));
+        let in_verdict = if g.roster.is_empty() { g.packs.contains_key(a) } else { g.roster.contains(a) };
+        out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked, "covered": in_verdict && !m.board.changed }));
+    }
+    json!(out)
 }
 
 /// The endpoint's directory: per user and private (macOS: the per-user temp folder from `confstr`).
@@ -577,6 +910,148 @@ mod tests {
         assert!(visible(&shown, &all) && !visible(&shown, &only_a), "view-only received under a wider policy");
         let foreign = snapshot(&gen_with(Some("a"), Bank::Foreign), &all, now);
         assert!(visible(&foreign, &all) && !visible(&foreign, &only_a));
+    }
+
+    fn status(limits: Vec<openbms_proto::status::LimitState>, switches: u8) -> Status {
+        use openbms_proto::status::LimitState;
+        let events = [0, 0x02, 0, 0, 0, 0, 0, 0];
+        Status {
+            address: 1, cell_limits: limits, cell_temperature_limits: vec![LimitState::Normal], ambient_temperature_limit: LimitState::Normal, power_temperature_limit: LimitState::AboveLimit,
+            current_limit: LimitState::Normal, pack_voltage_limit: LimitState::Normal, events, switch_state: switches, balancing: 0b10, system_status: 0x02,
+            alarms: openbms_proto::status::active_alarms(&events),
+        }
+    }
+
+    #[test]
+    fn a_stale_status_with_fresh_telemetry_shows_no_status_fields() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let mut p = PackState::default();
+        p.status.attempt(t0, Some(status(vec![], 0x03)));
+        p.telemetry.attempt(t0 + Duration::from_secs(40), Some(telemetry(1.0)));
+        g.packs.insert(1, p);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_secs(40));
+        let pack = &s["packs"][0];
+        assert_eq!((pack["telemetry_fresh"].as_bool(), pack["status_fresh"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(pack["status_coverage"], "unknown");
+        for k in ["operating_state", "switches", "limits", "event_bytes", "balancing_cells"] {
+            assert!(pack.get(k).is_none(), "{k}");
+        }
+        assert_eq!(pack["alarms"], Value::Null);
+    }
+
+    #[test]
+    fn limits_switches_and_alarms_of_a_fresh_status() {
+        use openbms_proto::status::LimitState;
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let mut p = PackState::default();
+        p.telemetry.attempt(now, Some(telemetry(1.0)));
+        // the charge MOSFET (wire bit 1) off, discharge on; cell 2 above, cell 3 an unknown code
+        p.status.attempt(now, Some(status(vec![LimitState::Normal, LimitState::AboveLimit, LimitState::Other(0x07)], 0x01)));
+        g.packs.insert(1, p);
+        let pack = &snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["packs"][0];
+        assert_eq!(pack["status_coverage"], "known");
+        assert_eq!(pack["operating_state"], "charging");
+        assert_eq!(pack["switches"], json!({ "discharge_mosfet": true, "charge_mosfet": false, "current_limiter": false, "heater": false }));
+        assert_eq!(pack["limits"]["not_normal"], json!([{ "field": "cell", "index": 2, "state": "above" }, { "field": "power", "state": "above" }]));
+        assert_eq!(pack["limits"]["unknown"], json!([{ "field": "cell", "index": 3, "code": 7 }]), "apart from normal and from not-normal");
+        assert_eq!(pack["event_bytes"], json!([0, 2, 0, 0, 0, 0, 0, 0]));
+        let keys: Vec<&str> = pack["alarms"].as_object().unwrap().values().flat_map(|l| l.as_array().unwrap().iter().map(|k| k.as_str().unwrap())).collect();
+        assert_eq!(keys, vec!["alarm.ev2.b1"], "grouped by severity");
+        assert_eq!(pack["balancing_cells"], json!([2]));
+    }
+
+    #[test]
+    fn a_saturated_energy_counter_is_marked() {
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let mut t = telemetry(0.0);
+        t.energy_charged_kwh = Some(650.0);
+        t.energy_discharged_kwh = Some(123.4);
+        t.idle_current_ma = Some(-12);
+        let mut p = PackState::default();
+        p.telemetry.attempt(now, Some(t));
+        g.packs.insert(1, p);
+        let v = &snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["packs"][0]["values"];
+        assert_eq!((v["energy_charged_saturated"].as_bool(), v["energy_discharged_saturated"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(v["idle_current_ma"], -12);
+        assert_eq!(v["current_a"], -0.01, "the effective current while idle");
+        assert_eq!(v["reported_current_a"], 0.0, "the raw one");
+        assert_eq!(v["port_voltage_v"], 53.2);
+    }
+
+    fn info(hex: &str) -> openbms_proto::ExtInfo {
+        let b: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        openbms_proto::ExtInfo::parse(&b).unwrap()
+    }
+
+    /// A bank with every kind of finding: listed, unlisted, negative with numbers, negative without, and OEM only.
+    #[test]
+    fn the_firmware_list_of_a_mixed_bank() {
+        use crate::catalog::ExtSeen;
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let t = |address, board_rev| Ticket { link: 7, poll: None, address, board_rev, seq: 1 };
+        let ext = |address, seen| {
+            let mut m = PackMeta::default();
+            m.firmware.ext = Some(Obs::new(seen, t(address, 0), ObsSource::PackProbe, now, 5));
+            m
+        };
+        g.meta.insert(0, ext(0, ExtSeen::Proven(info("4558540510060D010608DFEC541BB319D039FE007F"))));
+        // an unlisted build: its ID never leaves
+        g.meta.insert(1, ext(1, ExtSeen::Proven(info("4558540510060D0106091122334455667788FE007F"))));
+        g.meta.insert(2, ext(2, ExtSeen::Negative(Some(info("4558540510060D0104091122334455667788FE000F")))));
+        g.meta.insert(3, ext(3, ExtSeen::Negative(None)));
+        let mut m = PackMeta { board: BoardRev { rev: 1, bound: Some(1), changed: false, token: None }, ..Default::default() };
+        m.firmware.oem = Some(Obs::new((16, 6), t(4, 1), ObsSource::Scan, now, 9));
+        m.firmware.can = Some(Obs::new(None, t(4, 1), ObsSource::Scan, now, 9));
+        g.meta.insert(4, m);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let fw = s["firmware"].as_array().unwrap();
+        assert_eq!(fw.len(), 5);
+        assert_eq!((fw[0]["ext"]["release"].as_str(), fw[0]["ext"]["state"].as_str(), fw[0]["board_checked"].as_bool()), (Some("EMU1101-EXT Full 1.6.8"), Some("proven"), Some(false)));
+        assert_eq!((fw[1]["ext"]["build_id"].is_null(), fw[1]["ext"]["build_ref"].as_str()), (true, Some("unlisted-1")));
+        assert_eq!((fw[2]["ext"]["state"].as_str(), fw[2]["ext"]["patch_minor"].as_u64(), fw[2]["ext"]["build_ref"].as_str()), (Some("negative"), Some(4), Some("unlisted-2")));
+        assert_eq!(fw[3]["ext"], json!({ "state": "negative", "age_s": 0, "t_ms": 5, "source": "pack_probe" }));
+        assert_eq!(fw[4]["oem"], json!({ "version": "16.06", "age_s": 0, "t_ms": 9, "source": "scan" }));
+        assert_eq!(fw[4]["can_protocol"], json!({ "code": null, "label": "unknown", "age_s": 0 }));
+        assert_eq!((fw[4]["ext"].is_null(), fw[4]["board_checked"].as_bool()), (true, Some(true)));
+        let text = s.to_string();
+        assert!(!text.contains("1122334455667788") && !text.contains("CAN:"), "{text}");
+        // metadata adds no answering pack
+        assert_eq!(s["packs"].as_array().unwrap().len(), 2);
+    }
+
+    /// A hidden lower address with another unlisted build changes nothing of the restricted body: references are
+    /// numbered among what is left, also when a full-scope body is narrowed before publication.
+    #[test]
+    fn hidden_entries_leave_no_trace_in_the_build_references() {
+        use crate::catalog::ExtSeen;
+        let now = Instant::now();
+        let only_a = Policy { enabled: true, scope: crate::policy::Scope::Only { installations: ["a".to_string()].into() }, ..Policy::default() };
+        let all = Policy { enabled: true, ..Policy::default() };
+        let body = |hidden: bool| {
+            let mut g = gen_with(Some("a"), Bank::Confirmed);
+            g.roster = vec![1];
+            let mut put = |a: u8, hex: &str| {
+                let mut m = PackMeta::default();
+                m.firmware.ext = Some(Obs::new(ExtSeen::Proven(info(hex)), Ticket { link: 7, poll: None, address: a, board_rev: 0, seq: 1 }, ObsSource::PackProbe, now, 5));
+                g.meta.insert(a, m);
+            };
+            if hidden {
+                put(0, "4558540510060D0106091122334455667799FE007F");
+            }
+            put(1, "4558540510060D0106091122334455667788FE007F");
+            let mut full = snapshot(&g, &all, now);
+            narrow(&mut full, &only_a);
+            (snapshot(&g, &only_a, now)["firmware"].clone(), full["firmware"].clone())
+        };
+        let (with, with_narrowed) = body(true);
+        let (without, _) = body(false);
+        assert_eq!(with, without);
+        assert_eq!(with_narrowed, without);
+        assert_eq!(with[0]["ext"]["build_ref"], "unlisted-1");
     }
 
     #[test]

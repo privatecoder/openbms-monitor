@@ -324,6 +324,8 @@ pub struct History {
     /// what the current (or last) connection saved: its site, packs and whether master values
     saved: Option<(String, std::collections::BTreeSet<u8>, bool)>,
     error: Option<String>,
+    /// the live cache the MCP server copies from (`ai_live.rs`): told the recorder's state on every change
+    live: Option<Arc<crate::ai_live::Cache>>,
 }
 
 pub type SharedHistory = Arc<Mutex<History>>;
@@ -422,11 +424,42 @@ impl History {
         self.db = Some(db);
         self.path = Some(path.to_path_buf());
         self.maintain(now_ms());
+        self.publish();
         Ok(())
     }
 
     pub fn path(&self) -> Option<PathBuf> {
         self.path.clone()
+    }
+
+    /// Tell the live cache from now on (`ai_live.rs`).
+    pub fn set_live(&mut self, cache: Arc<crate::ai_live::Cache>) {
+        self.live = Some(cache);
+        self.publish();
+    }
+
+    /// The recorder's state for the live cache: on every row written and on every change of target, hold, start, stop
+    /// and connection, so the MCP side never shows an older one.
+    fn publish(&self) {
+        let Some(cache) = &self.live else { return };
+        let site = self.saved.as_ref().map(|s| s.0.clone());
+        let target = site.as_deref().and_then(|s| self.settings.targets.get(s));
+        let on = self.settings.enabled && self.link.is_some();
+        cache.recording(openbms_read::live::Recording {
+            enabled: self.settings.enabled,
+            active: on && self.db.is_some() && !self.held && !self.paused,
+            held: on && self.held,
+            held_reason: if on && self.held { self.held_reason } else { None },
+            link: self.recorder_gen,
+            packs: target.and_then(|t| t.packs.clone()),
+            system: site.as_deref().is_some_and(|s| self.settings.records_system(s)),
+            site,
+            interval_s: self.settings.interval_s,
+            first_row: self.first_row,
+            last_row: self.last_row,
+            saved_packs: self.saved.as_ref().map_or(vec![], |s| s.1.iter().copied().collect()),
+            saved_system: self.saved.as_ref().is_some_and(|s| s.2),
+        });
     }
 
     pub fn status(&self) -> Status {
@@ -464,6 +497,7 @@ impl History {
         if retention {
             self.maintain(now_ms());
         }
+        self.publish();
         Ok(self.status())
     }
 
@@ -483,6 +517,7 @@ impl History {
         self.saved = Some((site.to_string(), Default::default(), false));
         self.held = false;
         self.held_reason = None;
+        self.publish();
     }
 
     pub fn disconnected(&mut self) {
@@ -491,6 +526,7 @@ impl History {
         self.recorder_gen = None;
         self.held = false;
         self.held_reason = None;
+        self.publish();
     }
 
     #[cfg(test)]
@@ -505,12 +541,14 @@ impl History {
             self.end_session(now_ms());
         }
         self.paused = on;
+        self.publish();
     }
 
     /// `hold` with its reason for the UI (None: record).
     pub fn hold_for(&mut self, reason: Option<&'static str>) {
         self.hold(reason.is_some());
         self.held_reason = reason;
+        self.publish();
     }
 
     /// Hold (or resume) recording for the current connection. Rows that arrive while held are dropped, not kept for
@@ -520,6 +558,7 @@ impl History {
             self.end_session(now_ms());
         }
         self.held = on;
+        self.publish();
     }
 
     /// End the running session: its open events end at `t`, or for a session whose times come from another clock (the
@@ -623,6 +662,7 @@ impl History {
                 self.last_row = Some(self.last_row.map_or(t, |l| l.max(t)));
                 self.first_row.get_or_insert(t);
                 self.error = None;
+                self.publish();
             }
             Ok(false) => {}
             Err(e) => self.error = Some(e.to_string()),
@@ -1947,6 +1987,39 @@ mod tests {
         Connection::open(&path).unwrap().execute_batch("DROP TRIGGER no_delete;").unwrap();
         h.clear(Some("inst-a")).unwrap();
         assert_eq!((count("pack"), count("system"), count("events"), count("sessions")), (0, 0, 0, 0));
+    }
+
+    /// The live cache gets the recorder's state on every change: shown only for its own link and installation.
+    #[test]
+    fn the_live_recording_state_follows_the_recorder() {
+        let (_path, mut h) = temp_db("live-recording");
+        let cache = Arc::new(crate::ai_live::Cache::default());
+        h.set_live(cache.clone());
+        let policy = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let rec = |c: &crate::ai_live::Cache| openbms_read::live::snapshot(&c.copy(), &policy, std::time::Instant::now())["recording"].clone();
+        let targets = BTreeMap::from([("inst-c".to_string(), Target { packs: Some(vec![]), system: Some(true) })]);
+        h.set_settings(Settings { enabled: true, targets, ..Settings::default() }).unwrap();
+        // the master only: no pack, its values
+        cache.begin(3, Some("inst-c".into()), None);
+        h.connected_on("inst-c", "can", 3);
+        let r = rec(&cache);
+        assert_eq!((r["packs"].clone(), r["system"].as_bool(), r["active"].as_bool()), (json!([]), Some(true), Some(true)));
+        h.system(1500, &system_update(1.0));
+        let r = rec(&cache);
+        assert_eq!((r["saved_system"].as_bool(), r["saved_packs"].clone(), r["last_row_t"].is_string()), (Some(true), json!([]), true));
+        // held, then released
+        h.hold_for(Some("confirm"));
+        assert_eq!((rec(&cache)["held"].as_bool(), rec(&cache)["held_reason"].as_str()), (Some(true), Some("confirm")));
+        h.hold_for(None);
+        assert_eq!((rec(&cache)["held"].as_bool(), rec(&cache)["active"].as_bool()), (Some(false), Some(true)));
+        // another installation's recorder is not this link's
+        h.connected_on("inst-b", "can", 3);
+        assert_eq!(rec(&cache), Value::Null);
+        h.connected_on("inst-c", "can", 3);
+        assert_eq!(rec(&cache)["packs"], json!([]));
+        // disconnecting clears it
+        h.disconnected();
+        assert_eq!(rec(&cache), Value::Null);
     }
 
     #[test]

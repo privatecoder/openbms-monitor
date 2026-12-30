@@ -82,6 +82,18 @@ pub fn detect(conn: &mut Connection) -> (Master, Option<u8>) {
     (m, group0)
 }
 
+/// A read of the master's profile on `link` (`detect`), with the live cache's ticket taken before it: the identity it
+/// found is kept for address 0 unless the master's board changed meanwhile.
+fn master_read<E>(state: &AppState, link: &Link, read: impl FnOnce() -> Result<(Master, Option<u8>), E>) -> Result<(Master, Option<u8>), E> {
+    let r = state.ai_live.observed(link.gen, 0, read, |cache, t, r| {
+        if let Ok((m, _)) = r {
+            cache.identity(t, crate::ai_live::master_seen(m), crate::ai_live::ObsSource::MasterProfile, std::time::Instant::now(), crate::ai_live::wall_ms());
+        }
+    });
+    crate::maint::firmware_flush(state, link.gen);
+    r
+}
+
 pub fn of(endpoint: &str, bus: Bus, read: Option<(Master, Option<u8>)>) -> Profile {
     let (master, group0) = read.unwrap_or((Master::Unknown, None));
     Profile { endpoint: endpoint.into(), bus, master, group0, gates_stale: false, at: crate::history::now_ms() }
@@ -196,7 +208,7 @@ pub async fn firmware_profile_check(state: tauri::State<'_, AppState>, gen: u64)
         return Ok(view(gen, &old));
     }
     let _op = crate::control::reserve_bus_wait(&state).ok_or("the port is busy")?;
-    let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(detect(c)))?;
+    let read = master_read(&state, &link, || with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(detect(c))))?;
     let p = of(&old.endpoint, old.bus, Some(read));
     bank::set_profile(&state, gen, p.clone());
     let v = view(gen, &p);
@@ -467,9 +479,18 @@ pub fn probe_view(gen: u64, address: u8, f: &PackFinding) -> PackProbeView {
 /// lock with the generation check; the finding is kept for this connection and the UI is told. A link failure is an error;
 /// silence is a finding („undecided“), never a lost pack or original firmware.
 pub fn probe_pack_on(state: &AppState, link: &Link, address: u8) -> Result<PackFinding, String> {
-    let answer = with_link(&state.conn, &state.flashing, &state.link, link, |c| {
-        dialog::probe_pack(c, &SystemClock::new(), address, identity_budget(c)).map_err(|e| openbms_transport::Error::Io(std::io::Error::other(e.to_string())))
+    let exchange = || {
+        with_link(&state.conn, &state.flashing, &state.link, link, |c| {
+            dialog::probe_pack(c, &SystemClock::new(), address, identity_budget(c)).map_err(|e| openbms_transport::Error::Io(std::io::Error::other(e.to_string())))
+        })
+    };
+    // the live cache's ticket before the exchange: a board replaced meanwhile does not get this answer
+    let answer = state.ai_live.observed(link.gen, address, exchange, |cache, t, r| {
+        if let Ok(a) = r {
+            cache.identity(t, crate::ai_live::seen_of(&PackFinding::of(*a)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), crate::ai_live::wall_ms());
+        }
     })?;
+    crate::maint::firmware_flush(state, link.gen);
     let f = PackFinding::of(answer);
     // told only when kept for the current connection: a late answer after a reconnect reaches no other bank's view
     if bank::set_live(state, link.gen, address, f) {
@@ -504,7 +525,7 @@ pub fn reask_identity(state: &AppState, link: &Link, address: u8) {
         let _ = probe_pack_on(state, link, address);
         return;
     }
-    let Ok(read) = with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(detect(c))) else { return };
+    let Ok(read) = master_read(state, link, || with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(detect(c)))) else { return };
     let fresh = of(&p.endpoint, p.bus, Some(read));
     if bank::profile(state, link.gen).is_some_and(|now| now.at == p.at) {
         bank::set_profile(state, link.gen, fresh.clone());
@@ -515,7 +536,7 @@ pub fn reask_identity(state: &AppState, link: &Link, address: u8) {
 }
 
 /// Serial discovery can replace a finding shown in the UI. Publish the new board's own probe on the same reservation.
-pub(crate) fn observe_board(state: &AppState, link: &Link, address: u8, serial: Option<&str>) {
+pub(crate) fn observe_board(state: &AppState, link: &Link, address: u8, serial: bank::String2) {
     if bank::board_read(state, link.gen, address, serial) {
         reask_identity(state, link, address);
     }
@@ -662,16 +683,25 @@ pub async fn patch_proof_confirm(state: tauri::State<'_, AppState>, installation
     }
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
     let _guard = crate::control::reserve_pack_wait(&state, address, "proof")?;
-    let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
+    // one String 2 read: what it shows of the board (also an answer without a serial) and the checkable serial
+    let (seen, read) = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(match bus {
-            Bus::CanSocketBus => c.uart1_serial(bus, address, uart1::CMD_STRING2).ok().and_then(|raw| openbms_proto::serial::canonical(&raw)),
-            Bus::PackBus => match c.bms_serial_canonical(address) {
-                Ok((openbms_proto::SerialValue::Set { value, truncated: false }, true)) => Some(value),
-                _ => None,
-            },
+            Bus::CanSocketBus => {
+                let seen = bank::String2Read::of_uart1(&c.uart1_serial(bus, address, uart1::CMD_STRING2));
+                let read = seen.real();
+                (seen, read)
+            }
+            Bus::PackBus => {
+                let r = c.bms_serial_canonical(address);
+                let read = match &r {
+                    Ok((openbms_proto::SerialValue::Set { value, truncated: false }, true)) => Some(value.clone()),
+                    _ => None,
+                };
+                (bank::String2Read::of_ascii(&r), read)
+            }
         })
     })?;
-    observe_board(&state, &link, address, read.as_deref());
+    observe_board(&state, &link, address, seen.as_read());
     if read.as_deref() != Some(serial.as_str()) {
         return Err(uart1_refusal("changed"));
     }
@@ -1098,7 +1128,7 @@ mod tests {
         };
         // master serial not read yet (polling starts before), or another bank's: nothing, also for a known pack
         let link = fresh(&state);
-        bank::uart1_known(&state, &link, 3);
+        bank::uart1_known(&state, &link, 3, "SYN-3");
         observe_hard_stop(&state, &link, 3, &status(0x02, 0x01));
         bank::can_master_read(&state, link.gen, false);
         observe_hard_stop(&state, &link, 3, &status(0x02, 0x01));
@@ -1132,16 +1162,42 @@ mod tests {
         bank::begin(&state, link.gen, true, None);
         bank::set_live(&state, link.gen, 2, live([1, 6], Some(false)));
         // A finding made before any real serial cannot be attributed to the board that first identifies itself.
-        assert!(bank::board_read(&state, link.gen, 2, Some("SYN-A")));
+        assert!(bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A")));
         assert!(bank::live(&state, link.gen, 2).is_none());
         bank::set_live(&state, link.gen, 2, live([1, 6], Some(false)));
-        assert!(!bank::board_read(&state, link.gen, 2, Some("SYN-A")));
-        assert!(!bank::board_read(&state, link.gen, 2, None));
+        assert!(!bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A")));
+        assert!(!bank::board_read(&state, link.gen, 2, crate::bank::String2::NoAnswer));
         assert!(bank::live(&state, link.gen, 2).is_some());
         // another board answers there now: its own 64/03 is asked again (ask_again sees no finding)
-        assert!(bank::board_read(&state, link.gen, 2, Some("SYN-B")));
+        assert!(bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-B")));
         assert!(bank::live(&state, link.gen, 2).is_none());
         assert!(ask_again(2, Bus::PackBus, false, bank::live(&state, link.gen, 2).as_ref()));
+    }
+
+    /// The bank's invalidation points move the live cache's board revision: the first real String 2 keeps the earlier
+    /// observation unbound, another board ends it, a known serial read binds, a flash start ends it again.
+    #[test]
+    fn the_bank_moves_the_live_boards_revision() {
+        let state = AppState::default();
+        crate::new_link(&state, None);
+        let link = crate::link_now(&state);
+        bank::begin(&state, link.gen, true, None);
+        let meta = |state: &AppState| state.ai_live.copy().meta.get(&2).cloned().unwrap_or_default();
+        let t = state.ai_live.ticket(link.gen, None, 2).unwrap();
+        state.ai_live.device(&t, Some((16, 6)), None, crate::ai_live::ObsSource::Scan, std::time::Instant::now(), 0);
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
+        let m = meta(&state);
+        assert_eq!((m.board.rev, m.firmware.oem.is_some()), (1, true), "kept, unbound");
+        bank::uart1_known(&state, &link, 2, "SYN-A");
+        assert_eq!(meta(&state).board.bound, Some(1));
+        assert!(!meta(&state).board.checked(&t));
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-B"));
+        let m = meta(&state);
+        assert_eq!((m.board.rev, m.board.bound, m.firmware.oem.is_none()), (2, None, true));
+        bank::forget_board(&state, link.gen, 2);
+        assert_eq!(meta(&state).board.rev, 3);
+        bank::clear_live(&state, link.gen, 2);
+        assert_eq!(meta(&state).board.rev, 4);
     }
 
     #[test]
@@ -1151,10 +1207,10 @@ mod tests {
         let link = crate::link_now(&state);
         bank::begin(&state, link.gen, false, None);
         bank::set_profile(&state, link.gen, profile(patched([1, 6], LISTED), Bus::CanSocketBus));
-        assert!(bank::board_read(&state, link.gen, 0, Some("SYN-M")));
+        assert!(bank::board_read(&state, link.gen, 0, crate::bank::String2::Real("SYN-M")));
         assert!(matches!(bank::profile(&state, link.gen).unwrap().master, Master::Unknown));
         bank::set_profile(&state, link.gen, profile(patched([1, 5], LISTED), Bus::CanSocketBus));
-        assert!(!bank::board_read(&state, link.gen, 0, Some("SYN-M")));
+        assert!(!bank::board_read(&state, link.gen, 0, crate::bank::String2::Real("SYN-M")));
         assert!(bank::profile(&state, link.gen).unwrap().caps().is_some());
     }
 
@@ -1183,12 +1239,12 @@ mod tests {
         crate::new_link(&state, None);
         let link = crate::link_now(&state);
         bank::begin(&state, link.gen, true, None);
-        bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
         // a placeholder board B answers at that address: its fresh finding is not bound to A's serial
         bank::forget_board(&state, link.gen, 2);
         bank::set_live(&state, link.gen, 2, live([1, 6], Some(false)));
         // A answers again: the finding of B is dropped and A is asked for its own
-        bank::board_read(&state, link.gen, 2, Some("SYN-A"));
+        bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
         assert!(bank::live(&state, link.gen, 2).is_none());
         assert!(ask_again(2, Bus::PackBus, false, None));
     }

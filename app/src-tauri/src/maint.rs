@@ -97,6 +97,107 @@ pub fn with_store<T>(state: &AppState, f: impl FnOnce(&Store) -> Result<T, Strin
     with_store_arc(&state.maint, f)
 }
 
+/// One slot of a live observation that is due for `firmware_seen`, with the binding it was taken under.
+#[derive(Clone, Debug)]
+pub struct FirmwareDue {
+    pub address: u8,
+    pub serial: String,
+    pub rev: u64,
+    pub slot: openbms_read::live::Slot,
+    pub seq: u64,
+    pub at_ms: i64,
+    pub source: &'static str,
+    pub value: SeenValue,
+}
+
+#[derive(Clone, Debug)]
+pub enum SeenValue {
+    Oem((u8, u8)),
+    Can(Option<u8>),
+    Ext(openbms_read::catalog::ExtSeen),
+}
+
+/// Store what connection `gen` observed of its boards' firmware (`firmware_seen`), whether or not AI access is on.
+/// Called by every accepted observation and by the bank's binding of a board. The BMS is never asked again.
+pub fn firmware_flush(state: &AppState, gen: u64) {
+    if let Some((inst, due)) = firmware_due(state, gen) {
+        firmware_write(state, gen, &inst, &due);
+    }
+}
+
+/// The due slots, copied under the established order (bank, then cache) with no guard held afterwards: observations
+/// made on the board this link's serial read bound, not from the feed, not undecided, not stored yet. None: nothing is
+/// due (no store transaction at all).
+pub fn firmware_due(state: &AppState, gen: u64) -> Option<(String, Vec<FirmwareDue>)> {
+    use openbms_read::live::{Obs, ObsSource, Slot};
+    let link = crate::link_now(state);
+    let inst = link.installation.clone().filter(|_| link.gen == gen)?;
+    // serials and cache in one picture: copied under the bank lock (bank, then cache), every guard released after
+    let (serials, g) = crate::bank::with_bound_serials(state, gen, |s| (s.clone(), state.ai_live.copy()));
+    if serials.is_empty() || g.link != gen {
+        return None;
+    }
+    fn due<T>(o: &Option<Obs<T>>, m: &openbms_read::live::PackMeta) -> Option<(u64, i64, &'static str, T)>
+    where
+        T: Clone,
+    {
+        let o = o.as_ref().filter(|o| o.source != ObsSource::Feed && m.board.checked(&o.ticket) && o.stored_seq != Some(o.ticket.seq))?;
+        Some((o.ticket.seq, o.at_ms, o.source.as_str(), o.value.clone().ok()?))
+    }
+    let mut out = vec![];
+    for (a, m) in &g.meta {
+        // the cache's board must be the one the bank's serial names
+        let Some(serial) = serials.get(a).filter(|s| m.board.token == Some(crate::bank::board_token(s))) else { continue };
+        let mut push = |slot, (seq, at_ms, source, value)| out.push(FirmwareDue { address: *a, serial: serial.clone(), rev: m.board.rev, slot, seq, at_ms, source, value });
+        if let Some((s, t, src, v)) = due(&m.firmware.oem, m) {
+            push(Slot::Oem, (s, t, src, SeenValue::Oem(v)));
+        }
+        if let Some((s, t, src, v)) = due(&m.firmware.can, m) {
+            push(Slot::Can, (s, t, src, SeenValue::Can(v)));
+        }
+        if let Some((s, t, src, v)) = due(&m.firmware.ext, m).filter(|d| !matches!(d.3, openbms_read::catalog::ExtSeen::Undecided)) {
+            push(Slot::Ext, (s, t, src, SeenValue::Ext(v)));
+        }
+    }
+    (!out.is_empty()).then_some((inst, out))
+}
+
+/// Write the due slots in one transaction. After waiting for the store, each slot is written only while the link is
+/// current and the live cache still holds exactly that observation on the same bound board revision (the bank
+/// unbinds there on every verdict that no longer takes the pack for the place's board), and the place's current
+/// board is still the one read; each slot replaces only an older one. Exactly what was written is acknowledged.
+pub fn firmware_write(state: &AppState, gen: u64, inst: &str, due: &[FirmwareDue]) {
+    let mut written = vec![];
+    let r = with_store(state, |s| {
+        s.atomic(|s| {
+            if crate::link_now(state).gen != gen {
+                return Ok(());
+            }
+            for d in due {
+                if !state.ai_live.still_bound(gen, d.address, d.rev, d.slot, d.seq) {
+                    continue;
+                }
+                let Some(board) = s.firmware_board(inst, d.address, &d.serial)? else { continue };
+                match &d.value {
+                    SeenValue::Oem(v) => s.put_firmware_oem(inst, d.address, board, Some(*v), None, d.at_ms, d.seq, d.source)?,
+                    SeenValue::Can(c) => s.put_firmware_oem(inst, d.address, board, None, Some(*c), d.at_ms, d.seq, d.source)?,
+                    SeenValue::Ext(e) => s.put_firmware_ext(inst, d.address, board, e, d.at_ms, d.seq, d.source)?,
+                }
+                written.push((d.address, d.slot, d.seq));
+            }
+            Ok(())
+        })
+    });
+    match r {
+        Ok(()) => {
+            for (a, slot, seq) in written {
+                state.ai_live.stored(gen, a, slot, seq);
+            }
+        }
+        Err(e) => eprintln!("firmware seen: {e:?}"),
+    }
+}
+
 /// `with_store` for the flash thread, which has no `State`.
 pub fn with_store_arc<T>(store: &Arc<Mutex<Option<Store>>>, f: impl FnOnce(&Store) -> Result<T, String>) -> Result<T, MaintError> {
     let guard = store.lock().map_err(|e| store_err(e.to_string()))?;
@@ -1149,6 +1250,297 @@ fn marker_action_inner(state: &AppState, installation: &str, action: Action, rel
 mod tests {
     use super::*;
 
+    mod firmware_seen {
+        use super::*;
+        use openbms_read::catalog::ExtSeen;
+        use rusqlite::OptionalExtension;
+
+        const FULL_168: [u8; 21] = [0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x08, 0xDF, 0xEC, 0x54, 0x1B, 0xB3, 0x19, 0xD0, 0x39, 0xFE, 0x00, 0x7F];
+
+        fn set(s: &str) -> SerialValue {
+            SerialValue::Set { value: s.into(), truncated: false }
+        }
+
+        /// A connection of installation A whose pack 2 (board SYN-A) is known: RS485-1/2, its serial read binds it.
+        fn bound(name: &str) -> (AppState, crate::Link) {
+            let state = AppState::default();
+            let dir = std::env::temp_dir().join(format!("openbms-fwseen-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let s = Store::open(&dir.join("maintenance.sqlite")).unwrap();
+            let inst = s.create_installation("A", None, vec![]).unwrap();
+            s.board_seen(&inst.id, 2, &set("SYN-A"), &SerialValue::NoAnswer, 1).unwrap();
+            *state.maint.lock().unwrap() = Some(s);
+            crate::new_link(&state, Some(inst.id.clone()));
+            let link = crate::link_now(&state);
+            crate::bank::begin(&state, link.gen, true, None);
+            crate::bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
+            crate::bank::uart1_known(&state, &link, 2, "SYN-A");
+            (state, link)
+        }
+
+        fn row(state: &AppState, inst: &str) -> Option<(Option<String>, Option<i64>, Option<i64>)> {
+            with_store(state, |s| {
+                s.raw().query_row("SELECT ext_state, ext_at, oem_major FROM firmware_seen WHERE installation = ?1 AND address = 2", [inst], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap()
+        }
+
+        fn probe(state: &AppState, link: &crate::Link, at_ms: i64) {
+            let t = state.ai_live.ticket(link.gen, None, 2).unwrap();
+            let seen = ExtSeen::Proven(openbms_proto::ExtInfo::parse(&FULL_168).unwrap());
+            assert!(state.ai_live.identity(&t, seen, crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), at_ms));
+        }
+
+        #[test]
+        fn a_late_probe_with_no_later_refresh_is_stored_and_acknowledged() {
+            let (state, link) = bound("late");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            // the producer's own trigger, nothing else follows
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst), Some((Some("proven".into()), Some(50), None)));
+            let g = state.ai_live.copy();
+            let ext = g.meta[&2].firmware.ext.as_ref().unwrap();
+            assert_eq!(ext.stored_seq, Some(ext.ticket.seq));
+        }
+
+        #[test]
+        fn an_older_observation_stored_after_a_newer_one_changes_nothing() {
+            let (state, link) = bound("order");
+            let inst = link.installation.clone().unwrap();
+            let seen = ExtSeen::Negative(None);
+            with_store(&state, |s| {
+                let board = s.firmware_board(&inst, 2, "SYN-A")?.unwrap();
+                s.put_firmware_ext(&inst, 2, board, &ExtSeen::Proven(openbms_proto::ExtInfo::parse(&FULL_168).unwrap()), 100, 2, "pack_probe")?;
+                s.put_firmware_ext(&inst, 2, board, &seen, 90, 9, "pack_probe")?;
+                s.put_firmware_oem(&inst, 2, board, Some((16, 6)), Some(Some(3)), 100, 2, "scan")?;
+                s.put_firmware_oem(&inst, 2, board, Some((15, 1)), Some(Some(5)), 90, 9, "scan")
+            })
+            .unwrap();
+            assert_eq!(row(&state, &inst), Some((Some("proven".into()), Some(100), Some(16))));
+        }
+
+        #[test]
+        fn a_board_swapped_before_the_transaction_gets_nothing() {
+            let (state, link) = bound("swap");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            // another board became current at the place meanwhile (the store is checked again)
+            with_store(&state, |s| s.board_seen(&inst, 2, &set("SYN-B"), &SerialValue::NoAnswer, 60).map(|_| ())).unwrap();
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst), None);
+            assert_eq!(state.ai_live.copy().meta[&2].firmware.ext.as_ref().unwrap().stored_seq, None);
+        }
+
+        #[test]
+        fn a_flash_with_only_an_oem_read_back_leaves_no_ext_and_a_failed_one_nothing() {
+            let (state, link) = bound("flash");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            firmware_flush(&state, link.gen);
+            let places = vec![(inst.clone(), 2u8)];
+            // the flash start (through the image evidence, as `firmware_start` does) forgets what the board ran
+            with_store(&state, |s| s.replace_image_evidence(&places, None, 60).map(|_| ())).unwrap();
+            assert_eq!(row(&state, &inst), Some((None, None, None)), "a failed transfer: nothing comes back");
+            // a live observation from before the flash, flushed late, never counts again
+            with_store(&state, |s| {
+                let board = s.firmware_board(&inst, 2, "SYN-A")?.unwrap();
+                s.put_firmware_ext(&inst, 2, board, &ExtSeen::Negative(None), 55, 99, "pack_probe")?;
+                s.put_firmware_oem(&inst, 2, board, Some((15, 1)), Some(Some(2)), 55, 99, "scan")
+            })
+            .unwrap();
+            assert_eq!(row(&state, &inst), Some((None, None, None)));
+            // the read-back of a finished flash: OEM only
+            with_store(&state, |s| {
+                let board = s.firmware_board(&inst, 2, "SYN-A")?.unwrap();
+                s.put_firmware_oem(&inst, 2, board, Some((16, 6)), None, 70, 0, "flash")
+            })
+            .unwrap();
+            assert_eq!(row(&state, &inst), Some((None, None, Some(16))), "no old EXT resurrected");
+        }
+
+        /// Through the read sites' path (`observe_board`, then the bank's note): board A bound, a blank board answers,
+        /// it is probed, then A returns. Nothing of the blank board is stored under A, a ticket of A's time is refused,
+        /// and A needs its own binding again, also with the same serial.
+        #[test]
+        fn a_blank_string2_ends_the_board_and_its_replacement_is_never_stored_under_it() {
+            let (state, link) = bound("blank");
+            let inst = link.installation.clone().unwrap();
+            let before = state.ai_live.ticket(link.gen, None, 2).unwrap();
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::of(&SerialValue::Empty));
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Unchecked, &SerialValue::Empty, &SerialValue::NoAnswer);
+            let m = state.ai_live.copy().meta[&2].clone();
+            assert_eq!((m.board.bound, m.board.changed), (None, true));
+            // the blank board's own probe
+            probe(&state, &link, 77);
+            let g = state.ai_live.copy();
+            let m = &g.meta[&2];
+            assert!(!m.board.checked(&m.firmware.ext.as_ref().unwrap().ticket), "never board_checked on a blank board");
+            // A returns with the serial seen before
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::Real("SYN-A"));
+            assert!(state.ai_live.copy().meta[&2].firmware.ext.is_none(), "the blank board's finding goes");
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Known, &set("SYN-A"), &SerialValue::NoAnswer);
+            assert_eq!(row(&state, &inst), None);
+            assert!(!state.ai_live.identity(&before, ExtSeen::Undecided, crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), 1), "a ticket of A's time");
+            // a no answer decides nothing
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::of(&SerialValue::NoAnswer));
+            assert!(state.ai_live.copy().meta[&2].board.bound.is_some());
+        }
+
+        #[test]
+        fn a_verified_serial_rename_keeps_the_oem_attempt_on_the_same_board() {
+            use crate::bank::{self, String2};
+            use crate::bms_memory::keep_bms_write;
+            for sent in [true, false] {
+                let (state, link) = bound(if sent { "renamed" } else { "renamed-unsent" });
+                let inst = link.installation.as_deref().unwrap();
+                let id = || with_store(&state, |s| s.current_board(inst, 2)).unwrap().unwrap().id;
+                let original = id();
+                let cache = &state.ai_live;
+                let poll = cache.roster(link.gen, &[2]);
+                let ask = |poll| cache.oem_read(link.gen, poll, 2, |go| {
+                    assert!(go());
+                    crate::ai_live::Sent::Sent(None)
+                });
+                let pending = if sent {
+                    assert!(ask(poll));
+                    None
+                } else {
+                    Some(cache.claim_oem_read(link.gen, poll, 2).unwrap())
+                };
+                keep_bms_write(&state, &link, 2, &set("SYN-A"), "SYN-B", &set("SYN-B"), true);
+                assert_eq!(id(), original);
+                if let Some((ticket, token)) = pending {
+                    assert!(!cache.oem_read_holds(&ticket));
+                    cache.release_oem_read(link.gen, 2, token);
+                }
+                cache.roster(link.gen, &[]);
+                let poll = cache.roster(link.gen, &[2]);
+                bank::board_read(&state, link.gen, 2, String2::Real("SYN-B"));
+                bank::after_read(&state, &link, 2, &bank::Identity::Known, &set("SYN-B"), &SerialValue::NoAnswer);
+                assert!(cache.copy().meta[&2].board.bound.is_some());
+                assert_eq!(ask(poll), !sent);
+                assert!(!ask(poll));
+                keep_bms_write(&state, &link, 2, &set("SYN-B"), "", &SerialValue::Empty, false);
+                assert!(cache.copy().meta[&2].board.bound.is_none());
+                bank::board_read(&state, link.gen, 2, String2::Real("SYN-C"));
+                bank::after_read(&state, &link, 2, &bank::Identity::Known, &set("SYN-C"), &SerialValue::NoAnswer);
+                assert!(ask(poll), "a different board still gets its own request");
+            }
+        }
+
+        /// A failed read after the address came back into the polling set binds nothing (the old verdict is kept, but no
+        /// fresh match was seen); a real Known read of the board then does.
+        #[test]
+        fn a_failed_read_never_binds_and_a_known_read_does() {
+            let (state, link) = bound("failed-reentry");
+            let poll = state.ai_live.roster(link.gen, &[]);
+            let _ = poll;
+            state.ai_live.roster(link.gen, &[2]);
+            assert_eq!(state.ai_live.copy().meta[&2].board.bound, None);
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::of(&SerialValue::NoAnswer));
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Failed, &SerialValue::NoAnswer, &SerialValue::NoAnswer);
+            let m = state.ai_live.copy().meta[&2].clone();
+            assert_eq!((m.board.bound, m.board.changed), (None, true), "no binding from a failed read");
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::Real("SYN-A"));
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Known, &set("SYN-A"), &SerialValue::NoAnswer);
+            assert!(state.ai_live.copy().meta[&2].board.bound.is_some());
+        }
+
+        /// A confirmation of board A that arrives after board B was read at the address binds nothing: the binding is
+        /// applied under the bank lock only while A is still the board seen last.
+        #[test]
+        fn a_late_confirmation_of_the_board_before_binds_nothing() {
+            let (state, link) = bound("late-confirm");
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::Real("SYN-B"));
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Known, &set("SYN-A"), &SerialValue::NoAnswer);
+            assert_eq!(state.ai_live.copy().meta[&2].board.bound, None);
+            // an observation captured for A is not stored once B was read
+            probe(&state, &link, 60);
+            assert!(firmware_due(&state, link.gen).is_none());
+        }
+
+        /// A binding lost after the slots were copied and before the store was reached writes and acknowledges nothing.
+        #[test]
+        fn a_binding_lost_while_waiting_for_the_store_writes_nothing() {
+            let (state, link) = bound("barrier");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            let (i, due) = firmware_due(&state, link.gen).expect("due");
+            // only live state changes: the bank no longer takes the pack for the place's board
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Unconfirmed { why: crate::bank::Why::New, other: None }, &set("SYN-A"), &SerialValue::NoAnswer);
+            firmware_write(&state, link.gen, &i, &due);
+            assert_eq!(row(&state, &inst), None);
+            assert_eq!(state.ai_live.copy().meta[&2].firmware.ext.as_ref().unwrap().stored_seq, None);
+        }
+
+        /// A scan then a setting's read-back: each slot acknowledged by its own seq, a flush with nothing due opens no
+        /// transaction, and of two equal-time CAN writes the later order wins whatever the commit order.
+        #[test]
+        fn slots_are_stored_and_acknowledged_alone() {
+            let (state, link) = bound("slots");
+            let inst = link.installation.clone().unwrap();
+            let scan = state.ai_live.ticket(link.gen, None, 2).unwrap();
+            state.ai_live.device(&scan, Some((16, 6)), Some(Some(1)), crate::ai_live::ObsSource::Scan, std::time::Instant::now(), 10);
+            firmware_flush(&state, link.gen);
+            let setting = state.ai_live.ticket(link.gen, None, 2).unwrap();
+            state.ai_live.can_code(&setting, Some(3), std::time::Instant::now(), 20);
+            firmware_flush(&state, link.gen);
+            let fw = state.ai_live.copy().meta[&2].firmware.clone();
+            assert_eq!((fw.oem.unwrap().stored_seq, fw.can.unwrap().stored_seq), (Some(scan.seq), Some(setting.seq)));
+            assert!(firmware_due(&state, link.gen).is_none(), "nothing due: no transaction");
+            let can = || with_store(&state, |s| s.raw().query_row("SELECT can_code FROM firmware_seen WHERE installation = ?1 AND address = 2", [&inst], |r| r.get::<_, Option<i64>>(0)).map_err(|e| e.to_string())).unwrap();
+            assert_eq!(can(), Some(3));
+            with_store(&state, |s| {
+                let board = s.firmware_board(&inst, 2, "SYN-A")?.unwrap();
+                s.put_firmware_oem(&inst, 2, board, None, Some(Some(5)), 30, 9, "setting")?;
+                s.put_firmware_oem(&inst, 2, board, None, Some(Some(6)), 30, 8, "setting")
+            })
+            .unwrap();
+            assert_eq!(can(), Some(5), "the later order at the same time, committed first");
+        }
+
+        #[test]
+        fn a_store_error_leaves_the_acknowledgement_open_and_the_feed_is_never_stored() {
+            let (state, link) = bound("error");
+            let inst = link.installation.clone().unwrap();
+            probe(&state, &link, 50);
+            let s = state.maint.lock().unwrap().take();
+            firmware_flush(&state, link.gen);
+            assert_eq!(state.ai_live.copy().meta[&2].firmware.ext.as_ref().unwrap().stored_seq, None);
+            *state.maint.lock().unwrap() = s;
+            // a feed observation replaces it: never stored
+            let t = state.ai_live.ticket(link.gen, None, 2).unwrap();
+            state.ai_live.identity(&t, ExtSeen::Negative(None), crate::ai_live::ObsSource::Feed, std::time::Instant::now(), 80);
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst), None);
+        }
+
+        #[test]
+        fn an_observation_before_the_binding_is_never_stored() {
+            let state = AppState::default();
+            let dir = std::env::temp_dir().join(format!("openbms-fwseen-unbound-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let s = Store::open(&dir.join("maintenance.sqlite")).unwrap();
+            let inst = s.create_installation("A", None, vec![]).unwrap();
+            s.board_seen(&inst.id, 2, &set("SYN-A"), &SerialValue::NoAnswer, 1).unwrap();
+            *state.maint.lock().unwrap() = Some(s);
+            crate::new_link(&state, Some(inst.id.clone()));
+            let link = crate::link_now(&state);
+            crate::bank::begin(&state, link.gen, true, None);
+            // a scan before the first serial read
+            probe(&state, &link, 40);
+            crate::bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
+            crate::bank::uart1_known(&state, &link, 2, "SYN-A");
+            firmware_flush(&state, link.gen);
+            assert_eq!(row(&state, &inst.id), None, "made before the board was bound");
+        }
+    }
+
     #[test]
     fn a_missed_serial_cannot_establish_that_the_other_boards_are_unique() {
         assert_eq!(discovered_serial(None), (false, None));
@@ -1495,19 +1887,19 @@ mod tests {
         let a = s.create_installation("A", None, vec![]).unwrap();
         s.set_patch_proof(&a.id, 0, "SYN-0", "EMU1101-EXT Light 1.5.4", "flash", 1).unwrap();
         // the second step fails: no pending record stays behind, the proof is untouched
-        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), 2, |_| Err("disk I/O error".into())).is_err());
+        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), None, 2, |_| Err("disk I/O error".into())).is_err());
         assert!(s.all_pending().unwrap().is_empty());
         assert!(s.patch_proof(&a.id, 0).unwrap().is_some());
         s.note_hard_stop(&a.id, 0, 2).unwrap();
         // a failing step after both clears: nothing of it stays
-        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), 2, |st| {
+        assert!(s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), None, 2, |st| {
             st.clear_patch_proof(&a.id, 0)?;
             st.clear_hard_stop(&a.id, 0)?;
             Err("disk I/O error".into())
         }).is_err());
         assert!(s.all_pending().unwrap().is_empty() && s.patch_proof(&a.id, 0).unwrap().is_some() && s.hard_stops(&a.id).unwrap().len() == 1);
         // all succeed: the record is there, the proof and the hard-stop observation gone
-        s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), 3, |st| {
+        s.add_pending_with("serial:/dev/p", 0, "16.06.13", Some("SYN-0"), None, 3, |st| {
             st.clear_patch_proof(&a.id, 0)?;
             st.clear_hard_stop(&a.id, 0)
         }).unwrap();

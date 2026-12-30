@@ -591,6 +591,12 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     let pending = (!can && installation.is_some()).then(|| bank::PendingLink { key: key.clone(), control });
     bank::begin(&state, gen, !can, pending);
     bank::set_profile(&state, gen, found.clone());
+    // the master's profile was read while this connection was set up, before anything else happened on its link
+    if can {
+        if let Some(t) = state.ai_live.ticket(gen, None, 0) {
+            state.ai_live.identity(&t, ai_live::master_seen(&found.master), ai_live::ObsSource::MasterProfile, std::time::Instant::now(), ai_live::wall_ms());
+        }
+    }
     notifications::begin(&state, gen, installation.as_deref());
     if let (Some(id), Ok(mut h)) = (&installation, state.history.lock()) {
         h.connected_on(id, if can { "can" } else { "pack" }, gen);
@@ -733,7 +739,16 @@ async fn scan(state: State<'_, AppState>, addresses: Option<Vec<u8>>, connecting
             break;
         }
         // a bus that never got quiet fails the whole query: an address not asked is no missing pack
-        found.extend(with_link(&state.conn, &state.flashing, &state.link, &at, |c| c.scan([a]))?);
+        // the live cache's ticket comes before the exchange: an answer of a board replaced meanwhile is not kept
+        let answer = state.ai_live.observed(at.gen, a, || with_link(&state.conn, &state.flashing, &state.link, &at, |c| c.scan([a])), |cache, t, r| {
+            for (_, info) in r.iter().flatten().filter(|(addr, _)| *addr == a) {
+                let (oem, can) = ai_live::device_of(info);
+                cache.device(t, oem, can, ai_live::ObsSource::Scan, std::time::Instant::now(), ai_live::wall_ms());
+            }
+        });
+        found.extend(answer?);
+        // stored at once where the board is bound (no later refresh needed)
+        maint::firmware_flush(&state, at.gen);
     }
     // a search that ended on another connection is not that connection's answer
     step_link(link_now(&state), Some(at.gen))?;
@@ -801,7 +816,7 @@ async fn serial_numbers(state: State<'_, AppState>, address: u8, binary: Option<
         Bus::CanSocketBus => c.serial_numbers(bus, address).map(|s| (s, false)),
     })?;
     if bus == Bus::PackBus {
-        profile::observe_board(&state, &before, address, maint_store::real(&serials.bms));
+        profile::observe_board(&state, &before, address, bank::String2::of(&serials.bms));
     }
     let Some(inst) = before.installation.clone() else { return Ok(SerialRead { serials, board: None, identity: None, uart1: None }) };
     if link_now(&state).gen != before.gen {
@@ -1043,7 +1058,15 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 }
                 ai_live_label(&state, gen);
                 state.ai_live.pack(gen, Some(poll), ai_live::kind_of(bus), address, update.telemetry.as_ref(), update.status.as_ref(), None, std::time::Instant::now());
+                let answered = update.telemetry.is_some();
                 let _ = app.emit("pack", update);
+                // once per board on this connection, after it was bound: 0x51 for the OEM version kept in
+                // `firmware_seen` (one more request per pack and connection, inside this cycle; never for the MCP side)
+                if answered && oem_read(&state.ai_live, gen, poll, address, |go| {
+                    poll_exchange(&conn, &flashing, &hold, &links, gen, |c| Ok(probe_device(address, oem_go(go, &running, &paused, &hold), || c.scan([address]))))
+                }) {
+                    maint::firmware_flush(&state, gen);
+                }
             }
             turn = turn.wrapping_add(quiet_asked);
             if running.load(Ordering::SeqCst) && current() {
@@ -1054,6 +1077,32 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
         }
     });
     Ok(())
+}
+
+/// The poll loop's one 0x51 of a bound board (`ai_live::Cache::oem_read`): `exchange` runs it through `poll_exchange`
+/// with the check `go` under the connection lock; held (None) or not sent leaves the board for a later round.
+fn oem_read(cache: &ai_live::Cache, gen: u64, poll: u64, address: u8, exchange: impl FnOnce(&dyn Fn() -> bool) -> Option<Result<Option<Option<DeviceInfo>>, String>>) -> bool {
+    cache.oem_read(gen, poll, address, |go| match exchange(go) {
+        Some(Ok(Some(info))) => ai_live::Sent::Sent(info),
+        _ => ai_live::Sent::NotSent,
+    })
+}
+
+/// Whether the claimed 0x51 may go out now, checked under the connection lock: the claim still holds, the poll loop
+/// still runs, and no history read or parameter write has the bus.
+fn oem_go(go: &dyn Fn() -> bool, running: &AtomicBool, paused: &AtomicBool, hold: &AtomicUsize) -> bool {
+    go() && running.load(Ordering::SeqCst) && !paused.load(Ordering::SeqCst) && hold.load(Ordering::SeqCst) == 0
+}
+
+/// The 0x51 of one address on the bounded probe path (`scan`): it leaves the polling's answer history and waits alone.
+/// A held or refused bus sent nothing. An empty successful scan did send, even on timeout.
+fn probe_device(address: u8, go: bool, scan: impl FnOnce() -> openbms_transport::Result<Vec<(u8, DeviceInfo)>>) -> Option<Option<DeviceInfo>> {
+    if !go {
+        return None;
+    }
+    // For a single valid address scan only propagates pre-send BusBusy and Refused.
+    let found = scan().ok()?;
+    Some(found.into_iter().find(|(a, _)| *a == address).map(|(_, d)| d))
 }
 
 /// The polling of link `gen` replaces the running one, checked under the connection lock: a reconnect counts up the
@@ -1399,6 +1448,7 @@ pub fn run() {
             // recorder starts once the file is ready, the status says so until then
             if let Ok(mut h) = state.history.lock() {
                 h.set_preparing(true);
+                h.set_live(state.ai_live.clone());
             }
             let history = state.history.clone();
             std::thread::spawn(move || {
@@ -1445,6 +1495,69 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod oem_read_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_or_refused_probe_releases_the_claim_but_a_silent_probe_consumes_it() {
+        use openbms_transport::Error;
+        for error in [Error::BusBusy(std::time::Duration::from_secs(1)), Error::Refused("bus-polled".into())] {
+            let cache = ai_live::Cache::default();
+            cache.begin(1, Some("a".into()), Some(1));
+            let poll = cache.roster(1, &[2]);
+            cache.board_changed(1, 2, true, Some(5));
+            assert!(cache.bound(1, 2, 5));
+            assert!(!oem_read(&cache, 1, poll, 2, |go| Some(Ok(probe_device(2, go(), || Err(error))))));
+            let writes = std::cell::Cell::new(0);
+            let dispatch = |go: &dyn Fn() -> bool| Some(Ok(probe_device(2, go(), || {
+                writes.set(writes.get() + 1);
+                Ok(vec![])
+            })));
+            assert!(oem_read(&cache, 1, poll, 2, dispatch));
+            assert!(!oem_read(&cache, 1, poll, 2, dispatch));
+            assert_eq!(writes.get(), 1);
+        }
+    }
+
+    /// The poll loop's dispatch with a fake exchange: the poll loop stopped, a history read or a parameter write took
+    /// the bus after 0x44, or the bus was held (`poll_exchange` gives None): nothing is sent and the board is asked in
+    /// a later round; once sent, never again on this link.
+    #[test]
+    fn the_poll_loops_oem_read_sends_only_while_its_claim_and_the_bus_allow() {
+        let cache = ai_live::Cache::default();
+        cache.begin(1, Some("a".into()), Some(1));
+        let poll = cache.roster(1, &[2]);
+        cache.board_changed(1, 2, true, Some(5));
+        cache.bound(1, 2, 5);
+        let (running, paused, hold) = (AtomicBool::new(true), AtomicBool::new(false), AtomicUsize::new(0));
+        let requests = std::cell::Cell::new(0);
+        let info = DeviceInfo { device_name: "x".into(), firmware_version: "16.06".into(), can_protocol: "CAN:Victron".into() };
+        let exchange = |go: &dyn Fn() -> bool| {
+            let send = oem_go(go, &running, &paused, &hold);
+            if send {
+                requests.set(requests.get() + 1);
+            }
+            Some(Ok(send.then(|| Some(info.clone()))))
+        };
+        for (flag, set) in [(&running, false), (&paused, true)] {
+            flag.store(set, Ordering::SeqCst);
+            assert!(!oem_read(&cache, 1, poll, 2, exchange));
+            flag.store(!set, Ordering::SeqCst);
+        }
+        hold.store(1, Ordering::SeqCst);
+        assert!(!oem_read(&cache, 1, poll, 2, exchange));
+        hold.store(0, Ordering::SeqCst);
+        // held before the connection lock: `poll_exchange` gave None
+        assert!(!oem_read(&cache, 1, poll, 2, |_| None));
+        assert_eq!(requests.get(), 0);
+        assert!(oem_read(&cache, 1, poll, 2, exchange));
+        assert!(!oem_read(&cache, 1, poll, 2, exchange));
+        assert_eq!(requests.get(), 1);
+        assert_eq!(cache.copy().meta[&2].firmware.oem.as_ref().map(|o| o.source), Some(ai_live::ObsSource::Scan));
+    }
 }
 
 #[cfg(test)]

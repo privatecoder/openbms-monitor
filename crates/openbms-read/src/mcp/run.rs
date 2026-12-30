@@ -144,6 +144,9 @@ fn publish(env: &Env, before: &Policy, out: Out, shown: &[String], expert: bool)
     if out.live && !crate::live::visible(&v, &now) {
         v = crate::live::hidden();
     }
+    if out.live {
+        crate::live::narrow(&mut v, &now);
+    }
     if before.full_serials && !now.full_serials {
         remask(&mut v, shown);
     }
@@ -391,6 +394,68 @@ mod tests {
             f.cancel();
         });
         assert_eq!(r.unwrap_err().code, Code::Cancelled);
+    }
+
+    /// A live answer built under the full scope is narrowed at publication: under a restricted policy then, no address
+    /// outside the bank verdict (or whose board just changed) is published.
+    #[tokio::test]
+    async fn a_live_answer_is_narrowed_at_publication() {
+        fn full_scope_body(_: &Ctx, _: &Value) -> Res<Out> {
+            Ok(Out {
+                value: serde_json::json!({ "live": "ok", "installation": "a", "bank": "confirmed",
+                    "firmware": [{ "address": 0, "covered": false, "ext": { "build_ref": "unlisted-1" } }, { "address": 1, "covered": true, "ext": { "build_ref": "unlisted-2" } }] }),
+                insts: vec!["a".into()],
+                live: true,
+            })
+        }
+        let e = env("run-live-narrow", &Policy { scope: Scope::Only { installations: ["a".to_string()].into() }, ..on() });
+        let v = call(&Gate::default(), &e, tool(full_scope_body), Value::Null, CancelFlag::default()).await.unwrap();
+        assert_eq!(v["firmware"], serde_json::json!([{ "address": 1, "covered": true, "ext": { "build_ref": "unlisted-1" } }]));
+    }
+
+    fn worst_env(name: &str, p: &Policy) -> Env {
+        let dir = crate::mcp::tools::tests::firmware_state::worst(name, &p.to_json());
+        Env { root: DataRoot::at(&dir), live: None }
+    }
+
+    /// The worst firmware result through publication in both masking modes: within the caps, serials as the policy
+    /// says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_worst_firmware_state_is_published_within_the_caps_in_both_masking_modes() {
+        let gate = Gate::default();
+        for full in [false, true] {
+            let e = worst_env(&format!("run-fw-worst-{full}"), &Policy { full_serials: full, ..on() });
+            let v = call(&gate, &e, crate::mcp::tools::find("firmware_state").unwrap(), serde_json::json!({ "installation": "inst-a" }), CancelFlag::default()).await.unwrap();
+            crate::mcp::size::assert_fits("firmware_state", &v);
+            let serial = v["places"][3]["board"]["bms_serial"].as_str().unwrap();
+            assert_eq!(serial, if full { "SYN-WORST-03-0000" } else { "…0000" });
+            assert!(v["places"][3]["bootloader_pending"].is_object());
+        }
+    }
+
+    /// The policy changes after the installation was resolved and before the firmware result (a pending record, a
+    /// serial) is published: narrowed, nothing is published; full serials switched off, the serial is masked again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_policy_change_before_publishing_a_firmware_result() {
+        fn narrowed(ctx: &Ctx, args: &Value) -> Res<Out> {
+            let out = crate::mcp::tools::firmware::firmware_state(ctx, args)?;
+            let p = Policy { enabled: true, scope: Scope::Only { installations: ["inst-b".to_string()].into() }, ..Policy::default() };
+            std::fs::write(ctx.root.as_ref().unwrap().path().join("ai-access.json"), p.to_json()).unwrap();
+            Ok(out)
+        }
+        fn masked(ctx: &Ctx, args: &Value) -> Res<Out> {
+            let out = crate::mcp::tools::firmware::firmware_state(ctx, args)?;
+            std::fs::write(ctx.root.as_ref().unwrap().path().join("ai-access.json"), Policy { enabled: true, ..Policy::default() }.to_json()).unwrap();
+            Ok(out)
+        }
+        let gate = Gate::default();
+        let args = serde_json::json!({ "installation": "inst-a" });
+        let e = worst_env("run-fw-narrow", &on());
+        assert_eq!(call(&gate, &e, tool(narrowed), args.clone(), CancelFlag::default()).await.unwrap_err().code, Code::UnknownInstallation);
+        let e = worst_env("run-fw-mask", &Policy { full_serials: true, ..on() });
+        let v = call(&gate, &e, tool(masked), args, CancelFlag::default()).await.unwrap();
+        assert_eq!(v["places"][3]["board"]["bms_serial"], "…0000");
+        assert!(!v.to_string().contains("SYN-WORST"));
     }
 
     #[tokio::test]

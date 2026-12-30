@@ -9,7 +9,9 @@
 //! change polling or read anything else, and no identity read is ever made for it.
 
 use openbms_proto::{Status, SystemValues, Telemetry};
-use openbms_read::live::{Bank, Generation};
+use openbms_read::catalog::ExtSeen;
+pub use openbms_read::live::{ObsSource, Slot, Ticket};
+use openbms_read::live::{Bank, BoardRev, Generation, Obs, PackMeta};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -113,9 +115,268 @@ impl Cache {
             bank: Bank::Unconfirmed,
             roster: addresses.to_vec(),
             system: kept.system,
+            // what was observed about an address that stays in the set stays; an address that leaves keeps only its
+            // board revision, moved on (a ticket taken before can never be accepted again) and unbound
+            meta: kept
+                .meta
+                .into_iter()
+                .map(|(a, m)| {
+                    if addresses.contains(&a) {
+                        (a, m)
+                    } else {
+                        (a, PackMeta { board: BoardRev { rev: m.board.rev + 1, bound: None, changed: true, token: m.board.token }, ..Default::default() })
+                    }
+                })
+                .collect(),
+            seq: kept.seq,
+            recording: kept.recording,
+            oem_asked: kept.oem_asked,
+            oem_aliases: kept.oem_aliases,
             ..Default::default()
         };
         token
+    }
+
+    /// A ticket for an observation of `address` on link `link`, taken before the exchange (None: another link). `poll`:
+    /// the polling set the producer belongs to, if any.
+    pub fn ticket(&self, link: u64, poll: Option<u64>, address: u8) -> Option<Ticket> {
+        let mut g = self.gen.write().ok()?;
+        if g.link != link || poll.is_some_and(|p| p != g.poll) {
+            return None;
+        }
+        g.seq += 1;
+        let seq = g.seq;
+        // the address is known from here on, so a later change of its board moves this revision on
+        let board_rev = g.meta.entry(address).or_default().board.rev;
+        Some(Ticket { link, poll, address, board_rev, seq })
+    }
+
+    /// A producer's exchange: the ticket first, then the exchange exactly once, then its result offered to `observe`
+    /// (applied only while the ticket is still accepted). The exchange is the producer's own: nothing is asked for the
+    /// cache.
+    pub fn observed<R>(&self, link: u64, address: u8, exchange: impl FnOnce() -> R, observe: impl FnOnce(&Self, &Ticket, &R)) -> R {
+        let t = self.ticket(link, None, address);
+        let r = exchange();
+        if let Some(t) = t {
+            observe(self, &t, &r);
+        }
+        r
+    }
+
+    /// Apply `f` to the address's metadata if `t` is still accepted (link, poll, board); true when applied.
+    fn observe(&self, t: &Ticket, f: impl FnOnce(&mut PackMeta)) -> bool {
+        let Ok(mut g) = self.gen.write() else { return false };
+        if !g.accepts(t) {
+            return false;
+        }
+        f(g.meta.entry(t.address).or_default());
+        true
+    }
+
+    /// A 0x51 answer: the OEM version (None: not in the strict form) and the CAN protocol through the catalog (its text
+    /// never enters the cache). Each part only replaces an older observation.
+    pub fn device(&self, t: &Ticket, oem: Option<(u8, u8)>, can: Option<Option<u8>>, source: ObsSource, at: Instant, at_ms: i64) -> bool {
+        self.observe(t, |m| {
+            let fw = &mut m.firmware;
+            if let Some(v) = oem.filter(|_| newer(fw.oem.as_ref(), t)) {
+                fw.oem = Some(Obs::new(v, *t, source, at, at_ms));
+            }
+            if let Some(c) = can.filter(|_| newer(fw.can.as_ref(), t)) {
+                fw.can = Some(Obs::new(c, *t, source, at, at_ms));
+            }
+        })
+    }
+
+    /// The CAN protocol code alone (the 0xA6 read-back after setting it).
+    pub fn can_code(&self, t: &Ticket, code: Option<u8>, at: Instant, at_ms: i64) -> bool {
+        self.device(t, None, Some(code), ObsSource::Setting, at, at_ms)
+    }
+
+    /// A 64/03 finding. Another build tuple, other capabilities or a negative/undecided state after a proven one ends
+    /// every build-keyed observation of the address (none in this stage besides the identity itself).
+    pub fn identity(&self, t: &Ticket, seen: ExtSeen, source: ObsSource, at: Instant, at_ms: i64) -> bool {
+        self.observe(t, |m| {
+            if newer(m.firmware.ext.as_ref(), t) {
+                m.firmware.ext = Some(Obs::new(seen, *t, source, at, at_ms));
+            }
+        })
+    }
+
+    /// The board at `address` changed on link `link` (another, blank or unreadable String 2 after a real one, or a
+    /// flash of it begins): every observation of the old board goes, and for the master its system values too; nothing
+    /// is bound until this link's serial read binds the new board, and under a restricted scope nothing of the address
+    /// is shown meanwhile. `first`: the first real String 2 at an address nothing happened to yet on this link; its 0x51
+    /// numbers seen before stay, unbound (live only, never stored); its 64/03 goes, as the bank drops its finding.
+    pub fn board_changed(&self, link: u64, address: u8, first: bool, token: Option<u64>) {
+        let Ok(mut g) = self.gen.write() else { return };
+        if g.link != link {
+            return;
+        }
+        let m = g.meta.entry(address).or_default();
+        let first = first && m.board.rev == 0;
+        m.board = BoardRev { rev: m.board.rev + 1, bound: None, changed: !first, token };
+        if first {
+            m.firmware.ext = None;
+        } else {
+            m.firmware = Default::default();
+            if address == 0 {
+                g.system = Default::default();
+            }
+        }
+    }
+
+    /// This link's serial read matched the place's board (`Seen::Known`; on the CAN socket from canonical bytes):
+    /// observations from here on are bound to it, but only while the board the bank saw last at the address is still
+    /// the one of that read (`token`); true when bound.
+    pub fn bound(&self, link: u64, address: u8, token: u64) -> bool {
+        let Ok(mut g) = self.gen.write() else { return false };
+        if g.link != link {
+            return false;
+        }
+        let m = g.meta.entry(address).or_default();
+        if m.board.token != Some(token) {
+            return false;
+        }
+        m.board.bound = Some(m.board.rev);
+        m.board.changed = false;
+        true
+    }
+
+    /// The bank read the same board again (no change): its token is known again where a flash start or leaving the
+    /// polling set had dropped it.
+    pub fn board_known(&self, link: u64, address: u8, token: u64) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link {
+                let m = g.meta.entry(address).or_default();
+                m.board.token.get_or_insert(token);
+            }
+        }
+    }
+
+    /// The bank no longer takes the pack for the place's board (unconfirmed, foreign, no serial): nothing of it is
+    /// stored any more until a serial read binds it again.
+    pub fn unbound(&self, link: u64, address: u8) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link {
+                if let Some(m) = g.meta.get_mut(&address) {
+                    m.board.bound = None;
+                }
+            }
+        }
+    }
+
+    /// Whether the slot's observation `seq` is still the bound one of revision `rev` on link `link`: checked by the
+    /// store's transaction before it writes, so a binding lost while waiting for the store writes nothing.
+    pub fn still_bound(&self, link: u64, address: u8, rev: u64, slot: Slot, seq: u64) -> bool {
+        let Ok(g) = self.gen.read() else { return false };
+        let Some(m) = g.meta.get(&address).filter(|_| g.link == link) else { return false };
+        let ticket = match slot {
+            Slot::Oem => m.firmware.oem.as_ref().map(|o| o.ticket),
+            Slot::Can => m.firmware.can.as_ref().map(|o| o.ticket),
+            Slot::Ext => m.firmware.ext.as_ref().map(|o| o.ticket),
+        };
+        m.board.rev == rev && m.board.bound == Some(rev) && ticket.is_some_and(|t| t.seq == seq && m.board.checked(&t))
+    }
+
+    /// Keep a verified rename on the same reservation key, including an in-flight claim that
+    /// might still be released as unsent. Board revisions and observation tickets stay separate.
+    pub fn oem_renamed(&self, link: u64, address: u8, old: u64, new: u64) {
+        let Ok(mut g) = self.gen.write() else { return };
+        if g.link == link && old != new {
+            let original = g.oem_aliases.get(&(address, old)).copied().unwrap_or(old);
+            g.oem_aliases.insert((address, new), original);
+        }
+    }
+
+    /// The app reads 0x51 once per board on this link after it was bound (the OEM version for `firmware_seen`): a
+    /// ticket of the current polling set for the bound revision, reserved for that board (by its token; a board leaving
+    /// and coming back is not asked again, another board at the address is), and only while nothing of 0x51 was seen
+    /// on it yet. None: nothing to ask.
+    pub fn claim_oem_read(&self, link: u64, poll: u64, address: u8) -> Option<(Ticket, u64)> {
+        let mut g = self.gen.write().ok()?;
+        if g.link != link || g.poll != poll {
+            return None;
+        }
+        let m = g.meta.get(&address)?;
+        let (rev, token) = (m.board.rev, m.board.token?);
+        let token = g.oem_aliases.get(&(address, token)).copied().unwrap_or(token);
+        let seen = m.firmware.oem.as_ref().is_some_and(|o| m.board.checked(&o.ticket));
+        if m.board.bound != Some(rev) || m.board.changed || seen || g.oem_asked.contains(&(address, token)) {
+            return None;
+        }
+        g.oem_asked.insert((address, token));
+        g.seq += 1;
+        Some((Ticket { link, poll: Some(poll), address, board_rev: rev, seq: g.seq }, token))
+    }
+
+    /// The claim still holds (same link, polling set and bound board): checked under the connection lock right before
+    /// the 0x51 is sent.
+    pub fn oem_read_holds(&self, t: &Ticket) -> bool {
+        self.gen.read().is_ok_and(|g| g.accepts(t) && g.meta.get(&t.address).is_some_and(|m| m.board.bound == Some(t.board_rev) && !m.board.changed))
+    }
+
+    /// The claimed 0x51 was not sent (the bus held, the claim no longer held): the reservation of that board goes, so
+    /// it is asked in a later round.
+    pub fn release_oem_read(&self, link: u64, address: u8, token: u64) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link {
+                g.oem_asked.remove(&(address, token));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn meta_clear_oem(&self, address: u8) {
+        if let Ok(mut g) = self.gen.write() {
+            if let Some(m) = g.meta.get_mut(&address) {
+                m.firmware.oem = None;
+            }
+        }
+    }
+
+    /// The whole 0x51 read of a pack: the claim, the exchange (`send` gets the check to run under the connection lock
+    /// right before sending, and reports whether it sent), the answer applied only while the ticket is accepted. True
+    /// when a request went out.
+    pub fn oem_read(&self, link: u64, poll: u64, address: u8, send: impl FnOnce(&dyn Fn() -> bool) -> Sent<Option<openbms_proto::DeviceInfo>>) -> bool {
+        let Some((t, token)) = self.claim_oem_read(link, poll, address) else { return false };
+        match send(&|| self.oem_read_holds(&t)) {
+            Sent::Sent(info) => {
+                if let Some(info) = info {
+                    let (oem, can) = device_of(&info);
+                    self.device(&t, oem, can, ObsSource::Scan, Instant::now(), wall_ms());
+                }
+                true
+            }
+            Sent::NotSent => {
+                self.release_oem_read(link, address, token);
+                false
+            }
+        }
+    }
+
+    /// The recorder's state now (`history.rs`, on every row and every change of target, hold, start, stop and
+    /// connection); the snapshot shows it only for its own link and installation.
+    pub fn recording(&self, view: openbms_read::live::Recording) {
+        if let Ok(mut g) = self.gen.write() {
+            g.recording = Some(view);
+        }
+    }
+
+    /// The store kept the observation `seq` of that slot: acknowledged only when it is still the one in the cache.
+    pub fn stored(&self, link: u64, address: u8, slot: Slot, seq: u64) {
+        let Ok(mut g) = self.gen.write() else { return };
+        if g.link != link {
+            return;
+        }
+        let Some(fw) = g.meta.get_mut(&address).map(|m| &mut m.firmware) else { return };
+        let acked = match slot {
+            Slot::Oem => fw.oem.as_mut().map(|o| (o.ticket.seq, &mut o.stored_seq)),
+            Slot::Can => fw.can.as_mut().map(|o| (o.ticket.seq, &mut o.stored_seq)),
+            Slot::Ext => fw.ext.as_mut().map(|o| (o.ticket.seq, &mut o.stored_seq)),
+        };
+        if let Some((s, stored)) = acked.filter(|(s, _)| *s == seq) {
+            *stored = Some(s);
+        }
     }
 
     /// A pack's answers of one poll (None: that read failed), from the link `link` and, for a poller, its polling set's
@@ -151,6 +412,55 @@ impl Cache {
         g.source_kind = Some(kind);
         g.system.attempt(at, values.cloned());
     }
+}
+
+/// Whether a producer's optional request went out (`Cache::oem_read`).
+pub enum Sent<R> {
+    Sent(R),
+    NotSent,
+}
+
+/// What a 0x51 answer gives the cache: the OEM version in its strict form and the CAN protocol's code through the
+/// catalog (None inside: a text it does not offer); no text of the answer.
+pub fn device_of(info: &openbms_proto::DeviceInfo) -> (Option<(u8, u8)>, Option<Option<u8>>) {
+    (openbms_read::catalog::oem_version(&info.firmware_version), Some(openbms_read::catalog::can_protocol(&info.can_protocol).map(|p| p.0)))
+}
+
+/// A pack's own 64/03 finding as the cache keeps it.
+pub fn seen_of(f: &openbms_flash::maint::policy::PackFinding) -> ExtSeen {
+    use openbms_flash::maint::policy::PackFinding as F;
+    match f {
+        F::Proven { info, .. } => ExtSeen::Proven(*info),
+        F::Negative(i) => ExtSeen::Negative(*i),
+        F::Undecided => ExtSeen::Undecided,
+    }
+}
+
+/// The CAN socket master's profile as the cache keeps it: a supported patch is proven; another patch, RTN 05 or no
+/// 0x64 negative; no valid answer undecided.
+pub fn master_seen(m: &openbms_flash::maint::policy::Master) -> ExtSeen {
+    use openbms_flash::maint::policy::Master as M;
+    match m {
+        M::Patched { patch, .. } => ExtSeen::Proven(patch.info),
+        M::UnknownPatch(i) => ExtSeen::Negative(*i),
+        M::No0x64 => ExtSeen::Negative(None),
+        M::Unknown => ExtSeen::Undecided,
+    }
+}
+
+/// A 64/03 identity read elsewhere (the feed, the read-back after a flash): proven for a supported build, else negative
+/// with its numbers.
+pub fn info_seen(i: &openbms_proto::ExtInfo) -> ExtSeen {
+    if openbms_flash::known::caps_of(i).is_some() { ExtSeen::Proven(*i) } else { ExtSeen::Negative(Some(*i)) }
+}
+
+pub fn wall_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// An observation under `t` is newer than the one in its slot (a late read-back with an older seq is dropped).
+fn newer<T>(old: Option<&Obs<T>>, t: &Ticket) -> bool {
+    old.is_none_or(|o| o.ticket.seq < t.seq)
 }
 
 /// The words a bus gives the source.
@@ -585,13 +895,23 @@ fn handle(mut conn: std::os::unix::net::UnixStream, cache: &Cache, data: &std::p
 /// The response for the policy now: an error word when access is off, else the snapshot.
 pub fn response(cache: &Cache, data: &std::path::Path) -> String {
     let root = openbms_read::db::DataRoot::at(data);
+    respond(cache, || {
+        let p = openbms_read::policy::load(root.as_ref());
+        if p.is_ok() {
+            cache.sync_labels(data);
+        }
+        p
+    })
+}
+
+/// `response` with the policy reads given: once before the copy, once before sending.
+fn respond(cache: &Cache, mut policy: impl FnMut() -> openbms_read::error::Res<openbms_read::policy::Policy>) -> String {
     let off = || "{\"error\":\"not_enabled\"}".to_string();
-    let Ok(p) = openbms_read::policy::load(root.as_ref()) else { return off() };
-    cache.sync_labels(data);
+    let Ok(p) = policy() else { return off() };
     let g = cache.copy();
     let body = openbms_read::live::snapshot(&g, &p, Instant::now()).to_string();
     // the policy read again before sending: switched off or narrowed meanwhile, the snapshot is built again under it
-    let body = match openbms_read::policy::load(root.as_ref()) {
+    let body = match policy() {
         Err(_) => return off(),
         Ok(q) if q.scope.covers(&p.scope) => body,
         Ok(q) => openbms_read::live::snapshot(&g, &q, Instant::now()).to_string(),
@@ -759,6 +1079,342 @@ mod tests {
         assert!(c.copy().packs.is_empty());
     }
 
+    const FULL_168: [u8; 21] = [0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x08, 0xDF, 0xEC, 0x54, 0x1B, 0xB3, 0x19, 0xD0, 0x39, 0xFE, 0x00, 0x7F];
+
+    fn proven() -> ExtSeen {
+        ExtSeen::Proven(openbms_proto::ExtInfo::parse(&FULL_168).unwrap())
+    }
+
+    fn linked(c: &Cache, roster: &[u8]) -> u64 {
+        c.begin(1, Some("a".into()), Some(1));
+        c.roster(1, roster)
+    }
+
+    #[test]
+    fn an_observation_of_an_old_polling_set_or_link_is_dropped() {
+        let c = Cache::default();
+        let old = linked(&c, &[1]);
+        let t = c.ticket(1, Some(old), 1).unwrap();
+        let new = c.roster(1, &[1]);
+        assert_ne!(old, new);
+        assert!(!c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0), "the old poll token");
+        assert!(c.ticket(1, Some(old), 1).is_none());
+        let t = c.ticket(1, Some(new), 1).unwrap();
+        c.begin(2, Some("a".into()), Some(1));
+        assert!(!c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0), "the old link");
+        assert!(c.copy().meta.is_empty(), "a new link starts empty");
+    }
+
+    #[test]
+    fn a_late_result_of_the_old_board_is_dropped_even_with_the_same_build() {
+        let c = Cache::default();
+        linked(&c, &[2]);
+        // the probe starts on board A, the board is swapped (same build) before the answer lands
+        let t = c.ticket(1, None, 2).unwrap();
+        c.board_changed(1, 2, false, Some(7));
+        assert!(!c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0));
+        assert!(c.copy().meta[&2].firmware.ext.is_none());
+        // the new board's own probe lands
+        let t = c.ticket(1, None, 2).unwrap();
+        assert!(c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0));
+    }
+
+    #[test]
+    fn a_blank_string2_then_the_returning_board_needs_a_new_binding() {
+        let c = Cache::default();
+        linked(&c, &[3]);
+        c.board_changed(1, 3, true, Some(7));
+        c.bound(1, 3, 7);
+        let t = c.ticket(1, None, 3).unwrap();
+        c.device(&t, Some((16, 6)), Some(Some(3)), ObsSource::Scan, Instant::now(), 0);
+        let m = c.copy().meta[&3].clone();
+        assert!(m.board.checked(&m.firmware.oem.as_ref().unwrap().ticket));
+        // a blank String 2 after a real one: everything of the board goes
+        c.board_changed(1, 3, false, Some(7));
+        let m = c.copy().meta[&3].clone();
+        assert_eq!((m.firmware.oem.is_none(), m.board.bound), (true, None));
+        // the board returns: another revision, unbound until its serial read binds it again
+        c.board_changed(1, 3, false, Some(7));
+        let t = c.ticket(1, None, 3).unwrap();
+        c.device(&t, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0);
+        let m = c.copy().meta[&3].clone();
+        assert!(!m.board.checked(&t));
+        c.bound(1, 3, 7);
+        let m = c.copy().meta[&3].clone();
+        assert!(m.board.checked(&t), "bound at the same revision");
+    }
+
+    #[test]
+    fn a_scan_before_the_first_serial_stays_unbound() {
+        let c = Cache::default();
+        linked(&c, &[0]);
+        let t = c.ticket(1, None, 0).unwrap();
+        c.device(&t, Some((16, 6)), Some(None), ObsSource::Scan, Instant::now(), 0);
+        // the first real String 2, then the bank binds it
+        c.board_changed(1, 0, true, Some(7));
+        c.bound(1, 0, 7);
+        let m = c.copy().meta[&0].clone();
+        let oem = m.firmware.oem.as_ref().expect("kept, live only");
+        assert!(!m.board.checked(&oem.ticket), "board_checked stays false");
+    }
+
+    #[test]
+    fn metadata_of_a_foreign_address_changes_no_answer_fact() {
+        let c = Cache::default();
+        let poll = linked(&c, &[1]);
+        c.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, Instant::now());
+        let policy = Policy { enabled: true, ..Policy::default() };
+        let before = openbms_read::live::snapshot(&c.copy(), &policy, Instant::now());
+        // a scan found address 9, outside the roster
+        let t = c.ticket(1, None, 9).unwrap();
+        c.device(&t, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0);
+        let g = c.copy();
+        assert!(g.meta.contains_key(&9) && !g.packs.contains_key(&9));
+        let after = openbms_read::live::snapshot(&g, &policy, Instant::now());
+        for k in ["connected", "roster", "all_fresh_for_comparison", "packs"] {
+            assert_eq!(before[k], after[k], "{k}");
+        }
+    }
+
+    #[test]
+    fn a_late_read_back_with_an_older_seq_is_dropped() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let early = c.ticket(1, None, 1).unwrap();
+        let late = c.ticket(1, None, 1).unwrap();
+        assert!(c.can_code(&late, Some(3), Instant::now(), 0));
+        c.can_code(&early, Some(5), Instant::now(), 0);
+        assert_eq!(c.copy().meta[&1].firmware.can.as_ref().unwrap().value, Ok(Some(3)));
+    }
+
+    #[test]
+    fn the_masters_board_change_drops_its_system_values() {
+        let c = Cache::default();
+        linked(&c, &[0, 1]);
+        c.system(1, None, "can", None, Instant::now());
+        c.board_changed(1, 1, false, Some(7));
+        assert!(c.copy().system.attempted.is_some(), "a slave's change leaves the master's values");
+        c.board_changed(1, 0, false, Some(7));
+        assert!(c.copy().system.attempted.is_none());
+    }
+
+    /// The producer spy: the ticket is taken before the producer's own exchange, which runs exactly once (the cache asks
+    /// nothing); a board change during the exchange drops its answer.
+    #[test]
+    fn a_producer_runs_its_exchange_once_with_the_ticket_taken_before() {
+        let c = Cache::default();
+        linked(&c, &[4]);
+        let mut calls = 0;
+        let r = c.observed(1, 4, || {
+            calls += 1;
+            // the board is swapped while the answer is on its way
+            c.board_changed(1, 4, false, Some(7));
+            "answer"
+        }, |cache, t, _| {
+            assert!(!cache.identity(t, proven(), ObsSource::PackProbe, Instant::now(), 0));
+        });
+        assert_eq!((r, calls), ("answer", 1));
+        assert!(c.copy().meta[&4].firmware.ext.is_none());
+        let mut calls = 0;
+        c.observed(1, 4, || calls += 1, |cache, t, _| assert!(cache.identity(t, proven(), ObsSource::PackProbe, Instant::now(), 0)));
+        assert_eq!(calls, 1);
+        // on another link nothing is observed, and the exchange still runs once
+        let mut calls = 0;
+        c.observed(9, 4, || calls += 1, |_, _, _| panic!("no ticket on another link"));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn the_answers_text_never_enters_the_cache() {
+        let info = openbms_proto::DeviceInfo { device_name: "PRIVNAME01".into(), firmware_version: "16.06".into(), can_protocol: "CAN:Victron".into() };
+        assert_eq!(device_of(&info), (Some((16, 6)), Some(Some(3))));
+        let odd = openbms_proto::DeviceInfo { device_name: "x".into(), firmware_version: "16.6".into(), can_protocol: "CAN:MUST".into() };
+        assert_eq!(device_of(&odd), (None, Some(None)));
+        assert_eq!(master_seen(&openbms_flash::maint::policy::Master::No0x64), ExtSeen::Negative(None));
+        assert_eq!(master_seen(&openbms_flash::maint::policy::Master::Unknown), ExtSeen::Undecided);
+        let i = openbms_proto::ExtInfo::parse(&FULL_168).unwrap();
+        assert_eq!(info_seen(&i), ExtSeen::Proven(i));
+    }
+
+    /// The first real String 2 keeps the 0x51 numbers seen before it unbound, but not the 64/03 (the bank drops its
+    /// finding too).
+    #[test]
+    fn the_first_binding_drops_the_identity_seen_before_it() {
+        let c = Cache::default();
+        linked(&c, &[0]);
+        let t = c.ticket(1, None, 0).unwrap();
+        c.device(&t, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0);
+        c.identity(&t, proven(), ObsSource::MasterProfile, Instant::now(), 0);
+        c.board_changed(1, 0, true, Some(7));
+        let m = c.copy().meta[&0].clone();
+        assert_eq!((m.firmware.oem.is_some(), m.firmware.ext.is_none(), m.board.changed), (true, true, false));
+    }
+
+    /// Leaving the polling set moves the address's revision on: a ticket from before (also without a polling set) is
+    /// never accepted again, and the address comes back unbound.
+    #[test]
+    fn an_address_that_leaves_the_polling_set_keeps_a_growing_revision() {
+        let c = Cache::default();
+        linked(&c, &[1, 2]);
+        c.bound(1, 2, 7);
+        let t = c.ticket(1, None, 2).unwrap();
+        let p = c.roster(1, &[1]);
+        assert!(!c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0));
+        c.roster(1, &[1, 2]);
+        assert!(!c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0), "not after it came back either");
+        let m = c.copy().meta[&2].clone();
+        assert_eq!((m.board.rev, m.board.bound, m.board.changed), (1, None, true));
+        let _ = p;
+        // a scan ticket of an address never polled is moved on the same way
+        let scan = c.ticket(1, None, 9).unwrap();
+        c.roster(1, &[1]);
+        assert!(!c.device(&scan, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0));
+    }
+
+    /// Each slot is acknowledged by its own seq only; a store write is checked against the binding it was copied under.
+    #[test]
+    fn slots_are_acknowledged_alone_and_a_lost_binding_is_seen() {
+        let c = Cache::default();
+        linked(&c, &[3]);
+        c.board_changed(1, 3, true, Some(7));
+        c.bound(1, 3, 7);
+        let scan = c.ticket(1, None, 3).unwrap();
+        c.device(&scan, Some((16, 6)), Some(Some(1)), ObsSource::Scan, Instant::now(), 0);
+        let setting = c.ticket(1, None, 3).unwrap();
+        c.can_code(&setting, Some(3), Instant::now(), 0);
+        c.stored(1, 3, Slot::Can, setting.seq);
+        let fw = c.copy().meta[&3].firmware.clone();
+        assert_eq!((fw.oem.as_ref().unwrap().stored_seq, fw.can.as_ref().unwrap().stored_seq), (None, Some(setting.seq)));
+        c.stored(1, 3, Slot::Oem, setting.seq);
+        assert_eq!(c.copy().meta[&3].firmware.oem.as_ref().unwrap().stored_seq, None, "another slot's seq acknowledges nothing");
+        let rev = c.copy().meta[&3].board.rev;
+        assert!(c.still_bound(1, 3, rev, Slot::Oem, scan.seq));
+        assert!(!c.still_bound(1, 3, rev, Slot::Can, scan.seq), "superseded");
+        c.unbound(1, 3);
+        assert!(!c.still_bound(1, 3, rev, Slot::Oem, scan.seq));
+    }
+
+    /// The app's 0x51 read for the OEM version: once per pack and connection, only on a bound board.
+    #[test]
+    fn the_oem_read_is_asked_once_per_board_and_link() {
+        let c = Cache::default();
+        let mut poll = linked(&c, &[5]);
+        let info = openbms_proto::DeviceInfo { device_name: "x".into(), firmware_version: "16.06".into(), can_protocol: "CAN:Victron".into() };
+        let sent = std::cell::Cell::new(0);
+        // a fake exchange: counts each request that actually goes out (the check passed)
+        let send = |go: &dyn Fn() -> bool| if go() { sent.set(sent.get() + 1); Sent::Sent(Some(info.clone())) } else { Sent::NotSent };
+        assert!(!c.oem_read(1, poll, 5, send), "not before a binding");
+        c.board_changed(1, 5, true, Some(7));
+        c.bound(1, 5, 7);
+        assert!(c.oem_read(1, poll, 5, send));
+        assert_eq!(c.copy().meta[&5].firmware.oem.as_ref().unwrap().value, Ok((16, 6)));
+        assert!(!c.oem_read(1, poll, 5, send), "once");
+        // the address leaves the polling set and comes back, bound again with the same board: not asked again
+        c.roster(1, &[]);
+        poll = c.roster(1, &[5]);
+        c.bound(1, 5, 7);
+        c.meta_clear_oem(5);
+        assert!(!c.oem_read(1, poll, 5, send));
+        // another board at the address on the same link: asked
+        c.board_changed(1, 5, false, Some(8));
+        c.bound(1, 5, 8);
+        assert!(c.oem_read(1, poll, 5, send));
+        assert_eq!(sent.get(), 2, "one physical request per board");
+        assert!(!c.oem_read(2, poll, 5, send), "another link");
+    }
+
+    /// The claim is checked again right before sending (under the connection lock in production): a stop, a new
+    /// polling set or a blank board between the claim and the request sends nothing, and the board is asked later.
+    #[test]
+    fn an_oem_read_whose_claim_no_longer_holds_is_not_sent() {
+        let c = Cache::default();
+        let poll = linked(&c, &[5]);
+        c.board_changed(1, 5, true, Some(7));
+        c.bound(1, 5, 7);
+        let sent = std::cell::Cell::new(0);
+        // a new polling set meanwhile
+        assert!(!c.oem_read(1, poll, 5, |go| {
+            c.roster(1, &[5]);
+            if go() { sent.set(sent.get() + 1); Sent::Sent(None) } else { Sent::NotSent }
+        }));
+        let poll = c.copy().poll;
+        c.bound(1, 5, 7);
+        // a blank board meanwhile
+        assert!(!c.oem_read(1, poll, 5, |go| {
+            c.board_changed(1, 5, false, None);
+            if go() { sent.set(sent.get() + 1); Sent::Sent(None) } else { Sent::NotSent }
+        }));
+        assert_eq!(sent.get(), 0);
+        // the board returns and is bound again: its reservation was released, so it is asked
+        c.board_changed(1, 5, false, Some(7));
+        c.bound(1, 5, 7);
+        assert!(c.oem_read(1, poll, 5, |go| { assert!(go()); sent.set(sent.get() + 1); Sent::Sent(None) }));
+        assert_eq!(sent.get(), 1);
+    }
+
+    /// Under a restricted scope only addresses the bank verdict covers are shown, and none whose board changed until a
+    /// serial read binds the new one; the same rule applies to a received snapshot narrowed before publication.
+    #[test]
+    fn restricted_scope_shows_firmware_only_of_covered_addresses() {
+        let c = Cache::default();
+        let poll = linked(&c, &[1]);
+        let (_, rev) = c.packs_of(1).unwrap();
+        c.set_bank(1, rev, Bank::Confirmed);
+        c.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, Instant::now());
+        for a in [1, 9] {
+            let t = c.ticket(1, None, a).unwrap();
+            c.device(&t, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0);
+        }
+        let only_a = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        let all = Policy { enabled: true, ..Policy::default() };
+        let addresses = |v: &serde_json::Value| v["firmware"].as_array().unwrap().iter().map(|e| e["address"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(addresses(&openbms_read::live::snapshot(&c.copy(), &all, Instant::now())), vec![1, 9]);
+        assert_eq!(addresses(&openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())), vec![1], "outside the verdict");
+        // the board at 1 is swapped: hidden at once, before any reclassification
+        c.board_changed(1, 1, false, Some(7));
+        let t = c.ticket(1, None, 1).unwrap();
+        c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0);
+        assert!(addresses(&openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())).is_empty());
+        // a full-scope body narrowed before it is sent or published
+        let mut v = openbms_read::live::snapshot(&c.copy(), &all, Instant::now());
+        openbms_read::live::narrow(&mut v, &only_a);
+        assert!(addresses(&v).is_empty());
+        let mut reads = vec![only_a.clone(), all.clone()];
+        let body: serde_json::Value = serde_json::from_str(&respond(&c, || Ok(reads.pop().unwrap()))).unwrap();
+        assert!(addresses(&body).is_empty(), "narrowed between copy and send");
+        c.bound(1, 1, 7);
+        assert_eq!(addresses(&openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())), vec![1]);
+    }
+
+    #[test]
+    fn a_hidden_answer_is_the_same_whatever_the_cache_holds() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let t = c.ticket(1, None, 1).unwrap();
+        c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0);
+        let only_b = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["b".to_string()].into() }, ..Policy::default() };
+        let full = openbms_read::live::snapshot(&c.copy(), &only_b, Instant::now());
+        let empty = openbms_read::live::snapshot(&Generation::default(), &only_b, Instant::now());
+        assert_eq!(full, empty);
+        assert_eq!(full, openbms_read::live::hidden());
+    }
+
+    #[test]
+    fn a_policy_narrowed_between_copy_and_send_rebuilds_the_body() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let only_b = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["b".to_string()].into() }, ..Policy::default() };
+        let mut reads = vec![only_b, all].into_iter().rev().collect::<Vec<_>>();
+        let body = respond(&c, || Ok(reads.pop().unwrap()));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["live"], "out_of_scope");
+        let mut reads = vec![Policy { enabled: true, ..Policy::default() }];
+        let mut first = true;
+        let off = respond(&c, || if std::mem::take(&mut first) { Ok(reads.pop().unwrap()) } else { Err(openbms_read::error::Fail::new(openbms_read::error::Code::NotEnabled, 0)) });
+        assert_eq!(off, "{\"error\":\"not_enabled\"}", "switched off meanwhile");
+    }
+
     #[test]
     fn the_endpoint_answers_only_while_access_is_on_and_only_sanitized() {
         let c = Cache::default();
@@ -776,6 +1432,38 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&response(&c, &only_b)).unwrap();
         assert_eq!(v["live"], "out_of_scope");
         assert!(v.get("packs").is_none());
+    }
+
+    /// The reader's `live_state` through the real endpoint: the app builds the body under its policy file (all
+    /// installations), the MCP call was admitted under a restricted one, and the tool narrows what it received.
+    #[cfg(unix)]
+    #[test]
+    fn the_readers_live_state_narrows_what_the_endpoint_sent() {
+        let data = dir("narrow", &Policy { enabled: true, ..Policy::default() });
+        let ep = std::env::temp_dir().join(format!("oai-n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ep);
+        let cache = Arc::new(Cache::default());
+        cache.begin(1, Some("a".into()), Some(1));
+        let poll = cache.roster(1, &[1]);
+        let (_, rev) = cache.packs_of(1).unwrap();
+        cache.set_bank(1, rev, Bank::Confirmed);
+        cache.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, Instant::now());
+        for a in [1, 9] {
+            let t = cache.ticket(1, None, a).unwrap();
+            cache.device(&t, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0);
+        }
+        let r = start(cache.clone(), data.clone(), Some(ep.clone())).unwrap();
+        let ctx = |policy: Policy| openbms_read::mcp::ctx::Ctx {
+            root: openbms_read::db::DataRoot::at(&data), policy, deadline: openbms_read::db::Deadline::after(Duration::from_secs(2)), shown: Default::default(),
+            live: Some(ep.clone()), interrupts: Default::default(), overran: Default::default(),
+        };
+        let addresses = |v: &serde_json::Value| v["firmware"].as_array().unwrap().iter().map(|e| e["address"].as_u64().unwrap()).collect::<Vec<_>>();
+        let full = openbms_read::mcp::tools::live::live_state(&ctx(Policy { enabled: true, ..Policy::default() }), &serde_json::json!({})).unwrap();
+        assert_eq!(addresses(&full.value), vec![1, 9]);
+        let only_a = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        let narrowed = openbms_read::mcp::tools::live::live_state(&ctx(only_a), &serde_json::json!({})).unwrap();
+        assert_eq!(addresses(&narrowed.value), vec![1]);
+        stop(r);
     }
 
     /// The endpoint never holds the cache lock while it writes: a stalled reader does not delay the poll thread.

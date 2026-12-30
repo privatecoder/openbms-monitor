@@ -292,7 +292,14 @@ impl CanProtocolSet {
 #[tauri::command]
 pub async fn set_can_protocol(state: State<'_, AppState>, address: u8, installation: Option<String>, protocol: u8) -> Result<Written<CanProtocolSet>, String> {
     crate::control::act_frame(&state, installation.as_deref(), address, "can", crate::power::Act::CanProtocol(protocol), |link| {
-        CanProtocolSet::from_read(with_link(&state.conn, &state.flashing, &state.link, link, |c| c.device_info(address)))
+        // the read-back updates the live CAN code (through the catalog, never the text), ticket before the read
+        let read = state.ai_live.observed(link.gen, address, || with_link(&state.conn, &state.flashing, &state.link, link, |c| c.device_info(address)), |cache, t, r| {
+            if let Ok(d) = r {
+                cache.can_code(t, crate::ai_live::device_of(d).1.flatten(), std::time::Instant::now(), crate::ai_live::wall_ms());
+            }
+        });
+        crate::maint::firmware_flush(&state, link.gen);
+        CanProtocolSet::from_read(read)
     })
 }
 
@@ -753,6 +760,20 @@ pub struct SerialSet {
     pub board_unchecked: bool,
 }
 
+/// Keep the String 2 read-back even when it is blank. Only a verified rename of the
+/// checked board carries its one-time 0x51 request over to the new serial.
+pub(crate) fn keep_bms_write(state: &AppState, link: &Link, address: u8, before: &SerialValue, requested: &str, after: &SerialValue, canonical: bool) {
+    use crate::bank::{board_read, board_token, String2};
+    use crate::maint_store::real;
+    board_read(state, link.gen, address, String2::of(after));
+    let stored = for_link_checked(state, link, "board", |s, inst| s.board_written_canonical(inst, address, before, after, canonical, now_ms()));
+    if let (Some(()), Some(old), Some(new)) = (stored, real(before), real(after)) {
+        if *after == openbms_proto::serial::classify(requested) {
+            state.ai_live.oem_renamed(link.gen, address, board_token(old), board_token(new));
+        }
+    }
+}
+
 /// Write a serial number (0xA3 battery, 0xA5 BMS) and read it back. String 2 of the master (address 0): an
 /// installation of this endpoint that stored the old value gets the new one. String 1 of a known board: the board
 /// keeps the value read back, in the same action (`same_master` compares it). Device and database are not updated
@@ -782,9 +803,7 @@ pub async fn set_serial(state: State<'_, AppState>, address: u8, installation: O
     // the app's own String 2 write: the board keeps its identity under the new serial, its provenance from the raw
     // read-back
     if let (Which::Bms, Ok((new, canonical))) = (which, &read_raw) {
-        let before = old.clone().unwrap_or(SerialValue::NoAnswer);
-        // the board was checked just before: recorded also while another pack of the connection is foreign
-        for_link_checked(&state, &link, "board", |s, inst| s.board_written_canonical(inst, address, &before, new, *canonical, now_ms()));
+        keep_bms_write(&state, &link, address, &pre, &text, new, *canonical);
     }
     // the app's own String 1 write on a known board: kept for it, a store failure is reported
     let mut board_unchecked = false;

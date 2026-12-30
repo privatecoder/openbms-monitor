@@ -170,7 +170,7 @@ impl IdentityView {
 }
 
 /// An unconfirmed pack of the current connection, with what `board_seen` records once it is confirmed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Held {
     bms: SerialValue,
     battery: SerialValue,
@@ -296,19 +296,47 @@ pub(crate) fn begin(state: &AppState, gen: u64, pack_bus: bool, link: Option<Pen
 }
 
 /// What a pack showed on connection `gen`; ignored for any other than the one `begin` started.
+#[cfg(test)]
 fn note(state: &AppState, gen: u64, address: u8, seen: Seen) {
-    note_canonical(state, gen, address, seen, None);
+    note_canonical(state, gen, address, seen, None, None);
 }
 
-/// `note`, and whether the raw String 2 behind it was canonical (None: leaves what was noted).
-fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical: Option<bool>) {
+/// The board token of a String 2 in the live cache (`ai_live::Cache::bound`): the serial itself stays with the bank.
+pub(crate) fn board_token(serial: &str) -> u64 {
+    openbms_read::policy::fnv(serial.as_bytes())
+}
+
+/// `note`, and whether the raw String 2 behind it was canonical (None: leaves what was noted); `read`: the real String 2
+/// this very read showed (None: none, or a note that is no read).
+fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical: Option<bool>, read: Option<&str>) {
+    let failed = matches!(seen, Seen::Failed);
+    let known = matches!(seen, Seen::Known);
+    let mut bound = false;
     if let Ok(mut b) = state.bank.lock() {
         if b.gen == gen {
+            // A delayed classification must not change the newer board's verdict, provenance or binding.
+            if read.is_some_and(|s| b.boards_read.get(&address).is_some_and(|last| last != s)) {
+                return;
+            }
             b.note(address, seen);
-            if let Some(c) = canonical {
+            // a failed read keeps what was decided and changes nothing else, not the provenance either
+            if let Some(c) = canonical.filter(|_| !failed) {
                 b.canonical.insert(address, c);
             }
+            // the live observations follow under the bank lock (bank, then cache): a positive Known of this very read
+            // binds them, only while the read's serial is still the board the bank saw last at the address (and on the
+            // CAN socket from canonical bytes); every other decided note unbinds; a failed read does neither
+            let serial = read.filter(|r| known && b.boards_read.get(&address).map(String::as_str) == Some(*r) && (b.pack_bus || b.canonical.get(&address) == Some(&true)));
+            match serial {
+                Some(s) => bound = state.ai_live.bound(gen, address, board_token(s)),
+                None if !failed => state.ai_live.unbound(gen, address),
+                None => {}
+            }
         }
+    }
+    // what was observed on a bound board is stored now (no store lock is held where a pack is noted)
+    if bound {
+        crate::maint::firmware_flush(state, gen);
     }
     // every identity transition updates the live verdict at once, not only with the next answer
     crate::ai_live_refresh(state, gen);
@@ -352,17 +380,120 @@ pub(crate) fn set_live(state: &AppState, gen: u64, address: u8, finding: openbms
     }
 }
 
+/// What a serial read showed of String 2: a real serial, an answer without one (empty, placeholder, not canonical on
+/// the CAN socket), or no answer (which decides nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum String2<'a> {
+    Real(&'a str),
+    Blank,
+    NoAnswer,
+}
+
+impl<'a> String2<'a> {
+    /// A read of String 2 as `SerialValue`: a real serial; no answer or a command the bus does not carry decides
+    /// nothing; empty, the placeholder or a truncated value is an answer without a real one.
+    pub(crate) fn of(v: &'a SerialValue) -> Self {
+        match v {
+            SerialValue::NoAnswer | SerialValue::Unavailable => String2::NoAnswer,
+            v => real(v).map_or(String2::Blank, String2::Real),
+        }
+    }
+    /// An answer whose canonical String 2 is `canonical` (None: answered, but none real or canonical).
+    pub(crate) fn answered(canonical: Option<&'a str>) -> Self {
+        canonical.map_or(String2::Blank, String2::Real)
+    }
+}
+
+/// `String2` owned, carried out of a port session (success or refusal) to the read site that reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum String2Read {
+    Real(String),
+    Blank,
+    #[default]
+    NoAnswer,
+}
+
+impl String2Read {
+    pub(crate) fn as_read(&self) -> String2<'_> {
+        match self {
+            String2Read::Real(s) => String2::Real(s),
+            String2Read::Blank => String2::Blank,
+            String2Read::NoAnswer => String2::NoAnswer,
+        }
+    }
+    pub(crate) fn real(&self) -> Option<String> {
+        match self {
+            String2Read::Real(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+    /// A binary String 2 answer (`uart1_serial`): canonical bytes, an answer without them, or none (also 0x81).
+    pub(crate) fn of_uart1(r: &openbms_transport::Result<Vec<u8>>) -> Self {
+        match r {
+            Ok(raw) => openbms_proto::serial::canonical(raw).map_or(String2Read::Blank, String2Read::Real),
+            Err(_) => String2Read::NoAnswer,
+        }
+    }
+    /// One RS485 reply gives both the observation and the stricter serial accepted for a write.
+    pub(crate) fn ascii_check(r: openbms_transport::Result<(SerialValue, bool)>) -> (Self, Option<String>) {
+        let seen = Self::of_ascii(&r);
+        let checked = match r {
+            Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value),
+            _ => None,
+        };
+        (seen, checked)
+    }
+    /// An ASCII String 2 answer (`bms_serial_canonical`), as every RS485-1/2 serial read reads it (`String2::of`;
+    /// whether the session may use it for a check is its own, stricter question).
+    pub(crate) fn of_ascii(r: &openbms_transport::Result<(SerialValue, bool)>) -> Self {
+        match r {
+            Ok((v, _)) => match String2::of(v) {
+                String2::Real(s) => String2Read::Real(s.to_string()),
+                String2::Blank => String2Read::Blank,
+                String2::NoAnswer => String2Read::NoAnswer,
+            },
+            Err(_) => String2Read::NoAnswer,
+        }
+    }
+}
+
+/// A second String 2 check inside a write session can see a swap even when the write refuses.
+/// Apply it after releasing the port, without starting another exchange.
+pub(crate) fn observe_write<T>(state: &AppState, link: &Link, address: u8, session: impl FnOnce(&mut String2Read) -> T) -> T {
+    let mut seen = String2Read::NoAnswer;
+    let result = session(&mut seen);
+    board_read(state, link.gen, address, seen.as_read());
+    result
+}
+
 /// A real String 2 binds subsequent findings at this address. A finding made before the first serial, or for a
 /// different serial, cannot describe the newly identified board. The CAN master's profile follows the same rule.
-pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: Option<&str>) -> bool {
-    let (Ok(mut b), Some(s)) = (state.bank.lock(), serial) else { return false };
+/// An answer without a real String 2 after a real one is another board too (`forget_board`): whatever answers now
+/// starts unbound, and the board returning needs a new binding, also with the serial seen before.
+pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: String2) -> bool {
+    let s = match serial {
+        String2::Real(s) => s,
+        String2::Blank => {
+            if state.bank.lock().is_ok_and(|b| b.gen == gen && b.boards_read.contains_key(&address)) {
+                forget_board(state, gen, address);
+            }
+            return false;
+        }
+        String2::NoAnswer => return false,
+    };
+    let Ok(mut b) = state.bank.lock() else { return false };
     if b.gen != gen {
         return false;
     }
     let previous = b.boards_read.insert(address, s.to_string());
     if previous.as_deref() == Some(s) {
+        // the same board: the cache learns its token again if a flash start or the polling set had dropped it
+        state.ai_live.board_known(gen, address, board_token(s));
         return false;
     }
+    // the live cache follows (lock order bank, then cache): the first real String 2 keeps what was seen before it
+    // unbound, another one ends the old board's observations
+    state.ai_live.board_changed(gen, address, previous.is_none(), Some(board_token(s)));
     let had_live = b.live.remove(&address).is_some();
     let reset = b.profile.as_ref()
         .filter(|p| address == 0 && p.bus == openbms_transport::Bus::CanSocketBus && !matches!(p.master, openbms_flash::maint::policy::Master::Unknown))
@@ -384,6 +515,23 @@ pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: Option
     previous.is_some() || had_live || reset.is_some()
 }
 
+/// Per address of connection `gen`, the String 2 its serial read showed where the pack is known here (on the CAN socket
+/// only from canonical raw bytes): what a live observation may be stored under (`maint::firmware_flush`). Handed to `f`
+/// while the bank lock is held (bank, then cache: `f` may copy the cache), so serials and cache state are one picture.
+pub(crate) fn with_bound_serials<T>(state: &AppState, gen: u64, f: impl FnOnce(&BTreeMap<u8, String>) -> T) -> T {
+    let b = state.bank.lock();
+    let serials: BTreeMap<u8, String> = match b.as_ref().ok().and_then(|b| b.current(gen)) {
+        Some(b) => b
+            .boards_read
+            .iter()
+            .filter(|(a, _)| matches!(b.packs.get(a), Some(Seen::Known)) && (b.pack_bus || b.canonical.get(a) == Some(&true)))
+            .map(|(a, s)| (*a, s.clone()))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    f(&serials)
+}
+
 pub(crate) fn board_matches(state: &AppState, gen: u64, address: u8, serial: &str) -> bool {
     state.bank.lock().is_ok_and(|b| b.current(gen).and_then(|b| b.boards_read.get(&address)).is_some_and(|s| s == serial))
 }
@@ -396,6 +544,7 @@ pub(crate) fn forget_board(state: &AppState, gen: u64, address: u8) {
         if b.gen == gen {
             b.boards_read.remove(&address);
             b.live.remove(&address);
+            state.ai_live.board_changed(gen, address, false, None);
         }
     }
     crate::ai_live_refresh(state, gen);
@@ -406,6 +555,8 @@ pub(crate) fn clear_live(state: &AppState, gen: u64, address: u8) {
     if let Ok(mut b) = state.bank.lock() {
         if b.gen == gen {
             b.live.remove(&address);
+            // the image changes: what is known of the board goes, until a serial read names it again
+            state.ai_live.board_changed(gen, address, false, None);
         }
     }
 }
@@ -567,13 +718,14 @@ pub(crate) fn after_read(state: &AppState, link: &Link, address: u8, id: &Identi
 
 /// `after_read`, with the provenance of the raw String 2 (`serial::canonical`) for „Übernehmen“.
 pub(crate) fn after_read_canonical(state: &AppState, link: &Link, address: u8, id: &Identity, bms: &SerialValue, battery: &SerialValue, canonical: bool) {
-    note_canonical(state, link.gen, address, Seen::of(id, bms, battery), Some(canonical));
+    note_canonical(state, link.gen, address, Seen::of(id, bms, battery), Some(canonical), real(bms));
     settle(state, link);
 }
 
-/// CAN socket: a pack whose fresh canonical String 2 is the installation's current board at this place (strictly known).
-pub(crate) fn uart1_known(state: &AppState, link: &Link, address: u8) {
-    note_canonical(state, link.gen, address, Seen::Known, Some(true));
+/// CAN socket: a pack whose fresh canonical String 2 `serial` is the installation's current board at this place
+/// (strictly known).
+pub(crate) fn uart1_known(state: &AppState, link: &Link, address: u8, serial: &str) {
+    note_canonical(state, link.gen, address, Seen::Known, Some(true), Some(serial));
 }
 
 /// Whether something about the board at `address` may be kept from connection `gen`'s poll answers (a hard-stop
@@ -598,7 +750,7 @@ pub(crate) fn board_storable(state: &AppState, gen: u64, address: u8) -> bool {
 pub(crate) fn uart1_unconfirmed(state: &AppState, link: &Link, address: u8, serial: &str, battery: &SerialValue, why: Why, other: Option<Other>) -> IdentityView {
     let bms = SerialValue::Set { value: serial.into(), truncated: false };
     let id = Identity::Unconfirmed { why, other };
-    note_canonical(state, link.gen, address, Seen::of(&id, &bms, battery), Some(true));
+    note_canonical(state, link.gen, address, Seen::of(&id, &bms, battery), Some(true), Some(serial));
     let view = IdentityView::of(&id, address, &bms);
     if let Some(app) = state.app.get() {
         let _ = app.emit("bank-unconfirmed", &view);
@@ -669,13 +821,13 @@ pub(crate) fn check(state: &AppState, link: &Link, address: u8) -> Result<(Ident
             return Err(failed(address, "connection"));
         }
     };
-    crate::profile::observe_board(state, link, address, real(&read));
+    crate::profile::observe_board(state, link, address, String2::of(&read));
     let id = crate::maint::with_store(state, |s| identity(s, inst, address, &read)).map_err(|e| {
         eprintln!("bank check {address}: {e:?}");
         failed(address, "store")
     })?;
     if id != Identity::Failed {
-        note_canonical(state, link.gen, address, Seen::of(&id, &read, &SerialValue::NoAnswer), Some(canonical));
+        note_canonical(state, link.gen, address, Seen::of(&id, &read, &SerialValue::NoAnswer), Some(canonical), real(&read));
         settle(state, link);
     }
     if matches!(id, Identity::Unconfirmed { .. }) {
@@ -723,34 +875,57 @@ fn confirm(state: &AppState, installation: &str, addresses: &[u8]) -> Result<Vec
     if link.installation.as_deref() != Some(installation) {
         return Err("the connection belongs to another installation than the one chosen; connect again".into());
     }
-    let held: Vec<(u8, Held, bool)> = {
-        let b = state.bank.lock().map_err(|e| e.to_string())?;
-        let Some(b) = b.current(link.gen) else { return Ok(vec![]) };
-        addresses
-            .iter()
-            .filter_map(|a| match b.packs.get(a) { Some(Seen::Unconfirmed(h)) => Some((*a, h.clone(), b.canonical.get(a).copied().unwrap_or(false))), _ => None })
-            .collect()
-    };
+    let held = pending_confirmations(state, link.gen, addresses)?;
+    if held.is_empty() {
+        return Ok(vec![]);
+    }
+    confirm_held(state, &link, installation, &held)
+}
+
+fn pending_confirmations(state: &AppState, gen: u64, addresses: &[u8]) -> Result<Vec<(u8, Held, bool)>, String> {
+    let b = state.bank.lock().map_err(|e| e.to_string())?;
+    let Some(b) = b.current(gen) else { return Ok(vec![]) };
+    Ok(addresses.iter().filter_map(|a| match b.packs.get(a) {
+        Some(Seen::Unconfirmed(h)) => Some((*a, h.clone(), b.canonical.get(a).copied().unwrap_or(false))),
+        _ => None,
+    }).collect())
+}
+
+fn confirm_held(state: &AppState, link: &Link, installation: &str, held: &[(u8, Held, bool)]) -> Result<Vec<u8>, String> {
     let now = crate::history::now_ms();
-    // one transaction per pack (`board_seen`): a failure leaves the packs not recorded yet unconfirmed
     let mut done = vec![];
+    let mut bound = false;
+    // Wait for the store without the bank lock. Then keep the decision stable through the per-pack
+    // transaction and its promotion (store → bank → cache). Flush only after releasing both locks.
     let r = crate::maint::with_store(state, |s| {
-        for (a, h, canonical) in &held {
+        for (a, h, canonical) in held {
+            let Some(serial) = real(&h.bms) else { continue };
+            let mut b = state.bank.lock().map_err(|e| e.to_string())?;
+            if b.gen != link.gen || link_now(state) != *link
+                || !matches!(b.packs.get(a), Some(Seen::Unconfirmed(current)) if current == h)
+                || b.canonical.get(a).copied().unwrap_or(false) != *canonical
+                || b.boards_read.get(a).map(String::as_str) != Some(serial)
+            {
+                continue;
+            }
             s.board_seen_canonical(installation, *a, &h.bms, &h.battery, *canonical, now)?;
-            // confirmed from canonical raw bytes: the board's row stands for it (also one recorded before, `Legacy`)
-            if let (true, Some(serial)) = (*canonical, real(&h.bms)) {
+            if *canonical {
                 s.confirm_canonical(installation, *a, serial)?;
+            }
+            b.note(*a, Seen::Known);
+            if b.pack_bus || *canonical {
+                bound |= state.ai_live.bound(link.gen, *a, board_token(serial));
             }
             done.push(*a);
         }
         Ok(())
     });
-    for a in &done {
-        note(state, link.gen, *a, Seen::Known);
+    if bound {
+        crate::maint::firmware_flush(state, link.gen);
     }
-    settle(state, &link);
-    r.map_err(|e| format!("{e:?}"))?;
+    settle(state, link);
     crate::ai_live_refresh(state, link.gen);
+    r.map_err(|e| format!("{e:?}"))?;
     Ok(done)
 }
 
@@ -812,6 +987,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_confirmation_preserves_the_new_verdict_binding_and_store() {
+        use openbms_read::policy::{Policy, Scope};
+        let store = Store::open(&temp("stale-confirm")).unwrap();
+        let inst = store.create_installation("A", None, vec![]).unwrap().id;
+        store.board_seen(&inst, 2, &set("SYN-B"), &NONE, 1).unwrap();
+        let state = state_with(store, &inst);
+        let link = link_now(&state);
+        begin(&state, link.gen, true, None);
+        state.ai_live.roster(link.gen, &[2]);
+        reads_done(&state, link.gen);
+        let policy = Policy { enabled: true, scope: Scope::Only { installations: [inst.clone()].into() }, ..Default::default() };
+        for (serial, decision, visible) in [("SYN-B", Identity::Known, true), ("SYN-C", unconf(Why::Foreign, None), false)] {
+            board_read(&state, link.gen, 2, String2::Real("SYN-A"));
+            after_read_canonical(&state, &link, 2, &unconf(Why::New, None), &set("SYN-A"), &NONE, true);
+            let held = pending_confirmations(&state, link.gen, &[2]).unwrap();
+            assert_eq!(held.len(), 1);
+            board_read(&state, link.gen, 2, String2::Real(serial));
+            after_read(&state, &link, 2, &decision, &set(serial), &NONE);
+            assert!(confirm_held(&state, &link, &inst, &held).unwrap().is_empty());
+            let g = state.ai_live.copy();
+            assert_eq!(g.meta[&2].board.bound.is_some(), visible);
+            assert_eq!(foreign(&state, link.gen), !visible);
+            assert_eq!(openbms_read::live::snapshot(&g, &policy, std::time::Instant::now())["live"], if visible { "ok" } else { "out_of_scope" });
+            assert_eq!(crate::maint::with_store(&state, |s| s.current_board(&inst, 2)).unwrap().unwrap().bms_serial, "SYN-B");
+        }
+    }
+
+    #[test]
     fn confirming_a_canonical_read_records_its_provenance_also_for_an_old_row() {
         let s = Store::open(&temp("confirm-canonical")).unwrap();
         let a = s.create_installation("A", None, vec![]).unwrap().id;
@@ -822,6 +1025,9 @@ mod tests {
         crate::new_link(&state, Some(a.clone()));
         let link = link_now(&state);
         begin(&state, link.gen, false, None);
+        for (address, serial) in [(1, "SYN-A1"), (5, "SYN-N5"), (6, "SYN-N6")] {
+            board_read(&state, link.gen, address, String2::Real(serial));
+        }
         let v = uart1_unconfirmed(&state, &link, 1, "SYN-A1", &set("BAT-1"), Why::Legacy, None);
         assert_eq!((v.kind, v.why), ("unconfirmed", Some(Why::Legacy)));
         assert!(unconfirmed(&state, link.gen, 1));
@@ -1042,6 +1248,7 @@ mod tests {
         assert!(!held(&state));
         // only new boards: held until „Übernehmen“
         let link = start(&state);
+        board_read(&state, link.gen, 5, String2::Real("SYN-N5"));
         after_read(&state, &link, 5, &Identity::Unconfirmed { why: Why::New, other: None }, &set("SYN-N5"), &NONE);
         reads_done(&state, link.gen);
         assert!(held(&state));
@@ -1254,6 +1461,8 @@ mod tests {
         // confirming on the old connection is refused
         assert!(confirm(&state, &b, &[2]).is_err());
         let link = link_now(&state);
+        board_read(&state, link.gen, 2, String2::Real("SYN-B2"));
+        board_read(&state, link.gen, 3, String2::Real("SYN-N3"));
         after_read(&state, &link, 2, &foreign_id, &set("SYN-B2"), &set("BAT-2"));
         after_read(&state, &link, 3, &Identity::Unconfirmed { why: Why::New, other: None }, &set("SYN-N3"), &NONE);
         // confirming one pack keeps the other unconfirmed, the foreign state ends with the foreign pack
