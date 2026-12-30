@@ -137,6 +137,17 @@ pub(crate) fn power_error(e: openbms_transport::Error) -> String {
     }
 }
 
+/// A clock set's error after its frame went out (`"sent": true`, which the UI ignores): a word keeps its kind and
+/// word, any other text becomes „no answer“ (the set may have taken effect; the read state shows it).
+pub(crate) fn sent(text: String) -> String {
+    let mut v = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v @ serde_json::Value::Object(_)) => v,
+        _ => serde_json::json!({ "kind": "uart1", "error": "power-no-answer" }),
+    };
+    v["sent"] = serde_json::json!(true);
+    v.to_string()
+}
+
 /// A refused restart: RTN 08 is the Full line's „the SOC could not be saved first, no restart“ (never retried); every
 /// other error as `power_error`.
 pub(crate) fn restart_error(e: openbms_transport::Error) -> String {
@@ -223,19 +234,26 @@ fn command(dev: &mut impl PowerDev, address: u8, fw: &access::Facts, act: Act) -
         // once, no retry: a timeout proves nothing either way
         Act::Restart => dev.restart(address).map(Done::Restarted).map_err(restart_error),
         Act::SetClock(time) => {
-            dev.set_clock(address, time).map_err(power_error)?;
-            dev.clock(address).map(Done::Clock).map_err(power_error)
+            // the error says whether the set frame may have taken effect (`sent`): its answer lost or broken, or any
+            // read-back failure after it was taken; a refusal of the frame took nothing
+            dev.set_clock(address, time).map_err(|e| {
+                let open = matches!(e, openbms_transport::Error::Timeout(_) | openbms_transport::Error::Incomplete) || matches!(&e, openbms_transport::Error::Proto(p) if !matches!(p, openbms_proto::Error::Rtn(_)));
+                let text = power_error(e);
+                if open { sent(text) } else { text }
+            })?;
+            dev.clock(address).map(Done::Clock).map_err(|e| sent(power_error(e)))
         }
         act => dev.frame(address, act).map(|_| Done::Taken).map_err(power_error),
     }
 }
 
 /// The clock of a pack over the CAN socket, free like on RS485-1/2 (no identity, no lock), only with the image flag.
-pub(crate) fn clock(state: &AppState, link: &Link, address: u8) -> Result<BmsTime, String> {
+/// The outer error: refused before anything was sent; the inner one: the read's own, typed (`power_error` for the UI).
+pub(crate) fn clock(state: &AppState, link: &Link, address: u8) -> Result<openbms_transport::Result<BmsTime>, String> {
     if !crate::profile::power_rtc(state, link, address) {
         return Err(uart1_refusal("power-unsupported"));
     }
-    with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(c.clock(address).map_err(power_error)))?
+    with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(c.clock(address)))
 }
 
 /// One command over the CAN socket; the caller holds the pack's reservation (a restart until its comeback watch ends).
@@ -447,6 +465,20 @@ mod tests {
         d.bank.strings2.insert(4, Some(raw("SYN-1")));
         let s = session(&mut d, "A", 1, "SYN-1", &facts(vec![board(1, "SYN-1", Some(true)), board(4, "SYN-1", Some(true))]), &fw(), Act::Restart);
         check(&mut d, s, "duplicate");
+    }
+
+    /// Round 2, C10: a clock set that went out stays open whatever its read-back says (RTN 05, a broken answer, a lost
+    /// link); a refusal of the set itself sent nothing it took.
+    #[test]
+    fn r2_a_clock_set_after_its_frame_stays_open() {
+        for back in [E::Proto(openbms_proto::Error::Rtn(0x05)), E::Proto(openbms_proto::Error::Layout("x")), E::Closed] {
+            let mut d = script(0xF7, Ok(()));
+            d.read_back = Some(Err(back));
+            let e = run(&mut d, Act::SetClock(TIME)).result.unwrap().unwrap_err();
+            assert!(crate::bms_memory::power_set_open(&e), "{e}");
+        }
+        let mut d = script(0xF7, Err(E::Proto(openbms_proto::Error::Rtn(0x05))));
+        assert!(!crate::bms_memory::power_set_open(&run(&mut d, Act::SetClock(TIME)).result.unwrap().unwrap_err()));
     }
 
     #[test]

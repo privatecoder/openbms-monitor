@@ -141,6 +141,9 @@ pub struct Access {
     pub group7_known: bool,
     /// "live" (this connection's own identity), "stored" (a stored proof of the board), "none"
     pub proof: &'static str,
+    /// the facts the decisions were made from (the identity among them): checked against the identity the cache
+    /// observed for the address
+    pub facts: openbms_proto::access::Facts,
 }
 
 /// The three 0x64/05 pages, each its value (without the raw bytes) or its own failure.
@@ -182,16 +185,27 @@ pub struct DiagObs {
     pub obs: Obs<Diag>,
     pub build: Option<ExtInfo>,
     pub reason: Option<&'static str>,
-    pub stale: Option<&'static str>,
+    /// every cause that makes the value stale, apart (`stale::*`): clearing one leaves the others
+    pub stale: Vec<&'static str>,
+    /// the oldest ticket of a field the value kept from an earlier read (a snapshot's detail, the limits and Group0 kept
+    /// over a setting's read-back): its provenance counts for the row's board check
+    pub since: Option<crate::live::Ticket>,
 }
 
 impl DiagObs {
     pub fn status(&self) -> &'static str {
-        match (&self.obs.value, self.stale) {
-            (Err(FailKind::Unsupported), _) => "unsupported",
-            (Err(_), _) => "read_failed",
-            (Ok(_), Some(_)) => "stale",
-            (Ok(_), None) => "ok",
+        match &self.obs.value {
+            Err(FailKind::Unsupported) => "unsupported",
+            Err(_) => "read_failed",
+            Ok(_) if !self.stale.is_empty() => "stale",
+            Ok(_) => "ok",
+        }
+    }
+
+    /// Add a stale cause (each once).
+    pub fn add_stale(&mut self, why: &'static str) {
+        if !self.stale.contains(&why) {
+            self.stale.push(why);
         }
     }
 }
@@ -233,8 +247,8 @@ pub fn answer(g: &Generation, meta: Option<&PackMeta>, address: u8, section: Sec
         Err(FailKind::Unsupported) => v["reason"] = json!(d.reason.unwrap_or(reason::CAPABILITY)),
         Err(k) => v["fail"] = json!(k.as_str()),
         Ok(x) => {
-            if let Some(s) = d.stale {
-                v["stale_reason"] = json!(s);
+            if !d.stale.is_empty() {
+                v["stale_reasons"] = json!(d.stale);
             }
             let mut refs = crate::catalog::BuildRefs::default();
             if let Some(i) = d.build.as_ref() {
@@ -615,7 +629,7 @@ mod tests {
     fn access_lists_the_channels_routes_and_counts_the_others() {
         use openbms_proto::access::{self, Channel, Patch};
         let facts = access::Facts { patch: Patch::Version([1, 6]), flags: Some(0xFE), caps: Some(0x7F), group0: None, group7: None, address: 0, installation: false, marker: None, base: None, slaves: None };
-        let a = Access { channel: Some("uart1"), decisions: access::view(&facts), group0_known: false, group7_known: false, proof: "live" };
+        let a = Access { channel: Some("uart1"), decisions: access::view(&facts), group0_known: false, group7_known: false, proof: "live", facts };
         let v = access(&a);
         let routes = v["routes"].as_array().unwrap();
         assert_eq!(routes.len(), access::view(&facts).iter().filter(|d| d.route.channel == Channel::Uart1).count());

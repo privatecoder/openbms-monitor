@@ -325,7 +325,7 @@ fn pack_diagnostics_publishes_the_apps_section_and_nothing_private() {
         let p = openbms_proto::full_detect::Policy { setting: openbms_proto::full_detect::Setting::OEM, effective: openbms_proto::full_detect::Effective::Oem };
         let d = Diag::FullDetection(FullDetection { channel: "uart0", policy: p, limits: None, group0: Some(1), violations: vec![] });
         let mut m = PackMeta::default();
-        m.diag.insert(Section::FullDetection, DiagObs { obs: Obs::new(d, t, ObsSource::Read, now, 1), build: None, reason: None, stale: None });
+        m.diag.insert(Section::FullDetection, DiagObs { obs: Obs::new(d, t, ObsSource::Read, now, 1), build: None, reason: None, stale: vec![], since: None });
         g.meta.insert(1, m);
         let policy = openbms_read::policy::Policy { enabled: true, ..Default::default() };
         for c in listener.incoming() {

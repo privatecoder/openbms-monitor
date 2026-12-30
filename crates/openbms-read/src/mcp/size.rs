@@ -162,14 +162,14 @@ pub fn worst_diags(now: Instant, address: u8, info: openbms_proto::ExtInfo) -> s
         (Section::FullDetection, Diag::FullDetection(FullDetection { channel: "uart1", policy, limits: Some(limits), group0: Some(255), violations })),
         (Section::SocSnapshot, Diag::SocSnapshot(Snapshot { snapshot: snap, detail: Some(detail) })),
         (Section::CclStep, Diag::CclStep(openbms_proto::CclStep { down: 255, up: 255, min: 255, max: 255 })),
-        (Section::Access, Diag::Access(Access { channel: Some("uart1"), decisions: openbms_proto::access::view(&facts), group0_known: false, group7_known: false, proof: "stored" })),
+        (Section::Access, Diag::Access(Access { channel: Some("uart1"), decisions: openbms_proto::access::view(&facts), group0_known: false, group7_known: false, proof: "stored", facts })),
         (Section::Memory, Diag::Memory(openbms_proto::MemoryDiagnosis { params: ["unknown", "unknown"], params_compare: "not-comparable", soc: ["unknown", "unknown"], soc_compare: "not-comparable", lock: [None, None], cache: 255 })),
         (Section::Calibration, Diag::Calibration(Calibration { pages: [active, stored(openbms_proto::CalPage::Primary), stored(openbms_proto::CalPage::Backup)] })),
         (Section::SocStore, Diag::SocStore(SocStore { store, records: true, energy: true, checkpoint: true })),
         (Section::Clock, Diag::Clock(Clock { time: openbms_proto::BmsTime { year: 2099, month: 12, day: 31, hour: 23, minute: 59, second: 59 } })),
     ];
     all.into_iter()
-        .map(|(s, d)| (s, DiagObs { obs: Obs::new(d, t, ObsSource::ReadBack, now, i64::MAX / 4), build: Some(info), reason: None, stale: Some(stale::INPUTS_CHANGED) }))
+        .map(|(s, d)| (s, DiagObs { obs: Obs::new(d, t, ObsSource::ReadBack, now, i64::MAX / 4), build: Some(info), reason: None, stale: vec![stale::INPUTS_CHANGED], since: None }))
         .collect()
 }
 

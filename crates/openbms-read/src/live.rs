@@ -448,6 +448,9 @@ pub struct PackMeta {
     pub fences: BTreeMap<Option<crate::diag::Section>, u64>,
     /// the board revision the first real String 2 at the address gave (a diagnostic read begun before still counts)
     pub first_rev: Option<u64>,
+    /// a real String 2 (or a board change after one) was seen at the address on this link: kept over roster changes,
+    /// so only the very first identification counts as first
+    pub identified: bool,
 }
 
 impl PackMeta {
@@ -774,7 +777,7 @@ fn firmware(g: &Generation, now: Instant) -> Value {
         let tickets = [fw.oem.as_ref().map(|o| o.ticket), fw.can.as_ref().map(|o| o.ticket), fw.ext.as_ref().map(|o| o.ticket)];
         // every observation shown was made on the board this link bound, and it is still bound (a row of diagnostics
         // alone checks theirs)
-        let extra = m.diag.values().map(|d| d.obs.ticket).chain(m.groups.as_ref().map(|o| o.ticket)).chain(m.hard_stop_seen.as_ref().map(|o| o.ticket));
+        let extra = m.diag.values().flat_map(|d| std::iter::once(d.obs.ticket).chain(d.since)).chain(m.groups.as_ref().map(|o| o.ticket)).chain(m.hard_stop_seen.as_ref().map(|o| o.ticket));
         let checked = m.board.bound == Some(m.board.rev) && tickets.iter().flatten().copied().chain(extra).all(|t| m.board.checked(&t));
         let diagnostics: serde_json::Map<String, Value> = crate::diag::Section::ALL.iter().map(|s| (s.as_str().to_string(), json!(crate::diag::status(g, Some(m), *a, *s)))).collect();
         out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked, "covered": covered(g, *a),
@@ -1386,7 +1389,7 @@ pub(crate) mod tests {
         let clock = |rev| {
             let t = Ticket { link: 7, poll: None, address: 1, board_rev: rev, seq: 1 };
             let d = Diag::Clock(crate::diag::Clock { time: openbms_proto::BmsTime { year: 2030, month: 1, day: 1, hour: 1, minute: 1, second: 1 } });
-            DiagObs { obs: Obs::new(d, t, ObsSource::Read, now, 1), build: None, reason: None, stale: None }
+            DiagObs { obs: Obs::new(d, t, ObsSource::Read, now, 1), build: None, reason: None, stale: vec![], since: None }
         };
         let mut m = PackMeta::default();
         m.diag.insert(Section::Clock, clock(0));
@@ -1512,7 +1515,7 @@ pub(crate) mod tests {
         let mut m = PackMeta::default();
         let t = Ticket { link: 7, poll: None, address: 9, board_rev: 0, seq: 1 };
         let clock = Diag::Clock(crate::diag::Clock { time: openbms_proto::BmsTime { year: 2030, month: 1, day: 2, hour: 3, minute: 4, second: 5 } });
-        m.diag.insert(Section::Clock, DiagObs { obs: Obs::new(clock, t, ObsSource::Read, now, 1), build: None, reason: None, stale: None });
+        m.diag.insert(Section::Clock, DiagObs { obs: Obs::new(clock, t, ObsSource::Read, now, 1), build: None, reason: None, stale: vec![], since: None });
         g.meta.insert(9, m);
         for a in [0, 9] {
             for s in Section::ALL {

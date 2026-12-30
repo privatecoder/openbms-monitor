@@ -69,39 +69,57 @@ fn keep(state: &AppState, t: Option<crate::ai_live::Ticket>, section: Section, r
     state.ai_live.diag(section, crate::ai_live::obs(t, value, None, None, crate::ai_live::ObsSource::Read));
 }
 
-/// The pack's own fresh 0x64/03 for a read behind a capability bit: a supported identity, None for a decoded identity
-/// the app does not support or a refusal (the original firmware: no such read), or the read's own failure (silence, a
-/// broken answer), which says nothing about the capability.
+/// The pack's own fresh 0x64/03 for a read behind a capability bit: the identity it decoded (supported or not), None
+/// for RTN 04 (the original firmware: no such command, so no such read), or the read's own failure (silence, a broken
+/// answer, another refusal), which says nothing about the capability.
 pub(crate) fn identity_of(c: &mut openbms_transport::Connection, address: u8) -> openbms_transport::Result<Option<openbms_proto::ExtInfo>> {
     identity_from(c.maint_info(address))
 }
 
 fn identity_from(r: openbms_transport::Result<openbms_proto::ExtInfo>) -> openbms_transport::Result<Option<openbms_proto::ExtInfo>> {
-    offered(r).map(|i| i.filter(|i| i.supported()))
+    match r {
+        Ok(i) => Ok(Some(i)),
+        Err(openbms_transport::Error::Proto(openbms_proto::Error::Rtn(0x04))) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A decoded identity that offers capability `bit`: a supported build with that bit.
+fn offers(i: &openbms_proto::ExtInfo, bit: u8) -> bool {
+    i.supported() && i.cap(bit)
 }
 
 /// Why a read behind a capability bit gave nothing: the capability is absent, the identity read failed, the read itself
-/// failed.
+/// failed; with the identity decoded, where one was.
 pub(crate) enum CapRead {
-    NoCap,
+    NoCap(Option<openbms_proto::ExtInfo>),
     Identity(openbms_transport::Error),
-    Read(openbms_transport::Error),
+    Read(openbms_transport::Error, openbms_proto::ExtInfo),
 }
 
 impl CapRead {
     /// The UI's text, as before: no capability shown also for a failed identity read.
     fn text(&self) -> String {
         match self {
-            CapRead::NoCap | CapRead::Identity(_) => NO_CAP.into(),
-            CapRead::Read(e) => e.to_string(),
+            CapRead::NoCap(_) | CapRead::Identity(_) => NO_CAP.into(),
+            CapRead::Read(e, _) => e.to_string(),
         }
+    }
+
+    /// `keep`, with the identity the read decoded handed on first: another build ends what was read under the cached
+    /// one, also when this read refuses or fails.
+    fn keep_with(&self, state: &AppState, link: &crate::Link, t: Option<crate::ai_live::Ticket>, section: Section) {
+        if let CapRead::NoCap(Some(i)) | CapRead::Read(_, i) = self {
+            crate::profile::session_identity(state, link, t, i);
+        }
+        self.keep(state, t, section)
     }
 
     /// The live cache's: a failed identity read or read by its kind, only an absent capability as `unsupported`.
     fn keep(&self, state: &AppState, t: Option<crate::ai_live::Ticket>, section: Section) {
         match self {
-            CapRead::NoCap => state.ai_live.unsupported(t, section, reason::CAPABILITY),
-            CapRead::Identity(e) | CapRead::Read(e) => keep(state, t, section, Err(e)),
+            CapRead::NoCap(_) => state.ai_live.unsupported(t, section, reason::CAPABILITY),
+            CapRead::Identity(e) | CapRead::Read(e, _) => keep(state, t, section, Err(e)),
         }
     }
 }
@@ -126,14 +144,14 @@ pub async fn pack_calibration(state: State<'_, AppState>, address: u8) -> Result
     let pages = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(match identity_of(c, address) {
             Err(e) => Err(CapRead::Identity(e)),
-            Ok(Some(i)) if i.cap(CAP_CALIBRATION) => Ok((i, [CalPage::Active, CalPage::Primary, CalPage::Backup].map(|page| (page, c.calibration_page(address, page))))),
-            Ok(_) => Err(CapRead::NoCap),
+            Ok(Some(i)) if offers(&i, CAP_CALIBRATION) => Ok((i, [CalPage::Active, CalPage::Primary, CalPage::Backup].map(|page| (page, c.calibration_page(address, page))))),
+            Ok(i) => Err(CapRead::NoCap(i)),
         })
     })?;
     let (info, pages) = match pages {
         Ok(p) => p,
         Err(f) => {
-            f.keep(&state, t, Section::Calibration);
+            f.keep_with(&state, &link, t, Section::Calibration);
             return Err(f.text());
         }
     };
@@ -180,12 +198,12 @@ fn soc_store_read(c: &mut openbms_transport::Connection, address: u8) -> Result<
 
 /// `soc_store_read` with its failure typed, and the identity it was read under.
 fn soc_store_typed(c: &mut openbms_transport::Connection, address: u8) -> Result<(SocStoreRead, openbms_proto::ExtInfo), CapRead> {
-    let info = identity_of(c, address).map_err(CapRead::Identity)?.ok_or(CapRead::NoCap)?;
+    let info = identity_of(c, address).map_err(CapRead::Identity)?.ok_or(CapRead::NoCap(None))?;
     let caps = info.read_caps;
-    if caps & ((1 << CAP_SOC_STORE) | (1 << CAP_ENERGY)) == 0 {
-        return Err(CapRead::NoCap);
+    if !info.supported() || caps & ((1 << CAP_SOC_STORE) | (1 << CAP_ENERGY)) == 0 {
+        return Err(CapRead::NoCap(Some(info)));
     }
-    let store = c.soc_store(address).map_err(CapRead::Read)?;
+    let store = c.soc_store(address).map_err(|e| CapRead::Read(e, info))?;
     Ok((SocStoreRead { store, records: caps & (1 << CAP_SOC_STORE) != 0, energy: caps & (1 << CAP_ENERGY) != 0, checkpoint: info.checkpoint() }, info))
 }
 
@@ -198,7 +216,7 @@ pub async fn pack_soc_store(state: State<'_, AppState>, address: u8) -> Result<S
     on_bus(Action::ReadSocStore, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::SocStore, reason::BUS))?;
     let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(soc_store_typed(c, address)))?;
     match &r {
-        Err(f) => f.keep(&state, t, Section::SocStore),
+        Err(f) => f.keep_with(&state, &link, t, Section::SocStore),
         Ok((s, info)) => {
             crate::profile::session_identity(&state, &link, t, info);
             if let Some(t) = t {
@@ -242,6 +260,29 @@ mod tests {
         assert!(offered(Err(Error::Incomplete)).is_err());
     }
 
+    /// Round 2, C9: only RTN 04 (no such command) means no identity; another RTN is a refusal of the read.
+    #[test]
+    fn r2_an_rtn_other_than_04_is_a_refusal() {
+        use super::identity_from;
+        assert!(matches!(identity_from(Err(Error::Proto(openbms_proto::Error::Rtn(0x04)))), Ok(None)));
+        let e = identity_from(Err(Error::Proto(openbms_proto::Error::Rtn(0x05)))).unwrap_err();
+        assert_eq!(crate::ai_live::fail_kind(&e), Some(crate::ai_live::FailKind::Refused));
+    }
+
+    /// Round 2, C2: the identity a capability read decoded reaches the cache also when the read is refused for the
+    /// missing capability or fails later.
+    #[test]
+    fn r2_a_refused_or_failed_capability_read_still_hands_on_its_identity() {
+        use super::{CapRead, Section};
+        let state = crate::AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let link = crate::link_now(&state);
+        state.ai_live.roster(link.gen, &[1]);
+        let light = openbms_proto::ExtInfo::parse(&(0..42).step_by(2).map(|i| u8::from_str_radix(&"4558540510060D010507B0B2891622F8DB393A002F"[i..i + 2], 16).unwrap()).collect::<Vec<_>>()).unwrap();
+        CapRead::NoCap(Some(light)).keep_with(&state, &link, state.ai_live.ticket(link.gen, None, 1), Section::Calibration);
+        assert_eq!(state.ai_live.copy().meta[&1].firmware.ext.as_ref().map(|o| o.value), Some(Ok(crate::ai_live::info_seen(&light))));
+    }
+
     /// A failed 64/03 inside a calibration or stored-SOC read is that failure, never an absent capability (C9/A3); only
     /// a refusal or a decoded identity the app does not support is.
     #[test]
@@ -262,7 +303,7 @@ mod tests {
             assert_eq!(CapRead::Identity(Error::Incomplete).text(), super::NO_CAP, "the UI's text as before");
         }
         assert!(matches!(identity_from(Err(Error::Proto(openbms_proto::Error::Rtn(4)))), Ok(None)));
-        CapRead::NoCap.keep(&state, state.ai_live.ticket(gen, None, 1), Section::SocStore);
+        CapRead::NoCap(None).keep(&state, state.ai_live.ticket(gen, None, 1), Section::SocStore);
         let v = get(Section::SocStore);
         assert_eq!((v["status"].as_str(), v["reason"].as_str()), (Some("unsupported"), Some("capability")));
     }

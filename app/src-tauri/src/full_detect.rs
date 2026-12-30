@@ -65,6 +65,47 @@ impl FdIo for Conn<'_> {
     }
 }
 
+/// A session's exchanges with the 64/03 it decoded kept (`info`), so the identity reaches the live cache also when the
+/// session refuses afterwards (no capability) or a later read fails.
+pub(crate) struct IdSpy<'d, D> {
+    pub dev: &'d mut D,
+    pub info: Option<ExtInfo>,
+}
+
+impl<'d, D> IdSpy<'d, D> {
+    pub fn new(dev: &'d mut D) -> Self {
+        IdSpy { dev, info: None }
+    }
+}
+
+impl<D: FdIo> FdIo for IdSpy<'_, D> {
+    fn channel(&self) -> Channel {
+        self.dev.channel()
+    }
+    fn ext_info(&mut self, address: u8) -> openbms_transport::Result<ExtInfo> {
+        let r = self.dev.ext_info(address);
+        if let Ok(i) = &r {
+            self.info = Some(*i);
+        }
+        r
+    }
+    fn snapshot(&mut self, address: u8, policy: bool) -> openbms_transport::Result<SocSnapshot> {
+        self.dev.snapshot(address, policy)
+    }
+    fn policy_read(&mut self, address: u8) -> openbms_transport::Result<Policy> {
+        self.dev.policy_read(address)
+    }
+    fn policy_set(&mut self, address: u8, s: &Setting) -> Result<Policy, SwitchFailure> {
+        self.dev.policy_set(address, s)
+    }
+    fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>) {
+        self.dev.board_seen(address)
+    }
+    fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
+        self.dev.limits_read(address)
+    }
+}
+
 /// The RS485-1/2 side: the same ASCII frames at the pack's own address.
 pub(crate) struct Ascii<'c> {
     pub c: &'c mut Connection,
@@ -474,11 +515,25 @@ fn snapshot_command(state: &AppState, address: u8, detail: bool, gen: u64) -> Re
     // the live cache's ticket before the session: a board changed meanwhile drops what it read
     let t = state.ai_live.ticket(link.gen, None, address);
     let channel = on_bus(Action::ReadSocSnapshot, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::SocSnapshot, reason::BUS))?;
+    // the 64/03 the session decoded, kept also when it refuses afterwards or the snapshot read fails
+    let mut decoded = None;
     let s = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        Ok(if channel == Channel::Uart0 { snapshot_session(&mut Ascii { c }, address, detail) } else { snapshot_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, detail) })
+        Ok(if channel == Channel::Uart0 {
+            let mut a = Ascii { c };
+            let mut spy = IdSpy::new(&mut a);
+            let r = snapshot_session(&mut spy, address, detail);
+            decoded = spy.info;
+            r
+        } else {
+            let mut a = Conn { c, bus: Bus::CanSocketBus };
+            let mut spy = IdSpy::new(&mut a);
+            let r = snapshot_session(&mut spy, address, detail);
+            decoded = spy.info;
+            r
+        })
     })?;
-    if let Ok(s) = &s {
-        crate::profile::session_identity(state, &link, t, &s.identity.info);
+    if let Some(i) = decoded {
+        crate::profile::session_identity(state, &link, t, &i);
     }
     state.ai_live.capture_at(t, Section::SocSnapshot, &s, snapshot_diag);
     let s = s?;
@@ -498,8 +553,21 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     let t = state.ai_live.ticket(link.gen, None, address);
     let channel = on_bus(Action::ReadFullDetect, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::FullDetection, reason::BUS))?;
     let mut seen = crate::bank::String2Read::NoAnswer;
+    let mut decoded = None;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, address, link.gen, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen, &mut seen) })
+        Ok(if channel == Channel::Uart0 {
+            let mut a = Ascii { c };
+            let mut spy = IdSpy::new(&mut a);
+            let r = read_session_seen(&mut spy, address, link.gen, &mut seen);
+            decoded = spy.info;
+            r
+        } else {
+            let mut a = Conn { c, bus: Bus::CanSocketBus };
+            let mut spy = IdSpy::new(&mut a);
+            let r = read_session_seen(&mut spy, address, link.gen, &mut seen);
+            decoded = spy.info;
+            r
+        })
     });
     let read = read?;
     if read.is_ok() {
@@ -507,8 +575,9 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     } else {
         crate::bank::board_read(state, link.gen, address, seen.as_read());
     }
-    if let Ok(r) = &read {
-        crate::profile::session_identity(state, &link, t, &r.identity.info);
+    // the session's decoded 64/03 first, also when the session then refused (no capability) or failed
+    if let Some(i) = decoded {
+        crate::profile::session_identity(state, &link, t, &i);
     }
     state.ai_live.capture(t, Section::FullDetection, &read, read_diag);
     read
@@ -949,7 +1018,7 @@ mod tests {
         let t = c.ticket(gen, None, 1);
         written(&state, t, "uart1", &Err(refusal("fd-readback-failed", None, &[])));
         let v = get(Section::FullDetection);
-        assert_eq!((v["status"].as_str(), v["stale_reason"].as_str(), v["values"]["setting"]["mode"].as_str()), (Some("stale"), Some("write_unverified"), Some("monitor")));
+        assert_eq!((v["status"].as_str(), v["stale_reasons"][0].as_str(), v["values"]["setting"]["mode"].as_str()), (Some("stale"), Some("write_unverified"), Some("monitor")));
         // a definite refusal changed nothing; a verified read-back updates the setting only
         let t = c.ticket(gen, None, 1);
         written(&state, t, "uart1", &Err(refusal("fd-denied", None, &[])));
@@ -974,7 +1043,7 @@ mod tests {
         c.capture_at(t, Section::SocSnapshot, &snapshot_session(&mut d, 1, false), snapshot_diag);
         let v = get(Section::SocSnapshot);
         assert_eq!(v["values"]["detail"]["setting"]["mode"], "active", "the detail kept");
-        assert_eq!((v["status"].as_str(), v["stale_reason"].as_str()), (Some("stale"), Some("newer_snapshot")), "the reference snapshot's mode is OEM");
+        assert_eq!((v["status"].as_str(), v["stale_reasons"][0].as_str()), (Some("stale"), Some("newer_snapshot")), "the reference snapshot's mode is OEM");
         // another build at the address: both sections go
         let t = c.ticket(gen, None, 1).unwrap();
         c.identity(&t, openbms_read::catalog::ExtSeen::Proven(info(FULL_167)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), 0);
@@ -1018,6 +1087,36 @@ mod tests {
         session(&mut d, false).unwrap();
         let v = get();
         assert_eq!((v["release"].as_str(), v["values"]["detail"].is_null(), v["status"].as_str()), (Some("EMU1101-EXT Light 1.5.7"), true, Some("ok")));
+    }
+
+    /// Round 2, C2: the 64/03 a session decoded reaches the cache also when the session then refuses (no capability) or
+    /// fails (no snapshot): the sections read under the build before go.
+    #[test]
+    fn r2_the_sessions_identity_counts_also_when_it_fails() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let link = crate::link_now(&state);
+        let c = &state.ai_live;
+        c.roster(link.gen, &[1]);
+        let t = c.ticket(link.gen, None, 1).unwrap();
+        c.identity(&t, openbms_read::catalog::ExtSeen::Proven(info(FULL_168)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), 0);
+        let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0101371E01"))]);
+        let t = c.ticket(link.gen, None, 1);
+        c.capture(t, Section::FullDetection, &read_session(&mut d, 1, link.gen), read_diag);
+        // the pack now answers as Light 1.5.7, without the full detection capability
+        d.infos.insert(1, info(LIGHT_157));
+        let t = c.ticket(link.gen, None, 1);
+        let mut spy = IdSpy::new(&mut d);
+        let r = read_session(&mut spy, 1, link.gen);
+        let seen = spy.info;
+        assert!(r.is_err());
+        if let Some(i) = seen {
+            crate::profile::session_identity(&state, &link, t, &i);
+        }
+        c.capture(t, Section::FullDetection, &r, read_diag);
+        let v = openbms_read::live::section(&c.copy(), &openbms_read::policy::Policy { enabled: true, ..Default::default() }, std::time::Instant::now(), 1, Section::FullDetection);
+        assert_eq!((v["status"].as_str(), v["reason"].as_str()), (Some("unsupported"), Some("capability")));
+        assert_eq!(c.copy().meta[&1].firmware.ext.as_ref().map(|o| o.value), Some(Ok(openbms_read::catalog::ExtSeen::Proven(info(LIGHT_157)))));
     }
 
     #[test]

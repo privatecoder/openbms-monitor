@@ -138,7 +138,8 @@ pub fn groups_after(r: Option<&crate::bms_memory::ParamWrite>) -> Option<(u8, u8
     use crate::bms_memory::ParamWrite as W;
     let p = match r? {
         W::Written { read_back: Some(p), .. } | W::UnclearRead { read_back: Some(p), .. } | W::Stale { fresh: p, .. } => p,
-        W::Refused { refusal, stored, .. } if *refusal != openbms_proto::Refusal::Locked => stored,
+        // a refusal whose switches went live (RTN 06): the block shown is the one before, the switches are open
+        W::Refused { refusal, stored, switches_live: false } if *refusal != openbms_proto::Refusal::Locked => stored,
         _ => return None,
     };
     Some((p.function_switches[0], p.function_switches[7]))
@@ -681,7 +682,7 @@ fn access_diag(v: &AccessView, facts: &access::Facts, patch: Option<&PackPatch>)
         Some("master" | "live") => "live",
         Some(_) => "stored",
     };
-    crate::ai_live::Diag::Access(openbms_read::diag::Access { channel, decisions: v.decisions.clone(), group0_known: facts.group0.is_some(), group7_known: facts.group7.is_some(), proof })
+    crate::ai_live::Diag::Access(openbms_read::diag::Access { channel, decisions: v.decisions.clone(), group0_known: facts.group0.is_some(), group7_known: facts.group7.is_some(), proof, facts: *facts })
 }
 
 /// The live findings of the current connection.

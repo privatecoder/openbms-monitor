@@ -58,6 +58,41 @@ impl CclIo for Conn<'_> {
     }
 }
 
+/// A session's exchanges with the master's 64/03 it decoded kept (`info`), so the identity reaches the live cache also
+/// when the session refuses afterwards (no capability) or the step's read fails.
+pub(crate) struct IdSpy<'d, D> {
+    pub dev: &'d mut D,
+    pub info: Option<ExtInfo>,
+}
+
+impl<'d, D> IdSpy<'d, D> {
+    pub fn new(dev: &'d mut D) -> Self {
+        IdSpy { dev, info: None }
+    }
+}
+
+impl<D: CclIo> CclIo for IdSpy<'_, D> {
+    fn channel(&self) -> Channel {
+        self.dev.channel()
+    }
+    fn ext_info(&mut self, address: u8) -> openbms_transport::Result<ExtInfo> {
+        let r = self.dev.ext_info(address);
+        if let Ok(i) = &r {
+            self.info = Some(*i);
+        }
+        r
+    }
+    fn ccl_read(&mut self, address: u8) -> openbms_transport::Result<CclStep> {
+        self.dev.ccl_read(address)
+    }
+    fn ccl_set(&mut self, address: u8, value: u8) -> Result<CclStep, SwitchFailure> {
+        self.dev.ccl_set(address, value)
+    }
+    fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
+        self.dev.master_seen()
+    }
+}
+
 /// The RS485-1/2 side: the same ASCII frames at the master's own address.
 pub(crate) struct Ascii<'c> {
     pub c: &'c mut Connection,
@@ -308,8 +343,22 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     let t = state.ai_live.ticket(link.gen, None, MASTER);
     let channel = on_bus(Action::ReadCclStep, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::CclStep, openbms_read::diag::reason::BUS))?;
     let mut seen = crate::bank::String2Read::NoAnswer;
+    // the master's 64/03 the session decoded, kept also when it refuses afterwards or the step's read fails
+    let mut decoded = None;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, &mut seen) })
+        Ok(if channel == Channel::Uart0 {
+            let mut a = Ascii { c };
+            let mut spy = IdSpy::new(&mut a);
+            let r = read_session_seen(&mut spy, &mut seen);
+            decoded = spy.info;
+            r
+        } else {
+            let mut a = Conn { c, bus: Bus::CanSocketBus };
+            let mut spy = IdSpy::new(&mut a);
+            let r = read_session_seen(&mut spy, &mut seen);
+            decoded = spy.info;
+            r
+        })
     });
     let read = read?;
     if read.is_ok() {
@@ -317,8 +366,8 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     } else {
         crate::bank::board_read(&state, link.gen, MASTER, seen.as_read());
     }
-    if let Some(i) = read.as_ref().ok().and_then(|r| r.info.as_ref()) {
-        crate::profile::session_identity(&state, &link, t, i);
+    if let Some(i) = decoded {
+        crate::profile::session_identity(&state, &link, t, &i);
     }
     state.ai_live.capture(t, Section::CclStep, &read, |r| (Diag::CclStep(r.step), r.info));
     read
@@ -538,6 +587,16 @@ mod tests {
         assert_eq!((e["error"].as_str(), e["now"].as_u64()), (Some("ccl-readback-differs"), Some(1)));
         let mut d = script(0xFF, Ok(step(10)), vec![Err(E::Timeout(Duration::from_millis(1)))]);
         assert_eq!(err(&save_as(&mut d, 10))["error"], "ccl-readback-failed");
+    }
+
+    /// Round 2, C2: Full 1.6.6 has no CCL step: the read refuses, its 64/03 still reaches the cache.
+    #[test]
+    fn r2_the_masters_identity_counts_also_when_the_read_is_refused() {
+        let mut d = script(0xFF, Err(openbms_transport::SwitchFailure { sent: false, error: E::Closed }), vec![]);
+        d.info = Some(Ok(info(FULL_166)));
+        let mut spy = IdSpy::new(&mut d);
+        assert!(read_session(&mut spy).is_err());
+        assert_eq!(spy.info, Some(info(FULL_166)));
     }
 
     /// What String 2 showed of the board leaves the read session also when the session is refused after it: a blank
