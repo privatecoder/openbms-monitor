@@ -173,6 +173,11 @@ fn files(dir: &Path) -> BTreeMap<String, (u64, Option<Vec<u8>>)> {
 #[test]
 fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let (data, live, base) = dirs("all", POLICY_ALL);
+    // the newest rows with the history step 5 columns
+    rusqlite::Connection::open(data.join("history.sqlite"))
+        .unwrap()
+        .execute_batch(&format!("UPDATE pack SET res = 0, sw_n = 1, sw_chg = 1, sw_dis = 0, st_n = 1, st_chg = 1, port_v = 5310, port_n = 1, full_last = 28000 WHERE t >= {}; UPDATE system SET res = 0, dvl = 4480, dvl_n = 1 WHERE t >= {};", base + 7_000_000, base + 7_000_000))
+        .unwrap();
     let before = files(&data);
     let mut m = Mcp::legacy(&data, &live);
     let list = m.request("tools/list", json!({}));
@@ -292,6 +297,8 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let sessions = m.ok("recording_sessions", json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 7_200_000) }));
     assert_eq!((sessions["sessions"][0]["bus"].as_str(), sessions["sessions"][0]["source"].as_str()), (Some("unknown"), Some("unknown")), "no bus text, no file name");
     assert!(m.ok("system_rows", json!({ "installation": "inst-a", "from": t(base), "to": t(base + 600_000) }))["rows"].as_array().unwrap().len() > 10);
+    let lv = m.ok("latest_values", json!({ "installation": "inst-a" }));
+    assert_eq!((lv["packs"][0]["mos_charge_on_pct"].as_f64(), lv["packs"][0]["port_voltage_v"].as_f64(), lv["system"]["dvl_v"].as_f64()), (Some(100.0), Some(53.1), Some(44.8)));
     let cl = m.ok("cell_limits", json!({ "installation": "inst-a" }));
     assert_eq!((cl["packs"][1]["cell_type"].as_str(), cl["packs"][0]["allowed_discharge_a"].as_f64(), cl["reason"].as_str()), (Some("User model 1"), Some(280.0), Some("missing_inputs")));
     assert_eq!(o["places"][1]["parallel"], 2.0);
@@ -427,7 +434,7 @@ fn a_newer_layout_asks_for_a_restart_and_leaves_the_file_alone() {
     let (data, live, _) = dirs("layout", POLICY_ALL);
     {
         let c = rusqlite::Connection::open(data.join("history.sqlite")).unwrap();
-        c.execute("UPDATE meta SET value = '5' WHERE key = 'migration'", []).unwrap();
+        c.execute("UPDATE meta SET value = ?1 WHERE key = 'migration'", [(openbms_read::schema::HISTORY_MIGRATIONS + 1).to_string()]).unwrap();
         let m = rusqlite::Connection::open(data.join("maintenance.sqlite")).unwrap();
         m.pragma_update(None, "user_version", openbms_read::schema::MAINT_USER_VERSION - 1).unwrap();
     }

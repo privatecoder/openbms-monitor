@@ -210,7 +210,20 @@
                 "remaining_ah",
                 "ambient_c",
                 "mosfet_c",
-                "cycles"
+                "cycles",
+                "mos_charge_on_pct",
+                "mos_discharge_on_pct",
+                "limiter_on_pct",
+                "heater_on_pct",
+                "state_charging_pct",
+                "state_discharging_pct",
+                "state_standby_pct",
+                "state_off_pct",
+                "port_voltage_v",
+                "full_ah_last",
+                "soh_pct_last",
+                "energy_charged_kwh_last",
+                "energy_discharged_kwh_last"
               ],
               "type": "string"
             },
@@ -239,7 +252,11 @@
                 "dcl_a",
                 "cvl_v",
                 "cell_max_v",
-                "cell_min_v"
+                "cell_min_v",
+                "dvl_v",
+                "charge_allowed_pct",
+                "discharge_allowed_pct",
+                "comm_fault_pct"
               ],
               "type": "string"
             },

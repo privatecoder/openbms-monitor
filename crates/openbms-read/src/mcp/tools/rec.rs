@@ -34,11 +34,65 @@ fn packs_of(h: &ReadTxn, site: &str, asked: Option<Vec<u8>>) -> Res<Vec<u8>> {
     }
 }
 
-fn resolution(raw: bool, spread_lo: Option<i64>) -> &'static str {
-    match (raw, spread_lo) {
-        (true, _) => "raw",
-        (false, None) => "uncertain",
-        (false, Some(_)) => "minute",
+/// A pack row's resolution: its stored one where it has one (history step 5), else by its contents (`RAW_SQL`); a
+/// non-raw row from before the range columns is uncertain.
+fn resolution(raw: bool, spread_lo: Option<i64>, res: Option<i64>) -> &'static str {
+    match (raw, res, spread_lo) {
+        (true, _, _) => "raw",
+        (false, Some(_), _) | (false, None, Some(_)) => "minute",
+        (false, None, None) => "uncertain",
+    }
+}
+
+/// The step 5 columns of a pack row, selected after a query's own (in this order).
+const STATE_COLS: &str = "res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last";
+/// The same of a system row.
+const SYS_STATE_COLS: &str = "res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault";
+
+/// A share in % of `n` rows; null when nothing was counted (rows from before the counts, or none with a status).
+fn pct(count: Option<i64>, n: Option<i64>) -> Value {
+    match (count, n) {
+        (Some(c), Some(n)) if n > 0 => out::f(Some(100.0 * c as f64 / n as f64), 1),
+        _ => Value::Null,
+    }
+}
+
+/// The step 5 fields of a pack row from STATE_COLS at `at`: switch and state shares with their row counts, the mean
+/// output voltage, the last values in the row.
+fn pack_state(r: &rusqlite::Row, at: usize) -> Res<Map<String, Value>> {
+    let g = |i: usize| r.get::<_, Option<i64>>(at + i).or_fail();
+    // a row from before the step has none of them: nothing is added (not a list of nulls)
+    if (0..17).map(g).collect::<Res<Vec<_>>>()?.iter().all(Option::is_none) {
+        return Ok(Map::new());
+    }
+    let (sw_n, st_n) = (g(1)?, g(6)?);
+    let v = json!({
+        "switch_rows": sw_n, "mos_discharge_on_pct": pct(g(2)?, sw_n), "mos_charge_on_pct": pct(g(3)?, sw_n), "limiter_on_pct": pct(g(4)?, sw_n), "heater_on_pct": pct(g(5)?, sw_n),
+        "state_rows": st_n, "state_discharging_pct": pct(g(7)?, st_n), "state_charging_pct": pct(g(8)?, st_n), "state_standby_pct": pct(g(9)?, st_n), "state_off_pct": pct(g(10)?, st_n),
+        "port_voltage_v": out::v_10mv(g(11)?), "full_ah_last": out::ah_10mah(g(13)?), "soh_pct_last": out::pct_permille(g(14)?),
+        "energy_charged_kwh_last": out::c_dc(g(15)?), "energy_discharged_kwh_last": out::c_dc(g(16)?),
+    });
+    Ok(v.as_object().cloned().unwrap_or_default())
+}
+
+/// The step 5 fields of a system row from SYS_STATE_COLS at `at`: DVL, the shares of the master's flags.
+fn system_state(r: &rusqlite::Row, at: usize) -> Res<Map<String, Value>> {
+    let g = |i: usize| r.get::<_, Option<i64>>(at + i).or_fail();
+    if (0..7).map(g).collect::<Res<Vec<_>>>()?.iter().all(Option::is_none) {
+        return Ok(Map::new());
+    }
+    let n = g(3)?;
+    let v = json!({ "dvl_v": out::v_10mv(g(1)?), "flag_rows": n, "charge_allowed_pct": pct(g(4)?, n), "discharge_allowed_pct": pct(g(5)?, n), "comm_fault_pct": pct(g(6)?, n) });
+    Ok(v.as_object().cloned().unwrap_or_default())
+}
+
+/// A system row's resolution: its stored one, else more than one sample is a minute row and one may be either.
+fn system_resolution(n: i64, res: Option<i64>) -> &'static str {
+    match res {
+        Some(0) => "raw",
+        Some(_) => "minute",
+        None if n > 1 => "minute",
+        None => "raw_or_minute",
     }
 }
 
@@ -51,7 +105,7 @@ pub fn latest_values(ctx: &Ctx, args: &Value) -> Res<Out> {
     let sid = site_id(&h, &inst.id)?;
     let mut out_packs = vec![];
     let sql = format!(
-        "SELECT t, current, soc, voltage, cell_min, cell_max, spread_hi, temp_min, temp_max, ambient, mosfet, cycles, remaining, balancing, {RAW_SQL}, spread_lo
+        "SELECT t, current, soc, voltage, cell_min, cell_max, spread_hi, temp_min, temp_max, ambient, mosfet, cycles, remaining, balancing, {RAW_SQL}, spread_lo, {STATE_COLS}
          FROM pack WHERE site = ?1 AND pack = ?2 ORDER BY t DESC LIMIT 1"
     );
     for p in &packs {
@@ -62,37 +116,57 @@ pub fn latest_values(ctx: &Ctx, args: &Value) -> Res<Out> {
                 let g = |i: usize| r.get::<_, Option<i64>>(i);
                 let t: i64 = r.get(0)?;
                 let raw: bool = r.get(14)?;
-                Ok(json!({ "pack": p, "t": out::t(t), "t_ms": t, "age_s": (now - t) / 1000, "minute": !raw, "resolution": resolution(raw, g(15)?),
+                Ok((json!({ "pack": p, "t": out::t(t), "t_ms": t, "age_s": (now - t) / 1000, "minute": !raw, "resolution": resolution(raw, g(15)?, g(16)?),
                     "current_a": out::a(g(1)?), "soc_pct": out::pct_permille(g(2)?), "voltage_v": out::v_10mv(g(3)?),
                     "cell_min_v": out::v_mv(g(4)?), "cell_max_v": out::v_mv(g(5)?), "spread_hi_mv": out::int(g(6)?),
                     "temp_min_c": out::c_dc(g(7)?), "temp_max_c": out::c_dc(g(8)?), "ambient_c": out::c_dc(g(9)?), "mosfet_c": out::c_dc(g(10)?),
-                    "cycles": out::int(g(11)?), "remaining_ah": out::ah_10mah(g(12)?), "balancing_cells": out::cells_of(g(13)?) }))
+                    "cycles": out::int(g(11)?), "remaining_ah": out::ah_10mah(g(12)?), "balancing_cells": out::cells_of(g(13)?) }), pack_state(r, 16)))
             })
             .optional()
             .or_fail()?;
-        if let Some(r) = row {
+        if let Some((mut r, state)) = row {
+            if let Value::Object(o) = &mut r {
+                o.extend(state?);
+            }
             out_packs.push(r);
         }
     }
     let system = match sid {
         Some(sid) => h
             .conn
-            .query_row("SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE site = ?1 ORDER BY t DESC LIMIT 1", [sid], |r| {
+            .query_row(&format!("SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, {SYS_STATE_COLS} FROM system WHERE site = ?1 ORDER BY t DESC LIMIT 1"), [sid], |r| {
                 let g = |i: usize| r.get::<_, Option<i64>>(i);
                 let t: i64 = r.get(0)?;
-                Ok(json!({ "t": out::t(t), "t_ms": t, "age_s": (now - t) / 1000, "current_a": out::a(g(1)?), "soc_pct": out::pct_permille(g(2)?), "voltage_v": out::v_10mv(g(3)?),
-                    "ccl_a": out::a(g(4)?), "dcl_a": out::a(g(5)?), "cvl_v": out::v_10mv(g(6)?), "cell_max_v": out::v_mv(g(7)?), "cell_min_v": out::v_mv(g(8)?) }))
+                Ok((json!({ "t": out::t(t), "t_ms": t, "age_s": (now - t) / 1000, "current_a": out::a(g(1)?), "soc_pct": out::pct_permille(g(2)?), "voltage_v": out::v_10mv(g(3)?),
+                    "ccl_a": out::a(g(4)?), "dcl_a": out::a(g(5)?), "cvl_v": out::v_10mv(g(6)?), "cell_max_v": out::v_mv(g(7)?), "cell_min_v": out::v_mv(g(8)?) }), system_state(r, 9)))
             })
             .optional()
-            .or_fail()?,
+            .or_fail()?
+            .map(|(mut v, state)| -> Res<Value> {
+                if let Value::Object(o) = &mut v {
+                    o.extend(state?);
+                }
+                Ok(v)
+            })
+            .transpose()?,
         None => None,
     };
     Ok(Out { value: json!({ "source": "recording", "packs": out_packs, "system": system, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
-pub const METRICS: &[&str] = &["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct", "voltage_v", "temp_max_c", "temp_min_c", "remaining_ah", "ambient_c", "mosfet_c", "cycles"];
+pub const METRICS: &[&str] = &[
+    "cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct", "voltage_v", "temp_max_c", "temp_min_c", "remaining_ah", "ambient_c", "mosfet_c", "cycles",
+    // history step 5: none for rows from before
+    "mos_charge_on_pct", "mos_discharge_on_pct", "limiter_on_pct", "heater_on_pct", "state_charging_pct", "state_discharging_pct", "state_standby_pct", "state_off_pct",
+    "port_voltage_v", "full_ah_last", "soh_pct_last", "energy_charged_kwh_last", "energy_discharged_kwh_last",
+];
+/// The pack metrics from the step 5 columns (`state_series`).
+const STATE_METRICS: &[&str] = &[
+    "mos_charge_on_pct", "mos_discharge_on_pct", "limiter_on_pct", "heater_on_pct", "state_charging_pct", "state_discharging_pct", "state_standby_pct", "state_off_pct",
+    "port_voltage_v", "full_ah_last", "soh_pct_last", "energy_charged_kwh_last", "energy_discharged_kwh_last",
+];
 /// The master's series beyond the six of `system` (current, SOC, voltage, CCL, DCL, CVL), which always come with it.
-pub const SYSTEM_METRICS: &[&str] = &["ccl_a", "dcl_a", "cvl_v", "cell_max_v", "cell_min_v"];
+pub const SYSTEM_METRICS: &[&str] = &["ccl_a", "dcl_a", "cvl_v", "cell_max_v", "cell_min_v", "dvl_v", "charge_allowed_pct", "discharge_allowed_pct", "comm_fault_pct"];
 const SYSTEM_DEFAULTS: usize = 6;
 const DEFAULT_METRICS: &[&str] = &["cell_range_mv", "cell_min_v", "cell_max_v", "current_a", "soc_pct"];
 
@@ -138,7 +212,7 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
         None => 0,
     };
     // the series and the time axis; the grid gets coarser until both caps hold, never the series fewer
-    let extra = system_extra.iter().filter(|m| m.starts_with("cell_")).count();
+    let extra = system_extra.iter().filter(|m| !["ccl_a", "dcl_a", "cvl_v"].contains(m)).count();
     let n_series = packs.len() * metrics.len() + if system { SYSTEM_DEFAULTS + extra } else { 0 } + cell_count + 1;
     let mut points = asked_points.min((out::MAX_NUMBERS / n_series).saturating_sub(1)).max(1);
     let raw_from: Option<i64> = h
@@ -167,10 +241,17 @@ pub fn history_series(ctx: &Ctx, args: &Value) -> Res<Out> {
 fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metrics: &[&str], system: Option<&[&str]>, cells_pack: Option<u8>, points: usize, raw_from: Option<i64>) -> Res<Value> {
     let extra = metrics.iter().any(|m| ["remaining_ah", "ambient_c", "mosfet_c", "cycles"].contains(m));
     let s = crate::query::series::series_with(&h.conn, site, from, to, packs, cells_pack, points, false, extra).map_err(|e| h.fail_of(&e))?;
+    let wants_state = metrics.iter().any(|m| STATE_METRICS.contains(m)) || system.is_some_and(|x| x.iter().any(|m| m.starts_with("dvl") || m.ends_with("_pct")));
+    let (states, sys_states) = if wants_state { state_series(h, site, packs, s.from, s.step, s.x.len())? } else { Default::default() };
     let mut by_pack = Map::new();
     for (p, c) in &s.packs {
         let mut m = Map::new();
         for metric in metrics {
+            if STATE_METRICS.contains(metric) {
+                let col = states.get(p).and_then(|x| x.get(*metric)).cloned().unwrap_or_else(|| Value::Array(vec![Value::Null; s.x.len()]));
+                m.insert(metric.to_string(), col);
+                continue;
+            }
             let col: Vec<Value> = match *metric {
                 "cell_range_mv" => c.cell_max.iter().zip(&c.cell_min).map(|(a, b)| out::mv_f(a.zip(*b).map(|(a, b)| (a - b) * 1000.0))).collect(),
                 "cell_min_v" => c.cell_min.iter().map(|v| out::f(*v, 3)).collect(),
@@ -200,6 +281,9 @@ fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metri
             if extra.contains(&"cell_min_v") {
                 v["cell_min_v"] = json!(c.cell_min.iter().map(|v| out::f(*v, 3)).collect::<Vec<_>>());
             }
+            for m in extra.iter().filter(|m| m.starts_with("dvl") || m.ends_with("_pct")) {
+                v[*m] = sys_states.get(*m).cloned().unwrap_or_else(|| Value::Array(vec![Value::Null; s.x.len()]));
+            }
             v
         }),
         None => None,
@@ -209,9 +293,98 @@ fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metri
         "from_t": out::t(s.from), "to_t": out::t(s.to), "step_s": out::f(Some(s.step / 1000.0), 1), "points": s.x.len(), "x_t_ms": s.x, "packs": by_pack, "system": sys,
         "cells_pack": cells_pack, "cells_v": cells, "raw_from_t": out::t_opt(raw_from), "time_zone": out::time_zone(),
         "reductions": { "cell_range_mv": "bucket max of cell maxima minus min of cell minima (not simultaneous)", "cell_min_v": "min", "cell_max_v": "max", "current_a": "mean", "soc_pct": "mean", "voltage_v": "mean", "temp_max_c": "max", "temp_min_c": "min",
-            "remaining_ah": "mean", "ambient_c": "max", "mosfet_c": "max", "cycles": "max", "system": { "ccl_a": "min", "dcl_a": "min", "cvl_v": "min", "cell_max_v": "max", "cell_min_v": "min" } },
+            "remaining_ah": "mean", "ambient_c": "max", "mosfet_c": "max", "cycles": "max",
+            "*_pct": "rows with the switch or state on, of the rows with a status in the bucket", "port_voltage_v": "mean weighted by answers", "*_last": "last value in the bucket",
+            "system": { "ccl_a": "min", "dcl_a": "min", "cvl_v": "min", "cell_max_v": "max", "cell_min_v": "min", "dvl_v": "mean weighted by answers", "*_pct": "rows with the flag, of the rows with the flags" } },
         "gaps": "empty buckets are null; nothing is carried forward",
     }))
+}
+
+/// Per bucket of the series' grid (`from`, `step`, `n` buckets): the step 5 metrics of each pack and of the master.
+/// Shares are summed counts over summed row counts, the port voltage and DVL weighted by their counts, a last value the
+/// one of the bucket's latest row with it; null where nothing was counted.
+type StateCols = (std::collections::BTreeMap<u8, Map<String, Value>>, Map<String, Value>);
+fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, step: f64, n: usize) -> Res<StateCols> {
+    let bucket = |t: i64| (t >= from).then(|| (((t - from) as f64 / step) as usize).min(n.saturating_sub(1)));
+    let mut out: std::collections::BTreeMap<u8, Map<String, Value>> = Default::default();
+    let to = from + (step * n as f64) as i64;
+    let mut st = h
+        .conn
+        .prepare(&format!("SELECT pack, t, {STATE_COLS} FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) AND pack IN ({}) AND t >= ?2 AND t <= ?3 ORDER BY t", crate::query::series::pack_list(packs)))
+        .or_fail()?;
+    let mut rows = st.query(params![site, from, to]).or_fail()?;
+    // per pack and bucket: [sw_n, 4 switches, st_n, 4 states], port (sum, n), 4 last values
+    type Acc = ([i64; 10], [bool; 10], (f64, i64), [Option<i64>; 4]);
+    let mut acc: std::collections::BTreeMap<u8, Vec<Acc>> = Default::default();
+    while let Some(r) = rows.next().or_fail()? {
+        h.deadline.check()?;
+        let p: u8 = r.get(0).or_fail()?;
+        let Some(b) = bucket(r.get(1).or_fail()?) else { continue };
+        let g = |i: usize| r.get::<_, Option<i64>>(2 + i).or_fail();
+        let a = &mut acc.entry(p).or_insert_with(|| vec![([0; 10], [false; 10], (0.0, 0), [None; 4]); n])[b];
+        for k in 0..10 {
+            if let Some(x) = g(1 + k)? {
+                a.0[k] += x;
+                a.1[k] = true;
+            }
+        }
+        if let (Some(v), Some(c)) = (g(11)?, g(12)?.filter(|c| *c > 0)) {
+            a.2 .0 += v as f64 * c as f64;
+            a.2 .1 += c;
+        }
+        for (k, slot) in a.3.iter_mut().enumerate() {
+            if let Some(x) = g(13 + k)? {
+                *slot = Some(x);
+            }
+        }
+    }
+    let share = |a: &Acc, k: usize, total: usize| if a.1[total] && a.0[total] > 0 && a.1[k] { out::f(Some(100.0 * a.0[k] as f64 / a.0[total] as f64), 1) } else { Value::Null };
+    for (p, list) in acc {
+        let mut m = Map::new();
+        let col = |f: &dyn Fn(&Acc) -> Value| Value::Array(list.iter().map(f).collect());
+        m.insert("mos_discharge_on_pct".into(), col(&|a| share(a, 1, 0)));
+        m.insert("mos_charge_on_pct".into(), col(&|a| share(a, 2, 0)));
+        m.insert("limiter_on_pct".into(), col(&|a| share(a, 3, 0)));
+        m.insert("heater_on_pct".into(), col(&|a| share(a, 4, 0)));
+        m.insert("state_discharging_pct".into(), col(&|a| share(a, 6, 5)));
+        m.insert("state_charging_pct".into(), col(&|a| share(a, 7, 5)));
+        m.insert("state_standby_pct".into(), col(&|a| share(a, 8, 5)));
+        m.insert("state_off_pct".into(), col(&|a| share(a, 9, 5)));
+        m.insert("port_voltage_v".into(), col(&|a| if a.2 .1 > 0 { out::f(Some(a.2 .0 / a.2 .1 as f64 / 100.0), 3) } else { Value::Null }));
+        m.insert("full_ah_last".into(), col(&|a| out::ah_10mah(a.3[0])));
+        m.insert("soh_pct_last".into(), col(&|a| out::pct_permille(a.3[1])));
+        m.insert("energy_charged_kwh_last".into(), col(&|a| out::c_dc(a.3[2])));
+        m.insert("energy_discharged_kwh_last".into(), col(&|a| out::c_dc(a.3[3])));
+        out.insert(p, m);
+    }
+    // the master: DVL (sum, n), flag rows and the three flags
+    type SysAcc = ((f64, i64), [Option<i64>; 4]);
+    let mut sys: Vec<SysAcc> = vec![((0.0, 0), [None; 4]); n];
+    let mut st = h
+        .conn
+        .prepare(&format!("SELECT t, {SYS_STATE_COLS} FROM system WHERE site = (SELECT id FROM sites WHERE site = ?1) AND t >= ?2 AND t <= ?3"))
+        .or_fail()?;
+    let mut rows = st.query(params![site, from, to]).or_fail()?;
+    while let Some(r) = rows.next().or_fail()? {
+        let Some(b) = bucket(r.get(0).or_fail()?) else { continue };
+        let g = |i: usize| r.get::<_, Option<i64>>(1 + i).or_fail();
+        let a = &mut sys[b];
+        if let (Some(v), Some(c)) = (g(1)?, g(2)?.filter(|c| *c > 0)) {
+            a.0 .0 += v as f64 * c as f64;
+            a.0 .1 += c;
+        }
+        for (k, slot) in a.1.iter_mut().enumerate() {
+            if let Some(x) = g(3 + k)? {
+                *slot = Some(slot.unwrap_or(0) + x);
+            }
+        }
+    }
+    let mut m = Map::new();
+    m.insert("dvl_v".into(), Value::Array(sys.iter().map(|a| if a.0 .1 > 0 { out::f(Some(a.0 .0 / a.0 .1 as f64 / 100.0), 3) } else { Value::Null }).collect()));
+    for (k, name) in [(1, "charge_allowed_pct"), (2, "discharge_allowed_pct"), (3, "comm_fault_pct")] {
+        m.insert(name.into(), Value::Array(sys.iter().map(|a| pct(a.1[k], a.1[0])).collect()));
+    }
+    Ok((out, m))
 }
 
 pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -240,7 +413,7 @@ pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
         .conn
         .prepare(&format!(
             "SELECT t, n, current, soc, voltage, remaining, cycles, cell_min, cell_max, spread_lo, spread_hi, i_lo, i_hi, temp_min, temp_max, ambient, mosfet,
-                    cells, temps, balancing, bal_rows, bal_n, {RAW_SQL}
+                    cells, temps, balancing, bal_rows, bal_n, {RAW_SQL}, {STATE_COLS}
              FROM pack WHERE site = ?1 AND pack = ?2 AND t > ?3 AND t >= ?7 AND t <= ?4 AND t <= ?5 ORDER BY t LIMIT ?6"
         ))
         .or_fail()?;
@@ -253,14 +426,17 @@ pub fn history_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
         let raw: bool = r.get(22).or_fail()?;
         let cells = r.get::<_, Option<Vec<u8>>>(17).or_fail()?.map(|b| unblob_u16(&b));
         let temps = r.get::<_, Option<Vec<u8>>>(18).or_fail()?.map(|b| unblob_i16(&b));
-        let item = json!({
-            "t": out::t(t), "t_ms": t, "n": g(1)?, "resolution": resolution(raw, g(9)?),
+        let mut item = json!({
+            "t": out::t(t), "t_ms": t, "n": g(1)?, "resolution": resolution(raw, g(9)?, g(23)?),
             "current_a": out::a(g(2)?), "soc_pct": out::pct_permille(g(3)?), "voltage_v": out::v_10mv(g(4)?), "remaining_ah": out::ah_10mah(g(5)?), "cycles": g(6)?,
             "cell_min_v": out::v_mv(g(7)?), "cell_max_v": out::v_mv(g(8)?), "spread_lo_mv": g(9)?, "spread_hi_mv": g(10)?, "i_lo_a": out::a(g(11)?), "i_hi_a": out::a(g(12)?),
             "temp_min_c": out::c_dc(g(13)?), "temp_max_c": out::c_dc(g(14)?), "ambient_c": out::c_dc(g(15)?), "mosfet_c": out::c_dc(g(16)?),
             "cells_mv": cells, "temps_c": temps.map(|t| t.iter().map(|v| out::c_dc(Some(*v))).collect::<Vec<_>>()),
             "balancing_cells": out::cells_of(g(19)?), "balancing_rows": g(20)?, "status_rows": g(21)?,
         });
+        if let Value::Object(o) = &mut item {
+            o.extend(pack_state(r, 23)?);
+        }
         if items.len() == limit || !budget.take(&item) {
             if items.is_empty() {
                 return Err(Fail::new(Code::RangeTooLarge, 81));
@@ -298,7 +474,7 @@ pub fn system_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
     };
     let mut st = h
         .conn
-        .prepare("SELECT t, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE site = ?1 AND t > ?2 AND t >= ?6 AND t <= ?3 AND t <= ?4 ORDER BY t LIMIT ?5")
+        .prepare(&format!("SELECT t, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, {SYS_STATE_COLS} FROM system WHERE site = ?1 AND t > ?2 AND t >= ?6 AND t <= ?3 AND t <= ?4 ORDER BY t LIMIT ?5"))
         .or_fail()?;
     let mut rows = st.query(params![sid, after, to, hwm, limit as i64 + 1, from]).or_fail()?;
     let mut budget = Budget::new(1024);
@@ -307,9 +483,12 @@ pub fn system_rows(ctx: &Ctx, args: &Value) -> Res<Out> {
         let g = |i: usize| r.get::<_, Option<i64>>(i).or_fail();
         let t: i64 = r.get(0).or_fail()?;
         let n: i64 = r.get(1).or_fail()?;
-        let item = json!({ "t": out::t(t), "t_ms": t, "n": n, "resolution": if n > 1 { "minute" } else { "raw_or_minute" },
+        let mut item = json!({ "t": out::t(t), "t_ms": t, "n": n, "resolution": system_resolution(n, g(10)?),
             "current_a": out::a(g(2)?), "soc_pct": out::pct_permille(g(3)?), "voltage_v": out::v_10mv(g(4)?), "ccl_a": out::a(g(5)?), "dcl_a": out::a(g(6)?), "cvl_v": out::v_10mv(g(7)?),
             "cell_max_v": out::v_mv(g(8)?), "cell_min_v": out::v_mv(g(9)?) });
+        if let Value::Object(o) = &mut item {
+            o.extend(system_state(r, 10)?);
+        }
         if items.len() == limit || !budget.take(&item) {
             if items.is_empty() {
                 return Err(Fail::new(Code::RangeTooLarge, 143));
@@ -565,6 +744,9 @@ struct DayFlow {
     soc_min: Option<i64>,
     soc_from_minutes: bool,
     cycles_end: Option<i64>,
+    /// the day's last valid full capacity (10 mAh) and SOH (0.1 %) with their times (history step 5)
+    full_end: Option<(i64, i64)>,
+    soh_end: Option<(i64, i64)>,
 }
 
 /// Charge (mA·ms, split by sign) of the linear current between (t0, i0) and (t1, i1), clipped to [lo, hi].
@@ -617,7 +799,7 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
     let mut flows: Vec<DayFlow> = (0..days.len() - 1).map(|_| DayFlow::default()).collect();
     let before: Option<i64> = h.conn.query_row("SELECT MAX(t) FROM pack WHERE site = ?1 AND pack = ?2 AND t < ?3", params![sid, pack, lo], |r| r.get(0)).or_fail()?;
     let after: Option<i64> = h.conn.query_row("SELECT MIN(t) FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3", params![sid, pack, hi], |r| r.get(0)).or_fail()?;
-    let sql = format!("SELECT t, session, current, soc, remaining, cycles, {RAW_SQL} FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4 ORDER BY t");
+    let sql = format!("SELECT t, session, current, soc, remaining, cycles, {RAW_SQL}, full_last, soh_last FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4 ORDER BY t");
     let mut medians: std::collections::HashMap<i64, Option<i64>> = Default::default();
     let mut st = h.conn.prepare_cached(&sql).or_fail()?;
     let mut rows = st.query(params![sid, pack, before.unwrap_or(lo), after.unwrap_or(hi)]).or_fail()?;
@@ -640,6 +822,13 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
             }
             if cycles.is_some() {
                 f.cycles_end = cycles;
+            }
+            let (full, soh): (Option<i64>, Option<i64>) = (r.get(7).or_fail()?, r.get(8).or_fail()?);
+            if let Some(x) = full {
+                f.full_end = Some((t, x));
+            }
+            if let Some(x) = soh {
+                f.soh_end = Some((t, x));
             }
             if !raw {
                 if let Some(c) = current {
@@ -732,6 +921,8 @@ pub fn daily_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
                     "coverage_raw_pct": out::f(Some(100.0 * f.raw_ms as f64 / span), 1), "coverage_minute_pct": out::f(Some((100.0 * f.minute_ms as f64 / span).min(100.0)), 1),
                     "remaining_ah_max": out::ah_10mah(f.remaining_max), "soc_max_pct": out::pct_permille(f.soc_max), "soc_min_pct": out::pct_permille(f.soc_min),
                     "soc_of_minute_means": f.soc_from_minutes, "cycles_end": f.cycles_end,
+                    "full_ah_end": out::ah_10mah(f.full_end.map(|x| x.1)), "full_ah_end_t_ms": f.full_end.map(|x| x.0),
+                    "soh_end_pct": out::pct_permille(f.soh_end.map(|x| x.1)), "soh_end_t_ms": f.soh_end.map(|x| x.0),
                 }));
             }
         }

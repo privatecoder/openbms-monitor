@@ -1039,6 +1039,54 @@ fn the_health_report_gives_counts_slots_and_the_cohorts_verdict() {
     assert_eq!(analysis::health_report(&c, &next).err().map(|e| e.field), Some(Some("cursor")));
 }
 
+/// The step 5 columns reach the tools: shares of the switches and states (null where nothing was counted), the port
+/// voltage, last values, the master's DVL and flags; rows from before have none; the stored resolution decides.
+#[test]
+fn the_state_columns_are_exposed() {
+    let dir = crate::fixture::temp_dir("tools-state-columns");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    // pack 0's last two hours: 4 status rows, charge MOSFET on in 3, discharge in 1; charging 2, standby 2; port 53.10 V
+    h.execute(
+        "UPDATE pack SET res = 0, sw_n = 4, sw_dis = 1, sw_chg = 3, sw_lim = 0, sw_heat = 0, st_n = 4, st_dis = 0, st_chg = 2, st_standby = 2, st_off = 0,
+           port_v = 5310, port_n = 1, full_last = 28050, soh_last = 995, e_chg_last = 12345, e_dis_last = NULL WHERE pack = 0 AND t >= ?1",
+        [base],
+    )
+    .unwrap();
+    h.execute("UPDATE system SET res = 0, dvl = 4480, dvl_n = 1, sf_n = 1, sf_chg_ok = 1, sf_dis_ok = 0, sf_fault = 0 WHERE t >= ?1", [base]).unwrap();
+    let c = ctx(&dir, 10);
+    let lv = rec::latest_values(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let p0 = &lv["packs"][0];
+    assert_eq!((p0["mos_charge_on_pct"].clone(), p0["mos_discharge_on_pct"].clone(), p0["state_charging_pct"].clone(), p0["state_standby_pct"].clone()), (json!(75.0), json!(25.0), json!(50.0), json!(50.0)));
+    assert_eq!((p0["port_voltage_v"].clone(), p0["full_ah_last"].clone(), p0["soh_pct_last"].clone(), p0["energy_charged_kwh_last"].clone(), p0["energy_discharged_kwh_last"].clone()),
+        (json!(53.1), json!(280.5), json!(99.5), json!(1234.5), Value::Null));
+    assert_eq!(lv["packs"][1]["mos_charge_on_pct"], Value::Null, "rows from before have none");
+    assert_eq!((lv["system"]["dvl_v"].clone(), lv["system"]["charge_allowed_pct"].clone(), lv["system"]["discharge_allowed_pct"].clone()), (json!(44.8), json!(100.0), json!(0.0)));
+    let range = json!({ "installation": "inst-a", "from": t(base), "to": t(base + 600_000) });
+    let mut a = range.clone();
+    a["pack"] = json!(0);
+    let rows = rec::history_rows(&c, &a).unwrap().value;
+    assert_eq!((rows["rows"][0]["mos_charge_on_pct"].clone(), rows["rows"][0]["switch_rows"].clone(), rows["rows"][0]["resolution"].clone()), (json!(75.0), json!(4), json!("raw")));
+    let sys = rec::system_rows(&c, &range).unwrap().value;
+    assert_eq!((sys["rows"][0]["dvl_v"].clone(), sys["rows"][0]["comm_fault_pct"].clone(), sys["rows"][0]["resolution"].clone()), (json!(44.8), json!(0.0), json!("raw")));
+    let mut s = range.clone();
+    s["packs"] = json!([0]);
+    s["metrics"] = json!(["mos_charge_on_pct", "state_standby_pct", "port_voltage_v", "full_ah_last", "soh_pct_last", "energy_charged_kwh_last", "limiter_on_pct", "heater_on_pct",
+        "mos_discharge_on_pct", "state_charging_pct", "state_discharging_pct", "state_off_pct", "energy_discharged_kwh_last"]);
+    s["system_metrics"] = json!(["dvl_v", "charge_allowed_pct", "discharge_allowed_pct", "comm_fault_pct"]);
+    s["max_points"] = json!(10);
+    let v = rec::history_series(&c, &s).unwrap().value;
+    let m = &v["packs"]["0"];
+    assert!(m["mos_charge_on_pct"].as_array().unwrap().iter().any(|x| x == &json!(75.0)), "{m}");
+    assert!(m["full_ah_last"].as_array().unwrap().iter().any(|x| x == &json!(280.5)));
+    assert!(v["system"]["dvl_v"].as_array().unwrap().iter().any(|x| x == &json!(44.8)));
+    assert!(v["system"]["charge_allowed_pct"].as_array().unwrap().iter().any(|x| x == &json!(100.0)));
+    let d = rec::daily_summary(&c, &json!({ "installation": "inst-a", "from": t(base - 86_400_000), "to": t(base + 7_200_000), "packs": [0] })).unwrap().value;
+    let day = d["days"].as_array().unwrap().iter().rev().find(|x| !x["full_ah_end"].is_null()).unwrap().clone();
+    assert_eq!((day["full_ah_end"].clone(), day["soh_end_pct"].clone()), (json!(280.5), json!(99.5)));
+    assert!(day["full_ah_end_t_ms"].as_i64().is_some_and(|x| x >= base));
+}
+
 /// The cell limits of each place: the newest read or written block of the current board (a refusal and another
 /// board's newer block left out), the latest row's temperature extremes and SOC with their own times, the datasheet
 /// port's results; the bank's headroom only when every pack has inputs of its current board from one session.
