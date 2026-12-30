@@ -266,6 +266,75 @@ fn pair_cases() -> Value {
     json!({ "means": means, "valid": valid, "steps": steps })
 }
 
+/// Synthetic cells beside the bundled ones: a linear table with SOC groups and a band, a table with a gap in its
+/// temperature range, a P rate without energy, no table but limits, a table that never allows charging.
+fn synthetic_cells() -> Value {
+    json!({
+        "syn-linear": { "id": "syn-linear", "capacity": { "nominal_ah": 100 }, "voltage": { "nominal_v": 3.2, "charge_cutoff_v": 3.65, "discharge_cutoff_v": 2.5 },
+            "current": { "max_continuous_charge_a": 80, "max_continuous_discharge_a": 100, "standard_charge": { "value": 0.5, "basis": "C" } },
+            "temperature": { "charge_min_c": 0, "charge_max_c": 55, "discharge_min_c": -20, "discharge_max_c": 60 },
+            "charge_derating": { "basis": "C", "interpolation": "linear", "points": [
+                { "temp_c": 0, "soc_max_pct": 80, "value": 0.1 }, { "temp_c": 10, "soc_max_pct": 80, "value": 0.5 }, { "temp_c": 25, "soc_max_pct": 80, "value": 1.0 }, { "temp_c": 45, "soc_max_pct": 80, "value": 0.6 },
+                { "temp_c": 0, "soc_min_pct": 80, "value": 0.05 }, { "temp_c": 25, "soc_min_pct": 80, "value": 0.3 }, { "temp_c": 45, "soc_min_pct": 80, "value": 0.2 },
+                { "temp_min_c": 45, "temp_max_c": 55, "value": 0.1 } ] } },
+        "syn-gap": { "id": "syn-gap", "capacity": { "nominal_ah": 280, "nominal_energy_wh": 896 }, "voltage": { "nominal_v": 3.2, "charge_cutoff_v": 3.65 },
+            "current": { "max_continuous_charge_a": 140, "standard_charge": { "value": 0.5, "basis": "P" } },
+            "temperature": { "charge_min_c": 0, "charge_max_c": 60, "discharge_min_c": -20, "discharge_max_c": 60 },
+            "charge_derating": { "basis": "P", "points": [
+                { "temp_min_c": 0, "temp_max_c": 10, "value": 0.2 }, { "temp_min_c": 10, "temp_max_c": 20, "value": 0 }, { "temp_min_c": 20, "temp_max_c": 45, "value": 0.5 },
+                { "temp_c": 50, "soc_min_pct": 50, "soc_max_pct": 50, "value": 0.3 }, { "temp_c": 55, "value": 0.1 } ] } },
+        "syn-p-no-energy": { "id": "syn-p-no-energy", "capacity": { "nominal_ah": 100 }, "voltage": { "nominal_v": 3.2 }, "current": { "max_continuous_discharge_a": 100 },
+            "temperature": { "discharge_min_c": -20, "discharge_max_c": 55 }, "charge_derating": { "basis": "P", "points": [{ "temp_min_c": 0, "temp_max_c": 45, "value": 0.5 }] } },
+        "syn-no-table": { "id": "syn-no-table", "capacity": { "nominal_ah": 50 }, "voltage": { "charge_cutoff_v": 3.6, "discharge_cutoff_v": 2.8 },
+            "current": { "max_continuous_charge_a": 25, "max_continuous_discharge_a": 50 }, "temperature": { "charge_min_c": 5, "charge_max_c": 45 } },
+        "syn-never": { "id": "syn-never", "capacity": { "nominal_ah": 50 }, "charge_derating": { "basis": "C", "points": [{ "temp_min_c": 0, "temp_max_c": 45, "value": 0 }] } },
+    })
+}
+
+/// `cells/rules.ts`, `packCheck.ts` and `paramCheck.ts` over every bundled cell and the synthetic ones: the charge range,
+/// the rate on a grid of temperatures and SOCs, the allowed currents, the parameter limits and findings.
+fn cell_cases() -> Value {
+    use crate::derive::cells as c;
+    let synthetic = synthetic_cells();
+    let mut entries: Vec<(String, Value)> = crate::cells::bundled().into_iter().map(|v| (v["id"].as_str().unwrap_or_default().to_string(), v)).collect();
+    entries.extend(synthetic.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())));
+    let temps = [-25.0, -10.0, 0.0, 0.5, 5.0, 10.0, 15.0, 25.0, 45.0, 50.0, 55.0, 60.0];
+    let socs = [None, Some(0.0), Some(50.0), Some(85.0), Some(100.0)];
+    let lists: [&[f64]; 5] = [&[], &[25.0], &[-5.0, 25.0], &[10.0, 12.5, 30.0], &[50.0, 56.0]];
+    let cases: Vec<Value> = entries
+        .iter()
+        .map(|(id, v)| {
+            let cell = c::cell_of(v);
+            let rates: Vec<Value> = temps.iter().flat_map(|t| socs.iter().map(move |s| (*t, *s))).map(|(t, s)| json!([t, s, c::allowed_charge_rate(&cell, t, s)])).collect();
+            let mut allowed = vec![];
+            for n in [1.0, 2.0] {
+                for l in lists {
+                    for s in [None, Some(50.0), Some(95.0)] {
+                        allowed.push(json!([n, l, s, c::allowed_charge_a(&cell, n, l, s), c::allowed_discharge_a(&cell, n, l)]));
+                    }
+                }
+            }
+            let limits: Vec<Value> = [(1.0, 0.0), (2.0, 16.0), (1.0, 15.0)]
+                .iter()
+                .map(|(n, s)| json!([n, s, c::param_limits(&cell, *n, *s).iter().map(|(i, k, l)| json!([i, k.as_str(), l])).collect::<Vec<_>>()]))
+                .collect();
+            // values P0..P86: inside, at and outside the limits of a 16-cell pack
+            let mut inside = vec![0.0; 87];
+            inside[c::SERIES] = 16.0;
+            let mut outside = inside.clone();
+            for (i, x) in [(0, 3.7), (2, 2.0), (4, 3.66), (6, 2.49), (10, 58.6), (12, 39.0), (20, 70.0), (22, -10.0), (24, 61.0), (26, -1.0), (28, 70.0), (30, -40.0), (50, 500.0), (52, -600.0), (54, 140.0), (55, 99.0), (58, 300.0)] {
+                outside[i] = x;
+            }
+            outside[c::SERIES] = 15.6;
+            let findings: Vec<Value> =
+                [(1.0, &inside), (2.0, &outside), (1.0, &outside)].iter().map(|(n, vals)| json!([n, vals, c::param_findings(&cell, *n, vals).iter().map(|(i, l)| json!([i, l])).collect::<Vec<_>>()])).collect();
+            json!({ "cell": id, "range": c::effective_charge_range(&cell).map(|(a, b)| json!([a, b])), "rates": rates, "allowed": allowed,
+                "standard": [[1.0, c::standard_charge_a(&cell, 1.0)], [3.0, c::standard_charge_a(&cell, 3.0)]], "limits": limits, "findings": findings })
+        })
+        .collect();
+    json!({ "synthetic": synthetic, "cases": cases })
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let resolutions: Vec<Value> = [3.0f64, -3.0, 0.5, 10.0, -123.4, 400.0].iter().map(|i| json!([i, crate::stored::resolution_mohm(*i)])).collect();
@@ -283,6 +352,7 @@ fn the_mcp_vectors_are_current() {
         "devices": device_parses(),
         "bank": bank_cases(),
         "pairs": pair_cases(),
+        "cells": cell_cases(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");

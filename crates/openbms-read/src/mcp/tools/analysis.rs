@@ -2,11 +2,12 @@
 //! `query::balancer`), paged and with neutral device labels.
 
 use super::Out;
-use crate::error::{Code, Fail, Res};
+use crate::error::{Code, Fail, OrFail, Res};
 use crate::mcp::ctx::{pack_arg, packs_arg, range, str_arg, Ctx};
 use crate::mcp::cursor::{filter_hash, Cursor, DayPage};
 use crate::mcp::out;
 use crate::query::health::{self, Pair};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
 const DAY_MS: i64 = 86_400_000;
@@ -217,4 +218,145 @@ pub fn cell_analysis(ctx: &Ctx, args: &Value) -> Res<Out> {
         }
     }
     Err(Fail::new(Code::RangeTooLarge, 93))
+}
+
+/// A pack's part of the bank: allowed charge and discharge, the session of its row, the row on the current board.
+type BankPart = (Option<f64>, Option<f64>, Option<i64>, bool);
+/// The latest row: time, session, coldest and warmest cell (0.1 °C), SOC (0.1 %).
+type LimitsRow = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
+
+/// One place's inputs for the cell limits.
+struct LimitsPlace {
+    pack: u8,
+    model: Option<(String, f64, Option<crate::derive::cells::Cell>)>,
+    snapshot: Option<crate::store::Snap>,
+    /// the current board's first sighting: a row before it was another board's
+    board_since: Option<i64>,
+}
+
+/// The datasheet against each pack (`cells/packCheck.ts`, `paramCheck.ts`): the charge and discharge current the cells
+/// allow at the latest recorded temperature extremes and SOC, the parameters of the newest read or written block of the
+/// current board that leave the datasheet; the bank's sum only when every pack has inputs of its current board from one
+/// recording session.
+pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
+    use crate::derive::cells as dc;
+    let id = str_arg(args, "installation")?;
+    let asked = crate::mcp::ctx::opt_pack(args, "pack")?;
+    let bundled = crate::cells::bundled();
+    let bundled_ids = crate::cells::bundled_ids();
+    let user = crate::cells::user(ctx.root.as_ref());
+    let model_of = |id: &str| bundled.iter().chain(user.iter()).find(|c| c["id"].as_str() == Some(id)).map(dc::cell_of);
+    let (inst, places) = {
+        let m = ctx.maint()?;
+        let inst = ctx.resolve(&m, id)?;
+        let boards = crate::store::boards(&m.conn, &inst.id)?;
+        let assigned = crate::store::cell_assignments(&m.conn, &inst.id)?;
+        let mut packs: std::collections::BTreeSet<u8> = assigned.iter().map(|a| a.0).collect();
+        drop(m);
+        let h = ctx.history()?;
+        packs.extend(crate::query::series::site_packs(&h.conn, &inst.id).map_err(|e| h.fail_of(&e))?);
+        drop(h);
+        let m = ctx.maint()?;
+        let mut places = vec![];
+        for a in packs.into_iter().filter(|a| asked.is_none_or(|p| p == *a)) {
+            m.deadline.check()?;
+            let current = boards.iter().find(|b| b.address == a && b.current);
+            let snapshot = match current {
+                Some(b) => crate::store::limits_block(&m.conn, &inst.id, b)?,
+                None => None,
+            };
+            let model = assigned.iter().find(|x| x.0 == a).map(|(_, id, n)| (crate::cells::type_label(id, &bundled_ids, &user), *n, model_of(id)));
+            places.push(LimitsPlace { pack: a, model, snapshot, board_since: current.map(|b| b.first_seen) });
+        }
+        (inst, places)
+    };
+    let h = ctx.history()?;
+    let sid: Option<i64> = h.conn.query_row("SELECT id FROM sites WHERE site = ?1", [&inst.id], |r| r.get(0)).optional().or_fail()?;
+    let mut out_packs = vec![];
+    // per pack: (allowed charge, allowed discharge, session of its row, row on the current board)
+    let mut bank: Vec<BankPart> = vec![];
+    let (mut with_type, mut with_snap, mut with_row) = (0, 0, 0);
+    for p in &places {
+        ctx.deadline.check()?;
+        let row: Option<LimitsRow> = match sid {
+            Some(sid) => h
+                .conn
+                .query_row("SELECT t, session, temp_min, temp_max, soc FROM pack WHERE site = ?1 AND pack = ?2 ORDER BY t DESC LIMIT 1", params![sid, p.pack], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .optional()
+                .or_fail()?,
+            None => None,
+        };
+        let on_board = row.as_ref().is_some_and(|r| p.board_since.is_some_and(|s| r.0 >= s));
+        let temps: Vec<f64> = row.as_ref().map_or(vec![], |r| [r.2, r.3].into_iter().flatten().map(|x| x as f64 / 10.0).collect());
+        let soc = row.as_ref().and_then(|r| r.4).map(|x| x as f64 / 10.0);
+        let cell = p.model.as_ref().and_then(|m| m.2.as_ref().map(|c| (c, m.1)));
+        let (charge, discharge) = match cell {
+            Some((c, n)) => (dc::allowed_charge_a(c, n, &temps, soc), dc::allowed_discharge_a(c, n, &temps)),
+            None => (None, None),
+        };
+        let parameters = match (cell, p.snapshot.as_ref()) {
+            (Some((c, n)), Some(s)) => openbms_proto::Parameters::parse(&s.block).ok().map(|block| {
+                let mut values = vec![f64::NAN; block.parameters.iter().map(|x| x.index + 1).max().unwrap_or(0)];
+                for x in &block.parameters {
+                    values[x.index] = x.value;
+                }
+                let series = values.get(dc::SERIES).map_or(0.0, |s| (s + 0.5).floor());
+                let limits = dc::param_limits(c, n, series);
+                let findings: Vec<Value> = dc::param_findings(c, n, &values)
+                    .into_iter()
+                    .filter_map(|(i, level)| {
+                        let x = block.parameters.iter().find(|x| x.index == i)?;
+                        let (_, kind, limit) = limits.iter().find(|l| l.0 == i)?;
+                        Some(json!({ "index": i, "key": x.key, "value": out::f(Some(x.value), 4), "unit": x.unit, "kind": kind.as_str(), "limit": out::f(Some(*limit), 4), "level": level }))
+                    })
+                    .collect();
+                json!({ "checked": limits.len(), "findings": findings })
+            }),
+            _ => None,
+        };
+        with_type += usize::from(p.model.is_some());
+        with_snap += usize::from(p.snapshot.is_some());
+        with_row += usize::from(row.is_some());
+        bank.push((charge, discharge, row.as_ref().map(|r| r.1), on_board));
+        out_packs.push(json!({
+            "pack": p.pack, "cell_type": p.model.as_ref().map(|m| m.0.clone()), "parallel": p.model.as_ref().map(|m| m.1), "model_known": p.model.as_ref().is_some_and(|m| m.2.is_some()),
+            "snapshot": p.snapshot.as_ref().map(|s| json!({ "t": out::t(s.at), "t_ms": s.at, "kind": crate::catalog::known(Some(&s.kind), crate::catalog::SNAPSHOT_KINDS), "board": "current" })),
+            "row": row.as_ref().map(|r| json!({ "t": out::t(r.0), "t_ms": r.0, "temp_min_c": out::c_dc(r.2), "temp_max_c": out::c_dc(r.3), "soc_pct": out::pct_permille(r.4),
+                "board": if on_board { "current" } else { "unclear" } })),
+            "allowed_charge_a": out::f(charge, 1), "allowed_discharge_a": out::f(discharge, 1),
+            "standard_charge_a": out::f(cell.and_then(|(c, n)| dc::standard_charge_a(c, n)), 1),
+            "charge_range_c": cell.and_then(|(c, _)| dc::effective_charge_range(c).or(c.charge_min_c.zip(c.charge_max_c))).map(|r| json!([r.0, r.1])),
+            "parameters": parameters,
+        }));
+    }
+    let sessions: std::collections::BTreeSet<Option<i64>> = bank.iter().map(|b| b.2).collect();
+    let reason = if asked.is_some() {
+        Some("one_pack")
+    } else if places.is_empty() || places.iter().any(|p| p.model.is_none()) {
+        Some("no_cell_type")
+    } else if bank.iter().any(|b| b.0.is_none() || b.1.is_none() || b.2.is_none()) {
+        Some("missing_inputs")
+    } else if bank.iter().any(|b| !b.3) {
+        Some("board_unclear")
+    } else if sessions.len() > 1 {
+        Some("mixed_sessions")
+    } else {
+        None
+    };
+    let headroom = match (reason, sessions.into_iter().next().flatten(), sid) {
+        (None, Some(session), Some(sid)) => {
+            let master = h
+                .conn
+                .query_row("SELECT t, ccl, dcl FROM system WHERE site = ?1 AND session = ?2 ORDER BY t DESC LIMIT 1", params![sid, session], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?)))
+                .optional()
+                .or_fail()?;
+            json!({ "allowed_charge_a": out::f(Some(bank.iter().filter_map(|b| b.0).sum()), 1), "allowed_discharge_a": out::f(Some(bank.iter().filter_map(|b| b.1).sum()), 1),
+                "master": master.map(|(t, ccl, dcl)| json!({ "ccl_a": out::a(ccl), "dcl_a": out::a(dcl), "t_ms": t })) })
+        }
+        _ => Value::Null,
+    };
+    let value = json!({ "packs": out_packs, "headroom": headroom, "reason": reason,
+        "coverage": { "packs": places.len(), "with_cell_type": with_type, "with_snapshot": with_snap, "with_row": with_row }, "time_zone": out::time_zone(),
+        "rules": "allowed currents at the latest row's coldest and warmest cell and its SOC (cells/packCheck.ts); parameters of the newest read or written block of the current board against the datasheet (cells/paramCheck.ts)" });
+    Ok(Out { value, insts: vec![inst.id], live: false })
 }

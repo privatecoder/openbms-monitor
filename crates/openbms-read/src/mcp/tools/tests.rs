@@ -995,3 +995,67 @@ pub(crate) mod firmware_state {
         crate::mcp::size::assert_fits("firmware_state", &v);
     }
 }
+
+/// The cell limits of each place: the newest read or written block of the current board (a refusal and another
+/// board's newer block left out), the latest row's temperature extremes and SOC with their own times, the datasheet
+/// port's results; the bank's headroom only when every pack has inputs of its current board from one session.
+#[test]
+fn cell_limits_take_current_board_inputs_and_sum_only_comparable_packs() {
+    let dir = crate::fixture::temp_dir("tools-cell-limits");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 0, 'OTHERBOARD99', ?1, 'read', ?2)", params![base + 9_000, crate::fixture::param_block(0, [0; 8])]).unwrap();
+    let c = ctx(&dir, 10);
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let p0 = &v["packs"][0];
+    assert_eq!((p0["pack"].clone(), p0["cell_type"].clone(), p0["parallel"].clone()), (json!(0), json!("eve-lf280k-rev-b-2021"), json!(1.0)));
+    assert_eq!((p0["snapshot"]["t_ms"].clone(), p0["snapshot"]["kind"].clone()), (json!(base + 2_000), json!("read")), "the newest read of the current board");
+    let row_t = p0["row"]["t_ms"].as_i64().unwrap();
+    assert!(row_t > base + 2_000, "the row has its own time");
+    assert_eq!((p0["row"]["temp_min_c"].clone(), p0["row"]["temp_max_c"].clone(), p0["row"]["board"].clone()), (json!(-1.2), json!(21.5), json!("current")));
+    // below the charge range: no charging; the discharge range holds
+    assert_eq!((p0["allowed_charge_a"].clone(), p0["allowed_discharge_a"].clone()), (json!(0.0), json!(280.0)));
+    let cell = crate::derive::cells::cell_of(crate::cells::bundled().iter().find(|x| x["id"] == "eve-lf280k-rev-b-2021").unwrap());
+    let block = openbms_proto::Parameters::parse(&crate::fixture::param_block(0, [1, 0, 0, 0, 0, 0, 0, 0])).unwrap();
+    let values: Vec<f64> = block.parameters.iter().map(|x| x.value).collect();
+    let want: Vec<Value> = crate::derive::cells::param_findings(&cell, 1.0, &values).iter().map(|(i, l)| json!([i, l])).collect();
+    let got: Vec<Value> = p0["parameters"]["findings"].as_array().unwrap().iter().map(|f| json!([f["index"], f["level"]])).collect();
+    assert!(!want.is_empty());
+    assert_eq!(got, want);
+    assert_eq!(v["packs"][1]["cell_type"], "User model 1");
+    assert_eq!(v["packs"][1]["allowed_charge_a"], Value::Null, "the user model gives no basis");
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("missing_inputs")));
+    assert_eq!(v["coverage"], json!({ "packs": 2, "with_cell_type": 2, "with_snapshot": 2, "with_row": 2 }));
+    // the overview keeps the type's label and gives the cells in parallel beside it
+    let o = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((o["places"][1]["cell_type"].clone(), o["places"][1]["parallel"].clone()), (json!("User model 1"), json!(2.0)));
+    // both on the bundled model: the bank's sum, and the master's limits of the same session beside it
+    m.execute("UPDATE place SET cell_type = '{\"cell\":\"eve-lf280k-rev-b-2021\",\"parallel\":2}' WHERE installation = 'inst-a' AND address = 1", []).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["headroom"], json!({ "allowed_charge_a": 0.0, "allowed_discharge_a": 840.0, "master": { "ccl_a": 100.0, "dcl_a": 150.0, "t_ms": base + 719 * 10_000 + 500 } }));
+    // one pack's newest row from another session: not one moment of the bank
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    h.execute("INSERT INTO sessions(id, site, bus, source, first, last) VALUES(3, 'inst-a', 'rs485', '', ?1, ?1)", [base + 7_300_000]).unwrap();
+    h.execute("INSERT INTO pack(site, pack, t, session, n, soc, temp_max, temp_min) VALUES(1, 1, ?1, 3, 1, 500, 250, 240)", [base + 7_300_000]).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("mixed_sessions")));
+    // 16 places, each with a block whose every checked parameter leaves the datasheet: the answer fits
+    for a in 0..16u8 {
+        m.execute("INSERT OR REPLACE INTO place VALUES('inst-a', ?1, '{\"cell\":\"eve-mb56-v1-1-rev-d-628ah\",\"parallel\":3}')", [a]).unwrap();
+        m.execute("INSERT OR IGNORE INTO boards(id, installation, address, bms_serial, first_seen, last_seen) VALUES(?1, 'inst-a', ?2, ?3, 1, 1)", params![100 + a as i64, a, format!("WORST{a:07}")]).unwrap();
+        let mut block = crate::fixture::param_block(a, [0; 8]);
+        for i in 0..60 {
+            block[2 + 2 * i..4 + 2 * i].copy_from_slice(&u16::MAX.to_be_bytes());
+        }
+        let serial: String = m.query_row("SELECT bms_serial FROM boards WHERE installation = 'inst-a' AND address = ?1 ORDER BY id LIMIT 1", [a], |r| r.get(0)).unwrap();
+        m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', ?1, ?2, ?3, 'written', ?4)", params![a, serial, base + 20_000, block]).unwrap();
+    }
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"].as_array().unwrap().len(), 16);
+    assert!(v["packs"][15]["parameters"]["findings"].as_array().unwrap().len() >= 7, "{}", v["packs"][15]);
+    crate::mcp::size::assert_fits("cell_limits", &v);
+    // one pack asked: its limits, no bank figure
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!((v["packs"].as_array().unwrap().len(), v["reason"].clone()), (1, json!("one_pack")));
+    assert_eq!(v["packs"][0]["row"]["temp_max_c"], json!(25.0));
+}

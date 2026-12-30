@@ -11,6 +11,11 @@ import type { SystemValues, Telemetry } from "./api";
 import { bankState, bankTotals, coversBank, groupTotals, masterScope } from "./bankTotals";
 import { checkPairs, pairedMeans, validPairs, type PackSample, type Pair, type PairCheck } from "./pairs";
 import { PAIR_WINDOW_MS } from "./livePairs";
+import bundledCells from "../../data/cells/cells.json";
+import type { Cell } from "./cells/types";
+import { allowedChargeRate, effectiveChargeRange } from "./cells/rules";
+import { allowedChargeA, allowedDischargeA, standardChargeA } from "./cells/packCheck";
+import { paramFindings, paramLimits } from "./cells/paramCheck";
 
 // The MCP server's Rust mirrors of UI rules (crates/openbms-read/src/derive/vectors.rs): the TS originals over the same
 // inputs give the same results, so neither side can change alone.
@@ -106,6 +111,34 @@ describe("the MCP server's mirrors match the UI's rules", () => {
     for (const c of P.steps) {
       const f = (m: Record<string, number>) => (a: number) => m[String(a)];
       expect(checkPairs(c.pairs, f(c.current), c.prev, f(c.soc), f(c.port)), JSON.stringify(c)).toEqual(c.out);
+    }
+  });
+
+  it("applies the datasheet like rules.ts, packCheck.ts and paramCheck.ts", () => {
+    const C = (VECTORS as unknown as { cells: {
+      synthetic: Record<string, Cell>;
+      cases: { cell: string; range: [number, number] | null; rates: [number, number | null, number | null][]; allowed: [number, number[], number | null, number | null, number | null][];
+        standard: [number, number | null][]; limits: [number, number, [number, string, number][]][]; findings: [number, number[], [number, string][]][] }[];
+    } }).cells;
+    const cellOf = (id: string): Cell => C.synthetic[id] ?? (bundledCells as unknown as Cell[]).find((c) => c.id === id)!;
+    expect(C.cases.length).toBeGreaterThan(30);
+    const close = (a: number | null | undefined, b: number | null) => (a === undefined || a === null ? b === null : b !== null && Math.abs(a - b) < 1e-9);
+    for (const c of C.cases) {
+      const cell = cellOf(c.cell);
+      const r = effectiveChargeRange(cell);
+      expect(r ? [r.min, r.max] : null, c.cell).toEqual(c.range);
+      for (const [t, soc, rate] of c.rates) expect(close(allowedChargeRate(cell, t, soc ?? undefined), rate), `${c.cell} ${t} ${soc}`).toBe(true);
+      for (const [n, temps, soc, chg, dis] of c.allowed) {
+        expect(close(allowedChargeA(cell, n, temps, soc ?? undefined), chg), `${c.cell} charge ${n} ${temps} ${soc}`).toBe(true);
+        expect(close(allowedDischargeA(cell, n, temps), dis), `${c.cell} discharge ${n} ${temps}`).toBe(true);
+      }
+      for (const [n, a] of c.standard) expect(close(standardChargeA(cell, n), a), `${c.cell} standard`).toBe(true);
+      for (const [n, series, limits] of c.limits) {
+        const got = [...paramLimits(cell, n, series)].map(([i, l]) => [i, l.kind, l.limit]);
+        expect(got.length, c.cell).toBe(limits.length);
+        got.forEach(([i, k, l], x) => expect([i, k, close(l as number, limits[x][2])], `${c.cell} ${i}`).toEqual([limits[x][0], limits[x][1], true]));
+      }
+      for (const [n, values, findings] of c.findings) expect([...paramFindings(cell, n, values)], `${c.cell} ${n}`).toEqual(findings);
     }
   });
 });

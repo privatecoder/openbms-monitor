@@ -3,6 +3,7 @@
 //! them, so neither side can change alone.
 
 pub mod bank;
+pub mod cells;
 pub mod pairs;
 #[cfg(test)]
 mod vectors;

@@ -62,6 +62,10 @@ const Q_SNAPSHOT_PLACES: &str = "SELECT DISTINCT address FROM param_snapshots WH
 /// The newest read or written block of a board (its String 2 or an alias), whatever else the place holds.
 const Q_SHOWN_OF: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) ORDER BY at DESC, id DESC LIMIT 1";
+const Q_LIMITS_BLOCK: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
+  AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) AND length(block) <= ?5 ORDER BY at DESC, id DESC LIMIT 1";
+/// A parameter block is 169 bytes; a larger stored one is never decoded.
+const MAX_BLOCK: i64 = 1024;
 const Q_SHOWN_ANY: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   AND kind IN ('read', 'written') ORDER BY at DESC, id DESC LIMIT 1";
 /// The newest write or refusal of the same board before a block: what decides the unconfirmed-switch rule.
@@ -264,16 +268,32 @@ pub fn last_write(c: &Connection, inst: &str, address: u8, current: Option<&Boar
 /// The cell model id of each place: the app stores an assignment (`{"cell": <id>, "parallel": n}`, `packCheck.ts`);
 /// an unreadable one is left out.
 pub fn cell_types(c: &Connection, inst: &str) -> Res<Vec<(u8, String)>> {
+    Ok(cell_assignments(c, inst)?.into_iter().map(|(a, id, _)| (a, id)).collect())
+}
+
+/// Each place's assignment: model id and cells in parallel (`packCheck.ts` `parseAssignments`: a number ≥ 1).
+pub fn cell_assignments(c: &Connection, inst: &str) -> Res<Vec<(u8, String, f64)>> {
     let mut st = c.prepare_cached(Q_CELL_TYPES).or_fail()?;
     // an oversized assignment is left out like an unreadable one
     let rows: Vec<(u8, String)> = st.query_map(params![inst, MAX_CELL_TYPE], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
-    Ok(rows.into_iter().filter_map(|(a, t)| cell_of(&t).map(|id| (a, id))).collect())
+    Ok(rows.into_iter().filter_map(|(a, t)| assignment_of(&t).map(|(id, n)| (a, id, n))).collect())
 }
 
+#[cfg(test)]
 fn cell_of(stored: &str) -> Option<String> {
+    assignment_of(stored).map(|x| x.0)
+}
+
+fn assignment_of(stored: &str) -> Option<(String, f64)> {
     let v: serde_json::Value = serde_json::from_str(stored).ok()?;
-    let ok = v["parallel"].as_u64().is_some_and(|p| p >= 1);
-    v["cell"].as_str().filter(|_| ok).filter(|id| !id.is_empty() && id.len() <= 200).map(str::to_string)
+    let parallel = v["parallel"].as_f64().filter(|p| p.is_finite() && *p >= 1.0)?;
+    v["cell"].as_str().filter(|id| !id.is_empty() && id.len() <= 200).map(|id| (id.to_string(), parallel))
+}
+
+/// The block `cell_limits` takes for a place: the newest read or written one of its current board (its String 2 or an
+/// alias), bounded in SQL.
+pub fn limits_block(c: &Connection, inst: &str, board: &Board) -> Res<Option<Snap>> {
+    c.query_row(Q_LIMITS_BLOCK, params![inst, board.address, board.bms_serial, board.id, MAX_BLOCK], snap_row).optional().or_fail()
 }
 
 /// Groups (pack membership only, names dropped) and pairs, read leniently like `groups.ts` / `pairs.ts`.
