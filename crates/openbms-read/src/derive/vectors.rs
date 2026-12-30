@@ -428,6 +428,23 @@ fn pack_row_cases() -> Value {
         vec![pack(5, even(10, 24.0), Some(10.0), Some(10), Some(30 * D), 0)],
         vec![pack(6, even(10, 24.0), Some(10.0), Some(20), Some(30 * D), 0), pack(7, even(10, 24.0), Some(20.0), Some(30), Some(28 * D), 0)],
         vec![pack(8, (0..2).map(|k| day(k, true, Some(10), 10, 5, None, Some(24.0), 1)).collect(), None, None, None, 0), pack(9, (0..2).map(|k| day(k, true, None, 0, 0, None, None, 0)).collect(), None, None, None, 0)],
+        // one day with two raw and two minute packs of enough rest rows (the tie goes to raw): the minute ones unrated
+        vec![
+            pack(10, vec![day(0, true, Some(10), 200, 70, None, Some(24.0), 8)], None, None, None, 0),
+            pack(11, vec![day(0, false, Some(40), 40, 70, None, Some(24.0), 8)], None, None, None, 0),
+            pack(12, vec![day(0, true, Some(30), 200, 70, None, Some(24.0), 8)], None, None, None, 0),
+            pack(13, vec![day(0, false, Some(12), 40, 70, None, Some(24.0), 8)], None, None, None, 0),
+        ],
+        // minute days, then raw days: the trend only over the raw days after the change
+        vec![
+            pack(14, (0..7).map(|k| day(k, k >= 3, Some(if k >= 3 { 10 + 5 * k } else { 90 }), 200, 70, None, Some(24.0), 8)).collect(), None, None, None, 0),
+            pack(15, (0..7).map(|k| day(k, k >= 3, Some(10), 200, 70, None, Some(24.0), 8)).collect(), None, None, None, 0),
+        ],
+        // packs measured in different quarter hours: fewer than four in common, the warmest cell unrated
+        vec![
+            pack(16, vec![PackDay { temp_slots: (0..96).map(|i| (i < 4).then_some(30.0)).collect(), ..day(0, true, Some(10), 200, 70, None, Some(30.0), 0) }], None, None, None, 0),
+            pack(17, vec![PackDay { temp_slots: (0..96).map(|i| (2..6).contains(&i).then_some(20.0)).collect(), ..day(0, true, Some(10), 200, 70, None, Some(20.0), 0) }], None, None, None, 0),
+        ],
     ];
     json!(reports
         .iter()

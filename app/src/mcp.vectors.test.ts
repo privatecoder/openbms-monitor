@@ -147,7 +147,7 @@ describe("the MCP server's mirrors match the UI's rules", () => {
 
   it("rates the packs of a health report like packRows", () => {
     const R = (VECTORS as unknown as { pack_rows: { report: HealthReport; out: PackRow[] }[] }).pack_rows;
-    expect(R.length).toBeGreaterThan(4);
+    expect(R.length).toBe(8);
     for (const c of R) expect(packRows(c.report), JSON.stringify(c.report.packs.map((p) => p.pack))).toEqual(c.out);
   });
 
