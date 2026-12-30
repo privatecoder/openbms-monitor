@@ -4,6 +4,9 @@ All notable changes of OpenBMS Monitor. Newest first; the app shows this file in
 
 ## Unreleased
 
+- Failed serial reads keep unresolved bank warnings and recording holds in place. A replacement board needs a fresh identity check before confirmation or notification. Restricted MCP access waits for the RS485 bank to be confirmed again.
+- MCP alarm summaries skip intervals inverted by clock skew and distinguish alarms active at the last observation from those active at the requested end time.
+
 **New**
 
 - MCP: `firmware_state` tells per pack which firmware the app saw on its current board, with the version proof, the patch of its last parameter read, an open bootloader record and the last flash, kept apart from earlier boards and never taken from a flash log alone. The app now keeps the firmware it sees per board (a database migration with a backup copy) and, for that, reads device information once per confirmed board on each connection, even if its serial number changes through the app; a pending bootloader record is shown only to the installation whose flash wrote it.

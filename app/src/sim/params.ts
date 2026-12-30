@@ -7,6 +7,7 @@ import type { Parameters } from "../params";
 import { isSigned, violations, type Wire } from "../paramWrite";
 import { G0 } from "../access";
 import { V } from "./fixtures";
+import { noteIdentity } from "./cmd/connection";
 import type { SimPack } from "./pack";
 import type { World } from "./world";
 
@@ -29,6 +30,7 @@ export function checkTarget(w: World, address: number): { unchecked: boolean; pa
   const p = w.packsOn(l.key).get(address);
   if (!w.answers(p) || w.pollingMaster(l.key, p)) throw JSON.stringify({ kind: "bank", state: "failed", address, error: "no-answer" });
   if (l.bus === "can" && !p.build) return { unchecked: true, pack: p };
+  if (l.bus === "pack" && l.installation) noteIdentity(w, l.installation, address, p.bms);
   if (!p.bms) return { unchecked: true, pack: p };
   const id = w.identities.get(address);
   if (id && !id.confirmed && id.serial === p.bms) throw JSON.stringify({ kind: "bank", state: "unconfirmed", address, why: id.why, serial: id.serial, installation: null });
@@ -121,8 +123,7 @@ export async function setSerial(w: World, address: number, installation: string 
     const cur = w.store.current(inst, address);
     if (pre && cur && cur.bms_serial === pre && pre !== value) { cur.aliases = [...cur.aliases, pre]; cur.bms_serial = value; cur.last_seen = Date.now(); w.store.writes += 1; }
     else if (!cur || cur.bms_serial !== value) w.store.addBoard(inst, address, value, pack.battery);
-    const id = w.identities.get(address);
-    if (id?.confirmed) w.identities.set(address, { ...id, serial: value });
+    w.observeBoard(address, pack.bms);
     if (master && pre && pre !== value) {
       for (const i of w.store.installations) {
         if ((i.endpoints.includes(l.key) || w.controlKey(i.control) === l.key) && i.master_serial === pre) { i.master_serial = value; w.store.writes += 1; master_updated.push(i.name); }

@@ -17,6 +17,13 @@ describe("sidebar line", () => {
     const l = bankLine([id(0, "unconfirmed", "new"), id(2, "unconfirmed", "foreign", "B"), id(5, "unconfirmed", "foreign", "C"), id(6, "unconfirmed", "foreign", "B")]);
     expect(l).toEqual({ kind: "foreign", packs: [2, 6], other: { id: "b", name: "B", archived: false }, hint: false, confirm: [0, 2, 5, 6] });
   });
+  it("a failed retry keeps an unresolved foreign or pending decision", () => {
+    for (const why of ["foreign", "new"] as const) {
+      const open = id(2, "unconfirmed", why, why === "foreign" ? "B" : null);
+      expect(withIdentity([open], id(2, "failed"))).toEqual([open]);
+      expect(bankLine(withIdentity([open], id(2, "known")))).toBeNull();
+    }
+  });
   it("a CAN socket hint has nothing to take over", () => {
     expect(bankLine([id(0, "unconfirmed", "foreign", "B", true)])).toMatchObject({ kind: "foreign", hint: true, confirm: [] });
   });

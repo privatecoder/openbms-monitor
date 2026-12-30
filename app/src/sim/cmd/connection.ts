@@ -49,6 +49,15 @@ function classify(w: World, inst: string, address: number, serial: string): Iden
   return { kind: "unconfirmed", address, serial, why: "new", installation: null, hint: false };
 }
 
+/** A fresh String 2 can resolve a previous hold. Silence never reaches this step. */
+export function noteIdentity(w: World, inst: string, address: number, serial: string | null): IdentityView {
+  const id: IdentityView = serial ? classify(w, inst, address, serial)
+    : { kind: "unchecked", address, serial: null, why: null, installation: null, hint: w.link?.bus === "can" };
+  w.identities.set(address, { serial, why: id.why, confirmed: id.kind !== "unconfirmed", current: true });
+  if (id.kind === "unconfirmed") send("bank-unconfirmed", id);
+  return id;
+}
+
 /** the endpoint is linked to the installation once the bank is decided (RS485-1/2) */
 function maybeLink(w: World) {
   const l = w.link;
@@ -155,20 +164,13 @@ export const connection: Handlers = {
     const read: SerialRead = { battery, bms, ...(uart1 !== undefined ? { uart1 } : {}) };
     if (!l.installation) return { ...read, board: null, identity: null };
     const inst = w.store.get(l.installation);
-    if (bms.kind !== "set") {
-      w.identities.set(address, { serial: null, why: null, confirmed: true });
-      return { ...read, board: { kind: "unclear" }, identity: { kind: "unchecked", address, serial: null, why: null, installation: null, hint: can } };
-    }
-    const id = classify(w, inst.id, address, bms.value);
+    const id = noteIdentity(w, inst.id, address, bms.kind === "set" ? bms.value : null);
+    if (bms.kind !== "set") return { ...read, board: { kind: "unclear" }, identity: id };
     const cur = w.store.current(inst, address);
     const board = cur?.bms_serial === bms.value ? { kind: "same" as const } : cur ? { kind: "other" as const, previous: cur.bms_serial } : { kind: "new" as const };
     if (id.kind === "known") {
-      w.identities.set(address, { serial: bms.value, why: null, confirmed: true });
       if (board.kind === "other") w.store.addBoard(inst, address, bms.value, p.battery);
       else if (cur) cur.last_seen = Date.now();
-    } else {
-      w.identities.set(address, { serial: bms.value, why: id.why, confirmed: false });
-      send("bank-unconfirmed", id);
     }
     return { ...read, board: id.kind === "known" ? board : null, identity: id };
   },
@@ -180,7 +182,7 @@ export const connection: Handlers = {
     for (const x of a.addresses as number[]) {
       const id = w.identities.get(x);
       const p = w.packsOn(l.key).get(x);
-      if (!id?.serial || !p) continue;
+      if (!id?.serial || !id.current || id.confirmed || !p || p.bms !== id.serial) continue;
       w.store.addBoard(inst, x, id.serial, p.battery);
       w.identities.set(x, { ...id, confirmed: true, why: null });
       done.push(x);
@@ -233,7 +235,7 @@ export const connection: Handlers = {
   set_wiring: () => {},
   notify_texts: () => {},
   notify_test: () => {},
-  notify_status: (w) => ({ installation: w.link?.installation ?? null, can_unchecked: false, can_no_serial: false, none_confirmed: false }),
+  notify_status: (w) => ({ installation: w.link?.installation ?? null, can_unchecked: false, can_no_serial: false, none_confirmed: w.noneConfirmed() }),
 
   // the Home Assistant (MQTT) source: the add-on's feed of the scenario's bank
   load_mqtt_settings: (w, a) => {

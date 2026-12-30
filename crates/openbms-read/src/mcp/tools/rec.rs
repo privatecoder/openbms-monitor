@@ -475,7 +475,8 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
     // session was recorded, never past now
     let now = chrono::Utc::now().timestamp_millis();
     let end = format!("COALESCE(end, MIN(COALESCE((SELECT last FROM sessions s WHERE s.id = events.session), {now}), {now}))");
-    let sessions = format!("session IN (SELECT id FROM sessions WHERE site = ?1) AND start <= ?3 AND {end} > ?2 AND (?4 IS NULL OR severity = ?4)");
+    // A source clock ahead of the recording horizon can invert an interval. Exclude it even from pack discovery.
+    let sessions = format!("session IN (SELECT id FROM sessions WHERE site = ?1) AND start <= ?3 AND {end} > ?2 AND {end} >= start AND (?4 IS NULL OR severity = ?4)");
     let hwm: i64 = match &resume {
         Some(c) => c.hwm,
         None => h.conn.query_row(&format!("SELECT IFNULL(MAX(id), 0) FROM events WHERE {sessions}"), params![inst.id, from, to, severity], |r| r.get(0)).or_fail()?,

@@ -17,6 +17,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+/// A serial observation applied together with the bank decision it caused.
+pub(crate) struct BoardChange {
+    pub address: u8,
+    pub first: bool,
+    pub token: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Cache {
     gen: RwLock<Generation>,
@@ -516,6 +523,15 @@ impl Cache {
         if g.link != link {
             return;
         }
+        Self::invalidate_board(&mut g, BoardChange { address, first, token });
+    }
+
+    fn invalidate_board(g: &mut Generation, BoardChange { address, first, token }: BoardChange) {
+        // A standalone invalidation (flash), or a roster superseding a publication, must also fail closed.
+        g.boards.remove(&address);
+        if g.bank == Bank::Confirmed && g.roster.contains(&address) {
+            g.bank = Bank::Unconfirmed;
+        }
         let next = g.seq + 1;
         let m = g.meta.entry(address).or_default();
         // the first real identification of the address on this link (a roster removal moves the revision, but
@@ -696,9 +712,16 @@ impl Cache {
 
     /// What the bank decided for link `link`'s polling set `rev`, in one write: its verdict, the notification status
     /// (`can_unchecked`, `none_confirmed`) and the board states, so no snapshot sees them from different moments.
-    pub fn bank_publish(&self, link: u64, rev: u64, bank: Bank, notify: (bool, bool), boards: std::collections::BTreeMap<u8, openbms_read::live::BoardLive>) {
+    pub(crate) fn bank_publish(&self, link: u64, rev: u64, change: Option<BoardChange>, bank: Bank, notify: (bool, bool), boards: std::collections::BTreeMap<u8, openbms_read::live::BoardLive>) {
         if let Ok(mut g) = self.gen.write() {
-            if g.link == link && g.rev == rev {
+            if g.link != link {
+                return;
+            }
+            // A roster change supersedes the verdict, never the serial observation on this link.
+            if let Some(change) = change {
+                Self::invalidate_board(&mut g, change);
+            }
+            if g.rev == rev {
                 g.bank = bank;
                 g.notify.can_unchecked = Some(notify.0);
                 g.notify.none_confirmed = Some(notify.1);
@@ -1608,6 +1631,24 @@ mod tests {
     }
 
     #[test]
+    fn invalidation_alone_revokes_roster_confirmation() {
+        for token in [Some(8), None] {
+            let c = Cache::default();
+            let poll = linked(&c, &[2]);
+            c.board_changed(1, 2, true, Some(7));
+            assert!(c.bound(1, 2, 7));
+            c.set_bank(1, c.copy().rev, Bank::Confirmed);
+            c.board_changed(1, 2, false, token);
+            // The endpoint takes only the cache lock. Even before a separate refresh it must see no confirmation.
+            c.pack(1, Some(poll), "rs485", 2, None, None, None, Instant::now());
+            let g = c.copy();
+            assert_eq!(g.bank, Bank::Unconfirmed);
+            let only = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Default::default() };
+            assert_eq!(openbms_read::live::snapshot(&g, &only, Instant::now())["live"], "out_of_scope");
+        }
+    }
+
+    #[test]
     fn an_observation_of_an_old_polling_set_or_link_is_dropped() {
         let c = Cache::default();
         let old = linked(&c, &[1]);
@@ -1899,7 +1940,7 @@ mod tests {
         let n = |c: &Cache| openbms_read::live::snapshot(&c.copy(), &all, Instant::now())["notifications"].clone();
         assert_eq!((n(&c)["eligible"].clone(), n(&c)["can_unchecked"].clone()), (serde_json::Value::Null, serde_json::Value::Null));
         let (_, rev) = c.packs_of(1).unwrap();
-        c.bank_publish(1, rev, Bank::Confirmed, (false, false), Default::default());
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, false), Default::default());
         assert_eq!(n(&c)["eligible"], true);
     }
 
@@ -1910,10 +1951,10 @@ mod tests {
         linked(&c, &[1]);
         let (_, rev) = c.packs_of(1).unwrap();
         let boards: std::collections::BTreeMap<u8, openbms_read::live::BoardLive> = [(1, openbms_read::live::BoardLive { verdict: "known", why: None, serial_state: "real", canonical: None })].into();
-        c.bank_publish(1, rev + 1, Bank::Confirmed, (false, false), boards.clone());
+        c.bank_publish(1, rev + 1, None, Bank::Confirmed, (false, false), boards.clone());
         let g = c.copy();
         assert_eq!((g.bank, g.notify.none_confirmed, g.boards.len()), (Bank::Unconfirmed, None, 0));
-        c.bank_publish(1, rev, Bank::Confirmed, (false, true), boards);
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, true), boards);
         let g = c.copy();
         assert_eq!((g.bank, g.notify.none_confirmed, g.boards.len()), (Bank::Confirmed, Some(true), 1));
     }
@@ -1966,13 +2007,13 @@ mod tests {
         let n = |c: &Cache| openbms_read::live::snapshot(&c.copy(), &all, Instant::now())["notifications"].clone();
         assert_eq!((n(&c)["enabled"].clone(), n(&c)["eligible"].clone()), (serde_json::Value::Null, serde_json::Value::Null), "not given yet");
         c.notify_enabled(Some(1), "a", true);
-        c.bank_publish(1, rev, Bank::Confirmed, (false, false), Default::default());
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, false), Default::default());
         assert_eq!(n(&c)["eligible"], true);
-        c.bank_publish(1, rev, Bank::Confirmed, (false, true), Default::default());
+        c.bank_publish(1, rev, None, Bank::Confirmed, (false, true), Default::default());
         assert_eq!((n(&c)["none_confirmed"].as_bool(), n(&c)["eligible"].as_bool()), (Some(true), Some(false)));
         // another link's, an older polling set's or another installation's change is dropped
-        c.bank_publish(2, rev, Bank::Confirmed, (false, false), Default::default());
-        c.bank_publish(1, rev + 7, Bank::Confirmed, (false, false), Default::default());
+        c.bank_publish(2, rev, None, Bank::Confirmed, (false, false), Default::default());
+        c.bank_publish(1, rev + 7, None, Bank::Confirmed, (false, false), Default::default());
         c.notify_enabled(Some(1), "b", false);
         assert_eq!((n(&c)["none_confirmed"].as_bool(), n(&c)["enabled"].as_bool()), (Some(true), Some(true)));
         // the switch changed in the settings (no link given: the running connection of that installation)
@@ -2029,6 +2070,9 @@ mod tests {
         c.board_changed(1, 1, false, Some(7));
         let t = c.ticket(1, None, 1).unwrap();
         c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0);
+        assert_eq!(openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())["live"], "out_of_scope");
+        // Even when the bank itself is visible (CAN), the swapped board still needs a binding.
+        c.set_bank(1, rev, Bank::Unverifiable);
         assert!(addresses(&openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())).is_empty());
         // a full-scope body narrowed before it is sent or published
         let mut v = openbms_read::live::snapshot(&c.copy(), &all, Instant::now());

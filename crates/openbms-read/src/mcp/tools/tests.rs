@@ -722,6 +722,54 @@ fn an_open_event_of_a_dead_session_has_one_end_everywhere() {
     assert_eq!((k["duration_s"].as_i64(), k["open_at_end"].as_bool(), k["open_when_last_seen"].as_bool()), (Some((session_end - base) / 1000), Some(false), Some(true)));
 }
 
+#[test]
+fn summary_rejects_an_inverted_interval_before_counting_or_joining() {
+    let dir = crate::fixture::temp_dir("tools-ev-skew");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    // A delayed system row can leave the recording horizon behind the alarm's source time.
+    h.execute_batch("DELETE FROM events;").unwrap();
+    h.execute("UPDATE sessions SET last = ?1 WHERE id = 1", [base + 600_000]).unwrap();
+    h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES
+        (1, 0, 'alarm.ev1.b2', 'protection', ?1, NULL),
+        (1, 1, 'alarm.ev1.b2', 'protection', ?1, NULL),
+        (1, 0, 'alarm.ev1.b2', 'protection', ?2, ?3)", params![base + 660_000, base + 780_000, base + 810_000]).unwrap();
+    let v = rec::events_summary(&ctx(&dir, 10), &json!({ "installation": "inst-a", "from": t(base), "to": t(base + 900_000) })).unwrap().value;
+    let k = &v["packs"][0]["keys"][0];
+    assert_eq!((k["count"].as_u64(), k["duration_s"].as_i64()), (Some(1), Some(30)));
+    assert_eq!(v["packs"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn summary_boundaries_and_last_observation_are_explicit() {
+    let dir = crate::fixture::temp_dir("tools-ev-edges");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let to = chrono::Utc::now().timestamp_millis();
+    let from = to - 60_000;
+    h.execute_batch("DELETE FROM events;").unwrap();
+    h.execute("UPDATE sessions SET last = ?1 WHERE id = 1", [to - 2_000]).unwrap();
+    h.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES
+        (1, 0, 'alarm.ev1.b2', 'protection', ?1 - 1000, ?1),
+        (1, 1, 'alarm.ev1.b2', 'protection', ?1, NULL),
+        (1, 2, 'alarm.ev1.b2', 'protection', ?2, ?2 + 1000),
+        (1, 3, 'alarm.ev1.b2', 'protection', ?1, ?2)", params![from, to]).unwrap();
+    let v = rec::events_summary(&ctx(&dir, 10), &json!({ "installation": "inst-a", "from": t(from), "to": t(to) })).unwrap().value;
+    let rows: Vec<_> = v["packs"].as_array().unwrap().iter().map(|p| {
+        let k = &p["keys"][0];
+        json!([p["pack"], k["duration_s"], k["open_at_end"], k["open_when_last_seen"]])
+    }).collect();
+    assert_eq!(json!(rows), json!([[1, 58, false, true], [2, 0, true, false], [3, 60, false, false]]));
+    let guide = include_str!("../guide.md");
+    assert!(guide.contains("ending exactly at `from`") && guide.contains("starting exactly at `to`"));
+}
+
+#[test]
+fn summary_guide_explains_active_at_last_observation() {
+    let guide = include_str!("../guide.md");
+    assert!(guide.contains("`open_when_last_seen` means the alarm was still active at the last observation"));
+}
+
 pub(crate) mod firmware_state {
     use super::*;
     use crate::mcp::tools::firmware;

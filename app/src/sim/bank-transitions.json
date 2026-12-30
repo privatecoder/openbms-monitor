@@ -1,0 +1,9 @@
+[
+  { "steps": ["failed"], "held": null, "none_confirmed": true, "confirmable": false },
+  { "steps": ["known", "failed"], "held": null, "none_confirmed": false, "confirmable": false },
+  { "steps": ["known", "swap", "failed"], "held": null, "none_confirmed": true, "confirmable": false },
+  { "steps": ["foreign", "failed"], "held": "foreign", "none_confirmed": true, "confirmable": true },
+  { "steps": ["foreign", "swap", "failed"], "held": "foreign", "none_confirmed": true, "confirmable": false },
+  { "steps": ["new", "blank", "return", "failed"], "held": "confirm", "none_confirmed": true, "confirmable": false },
+  { "steps": ["new", "blank", "return", "new"], "held": "confirm", "none_confirmed": true, "confirmable": true }
+]

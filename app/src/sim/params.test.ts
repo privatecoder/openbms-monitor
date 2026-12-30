@@ -6,6 +6,7 @@ import { handler } from "./ipc";
 import { SCENARIOS } from "./scenarios";
 import { GW_CAN, K, RS } from "./scenarios/build";
 import { World } from "./world";
+import bankCases from "./bank-transitions.json";
 
 const CAN: Endpoint = { kind: "tcp", addr: GW_CAN, bus: "can" };
 const RS485: Endpoint = { kind: "serial", path: RS, bus: "pack" };
@@ -30,6 +31,58 @@ async function editP8(call: ReturnType<typeof handler>, installation: string, ad
 }
 
 beforeEach(() => { vi.clearAllMocks(); });
+
+describe("per-address bank decisions shared with bank.rs", () => {
+  it("a fresh parameter check resolves a hold only for a newly classified target", async () => {
+    const { w, call, installation } = await boot("bank3-foreign", RS485);
+    const p = w.bank.get(1)!;
+    await call("serial_numbers", { address: 1 });
+    expect(w.recordHeld()).toBe("foreign");
+    p.bms = "SYN-NEW";
+    await call("parameters", { address: 1 });
+    expect(w.recordHeld()).toBe("confirm");
+    expect(await call("bank_confirm", { installation, addresses: [1] })).toEqual([1]);
+    expect(w.recordHeld()).toBeNull();
+    p.bms = "SYN-SWAP";
+    await expect(editP8(call, installation, 1, 3420)).rejects.toMatch(/unconfirmed/);
+  });
+  it("a renamed board needs a fresh notification check", async () => {
+    const { call, installation } = await boot("bank4-params", RS485);
+    await call("serial_numbers", { address: 1 });
+    await call("set_serial", { installation, address: 1, which: "bms", text: "SYN-RENAME" });
+    expect(await call("notify_status")).toMatchObject({ none_confirmed: true });
+    await call("parameters", { address: 1 });
+    expect(await call("notify_status")).toMatchObject({ none_confirmed: false });
+  });
+  it.each(bankCases)("keeps the right hold and notification status after $steps", async ({ steps, held, none_confirmed, confirmable }) => {
+    const { w, call, installation } = await boot(steps[0] === "known" ? "bank4-params" : "bank3-foreign", RS485);
+    const address = steps[0] === "new" ? 2 : 1;
+    const p = w.bank.get(address)!;
+    const original = p.bms;
+    const gen = w.link!.gen;
+    for (const step of steps) {
+      if (step === "swap" || step === "blank" || step === "return") {
+        p.bms = step === "blank" ? null : step === "return" ? original : "SYN-OTHER";
+        await call("full_detect_read", { address, gen });
+      } else if (step === "failed") {
+        p.answers = "silent";
+        await expect(call("serial_numbers", { address })).rejects.toMatch(/timeout/i);
+        p.answers = "ok";
+      } else {
+        const kind = step === "known" ? "known" : "unconfirmed";
+        expect(await call("serial_numbers", { address })).toMatchObject({ identity: { kind } });
+      }
+    }
+    await call("bank_reads_done", { gen });
+    expect(w.recordHeld()).toBe(held);
+    expect(await call("notify_status")).toMatchObject({ none_confirmed });
+    expect(await call("bank_confirm", { installation, addresses: [address] })).toEqual(confirmable ? [address] : []);
+    if (confirmable) {
+      expect(w.recordHeld()).toBeNull();
+      expect(await call("notify_status")).toMatchObject({ none_confirmed: false });
+    }
+  });
+});
 
 describe("parameter routes by bus, operation and address (finding 7)", () => {
   it("the CAN socket: an original pack has no binary parameter service; read and write refuse, telemetry still comes", async () => {

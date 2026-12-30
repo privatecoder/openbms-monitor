@@ -12,8 +12,11 @@ export const noteUnchecked = (address: number) => { if (!unchecked.has(address))
 export const clearUnchecked = () => { if (unchecked.size) { unchecked = new Set(); changed(); } };
 export const useUnchecked = () => useSyncExternalStore((f) => { subs.add(f); return () => { subs.delete(f); }; }, () => unchecked);
 
-/** The identities of a connection by address: a later read replaces an earlier one. */
-export const withIdentity = (all: IdentityView[], v: IdentityView) => [...all.filter((x) => x.address !== v.address), v].sort((a, b) => a.address - b.address);
+/** A failed read leaves an earlier decision in place, as in BankState::note. */
+export const withIdentity = (all: IdentityView[], v: IdentityView) => {
+  if (v.kind === "failed" && all.some((x) => x.address === v.address)) return all;
+  return [...all.filter((x) => x.address !== v.address), v].sort((a, b) => a.address - b.address);
+};
 
 /** What the sidebar says about a connection: packs of another installation (red: disconnect, connect with it, or take
  *  them over anyway), only new/moved ones (one question, one click for all), or nothing. `confirm`: the addresses one
