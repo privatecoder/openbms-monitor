@@ -2,25 +2,19 @@
 
 All notable changes of OpenBMS Monitor. Newest first; the app shows this file in its About view.
 
-## Unreleased
-
-- Failed serial reads keep unresolved bank warnings and recording holds in place. A replacement board needs a fresh identity check before confirmation or notification. Restricted MCP access waits for the RS485 bank to be confirmed again.
-- MCP alarm summaries skip intervals inverted by clock skew and distinguish alarms active at the last observation from those active at the requested end time.
+## 0.4.8-beta — 2026-12-30
 
 **New**
 
-- MCP: `firmware_state` tells per pack which firmware the app saw on its current board, with the version proof, the patch of its last parameter read, an open bootloader record and the last flash, kept apart from earlier boards and never taken from a flash log alone. The app now keeps the firmware it sees per board (a database migration with a backup copy) and, for that, reads device information once per confirmed board on each connection, even if its serial number changes through the app; a pending bootloader record is shown only to the installation whose flash wrote it.
-- MCP: `live_state` adds, while a pack's status is fresh, its operating state, MOSFET and heater switches, limits, event bytes and alarms by severity; also port voltage, raw and idle current, the energy counters (650 kWh marked as ambiguous), the master's state words, the firmware seen on this connection and whether the recorder records this installation now.
-- MCP: new tools `system_rows` (the master's stored rows) and `recording_sessions` (sessions with bus and live or imported); `history_series` adds remaining capacity, ambient and power stage temperature, cycles and the master's cell extremes; the installation overview tells what is recorded for it and the span held; stored parameter states name the patch they were read under.
-- MCP: new tool `pack_diagnostics` gives one pack's diagnostic as the user's own last read in the app gave it (full detection, live SOC snapshot, the master's CCL decrease step, access routes, memory diagnosis, calibration, stored state, clock), with its status, time and the build it was read under; it never asks the pack.
-- MCP: `live_state` adds per pack which diagnostics were read on this connection and the hard stop as far as it is known, and the master's profile, marker and CCL step. The app's live endpoint speaks a new protocol version; an MCP client started before the update asks for a restart.
-- MCP: new tools `diagnosis_history` (the saved resistance diagnosis), `device_history` (external balancers and their assignments in time), `events_summary` (alarms counted and their durations united per pack over at most 31 days) and `post_flash_check` (the latest update of each pack and what came of it); `firmware_logs` items carry that outcome. The app now keeps what came of an installation-bound flash (erase, transfer, identity, comparison, series stop, a later re-read) with its log (a database migration with a backup copy).
-- MCP: the installation overview adds the notification and connection settings (numbers and fixed words only), neutral board references with their last confirmation, and the device assigned now; stored parameter states and the packs' archive name the board they were read from, a parameter state its place's last write.
-- MCP: `live_state` adds the installation's open bootloader records, whether notifications can fire, the bank check's verdict per board, the connection's answer times and, for the Home Assistant source, the feed's state and what each pack's metadata carries; `pack_diagnostics` gives the feed's parameter block (without the device name).
-- MCP: `live_state` adds the dashboard's bank totals (with what the master's values cover and the totals per group) and its live pair check; the live SOC snapshot names why the pack is not yet taken as full, as the pack view does.
-- MCP: new tool `cell_limits` (the current the cells allow at the recorded temperatures and the parameters that leave the datasheet, per pack and, where comparable, for the bank); the installation overview gives the cells in parallel; `health_report` adds row counts, the quarter-hour temperature maxima on request and the verdict per pack against the others.
-- MCP now tracks when a board took its place, with a maintenance database backup on upgrade. After an earlier swap, `cell_limits` marks readings as unclear until the next board change. Recording transfers preserve session boundaries and the recorded duration of open alarms.
-- The recording now keeps per row whether a row is one answer or a minute, the switch and operating-state shares, the output voltage, the last full capacity, SOH and energy counters, and the master's discharge voltage limit and permissions; through compaction, merging and export/import, and for the MCP server (a database migration with a backup copy; rows from before have none).
+- MCP server: an AI program can now also read the firmware each pack runs (version, EXT build, last flash and what came of it, open bootloader records), the live status beyond the cell values (operating state, switches, alarms by severity, energy counters, the master's values) and the diagnostics the user last read in the app (full detection, live SOC snapshot, CCL decrease step, access routes, memory, calibration, clock), each with its time and the build it was read under. The MCP server still never asks a pack.
+- MCP server: the dashboard's bank totals and live pair check, the cell limits at the recorded temperatures against the datasheet, the reason a pack is not yet taken as full, the health report's verdict per pack, and new history: resistance diagnosis, external balancers over time, alarm summaries and recording sessions.
+- MCP server: the installation overview adds the notification and connection settings, neutral board references and the device assigned now; with the Home Assistant source, the feed's state and parameter blocks. A restricted share hides every pack whose board is not confirmed for it. An MCP client started before this update asks for a restart.
+- The recording keeps more per row (one answer or a minute, switch and operating-state shares, output voltage, last full capacity, SOH, energy counters, the master's discharge limit) through compaction, merging and export/import. The app keeps the firmware seen per board, what came of each installation-bound flash and when a board took its place. Three database migrations, each after a backup copy; rows and boards from before have none of the new values.
+
+**Improved**
+
+- Bank check: a failed serial read no longer lifts a warning about another installation's board or an unconfirmed one; a replacement board needs a fresh check before it is confirmed or can notify.
+- Export/import keeps session boundaries, temperature extremes and the duration of open alarms.
 
 ## 0.4.7-beta — 2026-12-29
 
