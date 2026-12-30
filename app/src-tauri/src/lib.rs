@@ -595,7 +595,7 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     if can {
         if let Some(t) = state.ai_live.ticket(gen, None, 0) {
             state.ai_live.identity(&t, ai_live::master_seen(&found.master), ai_live::ObsSource::MasterProfile, std::time::Instant::now(), ai_live::wall_ms());
-            profile::master_live(&state.ai_live, &t, &found);
+            profile::master_live(&state.ai_live, &t, &found, true);
         }
     }
     notifications::begin(&state, gen, installation.as_deref());
@@ -1017,6 +1017,9 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 let mut took = Duration::ZERO;
                 // the moment of the telemetry answer, for pairing two packs' readings (not the later status read)
                 let mut read_at = 0i64;
+                // the live cache's ticket before the exchange: a hard-stop sighting of this answer is kept only while the
+                // board is still the one asked
+                let sighting = state.ai_live.ticket(gen, Some(poll), address);
                 // held by a parameter write meanwhile: the rest of the round is skipped, no pack counts as silent
                 let Some(telemetry) = poll_exchange(&conn, &flashing, &hold, &links, gen, |c| {
                     let asked = std::time::Instant::now();
@@ -1059,8 +1062,8 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 if let Ok(st) = status.as_ref() {
                     profile::observe_hard_stop(&state, &Link { gen, installation: link_now(&state).installation }, address, st);
                     // the live cache keeps the sighting of this link apart (never a decision of its own)
-                    if profile::hard_stop_observation(st) {
-                        state.ai_live.hard_stop_seen(gen, poll, address, ai_live::wall_ms());
+                    if let Some(t) = sighting.filter(|_| profile::hard_stop_observation(st)) {
+                        state.ai_live.hard_stop_seen(&t, ai_live::wall_ms());
                     }
                 }
                 let read_at = telemetry.is_ok().then_some(read_at);

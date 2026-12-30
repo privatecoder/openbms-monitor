@@ -112,7 +112,7 @@ pub fn worst_generation(now: Instant) -> Generation {
         };
         m.diag = worst_diags(now, a, info);
         m.groups = Some(Obs::new(crate::live::Groups { group0: 0xFF, group7: Some(0xFF), build: Some(info), stale: true }, t, ObsSource::ReadBack, now, i64::MAX / 4));
-        m.hard_stop_seen = Some(i64::MAX / 4);
+        m.hard_stop_seen = Some(Obs::new((), t, ObsSource::Poll, now, i64::MAX / 4));
         g.meta.insert(a, m);
     }
     let t0 = Ticket { link: 1, poll: None, address: 0, board_rev: 7, seq: 2 };

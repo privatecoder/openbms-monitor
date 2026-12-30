@@ -64,6 +64,13 @@ impl Request {
         if line.len() > MAX_REQUEST {
             return Line::Invalid;
         }
+        // a JSON object only (a struct also takes a positional array), and a key either absent or with a value: an
+        // explicit null is no absent field
+        match serde_json::from_slice::<Value>(line) {
+            Ok(Value::Object(o)) if o.values().all(|v| !v.is_null()) => {}
+            _ => return Line::Invalid,
+        }
+        // the struct for the fields themselves: an unknown or repeated one is refused there
         let Ok(w) = serde_json::from_slice::<Wire>(line) else { return Line::Invalid };
         if w.v != PROTOCOL {
             return Line::Invalid;
@@ -435,7 +442,12 @@ pub struct PackMeta {
     pub diag: BTreeMap<crate::diag::Section, crate::diag::DiagObs>,
     pub groups: Option<Obs<Groups>>,
     /// when the poll thread last saw the hard-stop behaviour in a fresh status (wall clock, ms)
-    pub hard_stop_seen: Option<i64>,
+    pub hard_stop_seen: Option<Obs<()>>,
+    /// per diagnostic slot (a section, or the groups as None) the order number below which a result is refused: set
+    /// where the slot was invalidated, dropped or marked, so a result begun before can never land, also in an empty slot
+    pub fences: BTreeMap<Option<crate::diag::Section>, u64>,
+    /// the board revision the first real String 2 at the address gave (a diagnostic read begun before still counts)
+    pub first_rev: Option<u64>,
 }
 
 impl PackMeta {
@@ -649,8 +661,13 @@ pub fn section(g: &Generation, policy: &Policy, now: Instant, address: u8, secti
     v["section"] = json!(section.as_str());
     let covered = covered(g, address);
     v["covered"] = json!(covered);
-    let shown = (covered || !policy.scope.restricted()).then(|| g.meta.get(&address)).flatten();
-    let body = crate::diag::answer(g, shown, address, section, now);
+    // the same form a full-scope answer narrowed at publication gets (`narrow` → `blank`), also for a section the link
+    // could never have
+    if policy.scope.restricted() && !covered {
+        crate::diag::blank(&mut v, section);
+        return v;
+    }
+    let body = crate::diag::answer(g, g.meta.get(&address), address, section, now);
     if let (Value::Object(o), Value::Object(b)) = (&mut v, body) {
         o.extend(b);
     }
@@ -755,7 +772,10 @@ fn firmware(g: &Generation, now: Instant) -> Value {
             Some(v)
         });
         let tickets = [fw.oem.as_ref().map(|o| o.ticket), fw.can.as_ref().map(|o| o.ticket), fw.ext.as_ref().map(|o| o.ticket)];
-        let checked = tickets.iter().flatten().all(|t| m.board.checked(t));
+        // every observation shown was made on the board this link bound, and it is still bound (a row of diagnostics
+        // alone checks theirs)
+        let extra = m.diag.values().map(|d| d.obs.ticket).chain(m.groups.as_ref().map(|o| o.ticket)).chain(m.hard_stop_seen.as_ref().map(|o| o.ticket));
+        let checked = m.board.bound == Some(m.board.rev) && tickets.iter().flatten().copied().chain(extra).all(|t| m.board.checked(&t));
         let diagnostics: serde_json::Map<String, Value> = crate::diag::Section::ALL.iter().map(|s| (s.as_str().to_string(), json!(crate::diag::status(g, Some(m), *a, *s)))).collect();
         out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked, "covered": covered(g, *a),
             "diagnostics": diagnostics, "hard_stop": hard_stop(m) }));
@@ -767,7 +787,7 @@ fn firmware(g: &Generation, now: Instant) -> Value {
 /// without Group0; a configurable build only with a Group0 this link read under the same build (else `unknown`); the
 /// poll's own sighting of the behaviour apart.
 fn hard_stop(m: &PackMeta) -> Value {
-    let observed = m.hard_stop_seen;
+    let observed = m.hard_stop_seen.as_ref().map(|o| o.at_ms);
     let info = match m.firmware.ext.as_ref().and_then(|o| o.value.as_ref().ok()) {
         Some(crate::catalog::ExtSeen::Proven(i)) => Some(*i),
         _ => None,
@@ -810,13 +830,20 @@ fn master(g: &Generation, now: Instant) -> Value {
         }
     }
     if let Some(m) = ml.marker.as_ref() {
-        if let Ok(x) = m.value.as_ref() {
-            v["marker"] = json!(x.marker);
-            v["slaves"] = json!(x.slaves);
-            v["polling"] = json!(x.polling);
-            v["marker_age_s"] = json!(m.age_s(now));
-            v["marker_source"] = json!(m.source.as_str());
+        match m.value.as_ref() {
+            Ok(x) => {
+                v["marker"] = json!(x.marker);
+                v["slaves"] = json!(x.slaves);
+                v["polling"] = json!(x.polling);
+            }
+            // a set or clear whose outcome nothing read: the marker is open, never the one from before
+            Err(_) => {
+                v["marker"] = Value::Null;
+                v["marker_open"] = json!(true);
+            }
         }
+        v["marker_age_s"] = json!(m.age_s(now));
+        v["marker_source"] = json!(m.source.as_str());
     }
     v["ccl"] = match ccl {
         None => json!({ "status": "not_read", "down_a": null, "age_s": null }),
@@ -1349,6 +1376,31 @@ pub(crate) mod tests {
         assert!(s["packs"][0]["source_time"].is_string());
     }
 
+    /// A row of diagnostics alone is board-checked only with a current binding and every observation made on it (C12).
+    #[test]
+    fn a_diagnostic_only_row_needs_the_binding() {
+        use crate::diag::{Diag, DiagObs, Section};
+        let now = Instant::now();
+        let all = Policy { enabled: true, ..Policy::default() };
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        let clock = |rev| {
+            let t = Ticket { link: 7, poll: None, address: 1, board_rev: rev, seq: 1 };
+            let d = Diag::Clock(crate::diag::Clock { time: openbms_proto::BmsTime { year: 2030, month: 1, day: 1, hour: 1, minute: 1, second: 1 } });
+            DiagObs { obs: Obs::new(d, t, ObsSource::Read, now, 1), build: None, reason: None, stale: None }
+        };
+        let mut m = PackMeta::default();
+        m.diag.insert(Section::Clock, clock(0));
+        g.meta.insert(1, m.clone());
+        assert_eq!(snapshot(&g, &all, now)["firmware"][0]["board_checked"], false, "unbound");
+        // the serial read binds the board at revision 1: the read from before it is still not checked
+        m.board = BoardRev { rev: 1, bound: Some(1), changed: false, token: Some(3) };
+        g.meta.insert(1, m.clone());
+        assert_eq!(snapshot(&g, &all, now)["firmware"][0]["board_checked"], false);
+        m.diag.insert(Section::Clock, clock(1));
+        g.meta.insert(1, m);
+        assert_eq!(snapshot(&g, &all, now)["firmware"][0]["board_checked"], true);
+    }
+
     #[test]
     fn the_request_grammar_is_strict() {
         use crate::diag::Section;
@@ -1372,6 +1424,13 @@ pub(crate) mod tests {
             "{\"v\":2,\"get\":\"events\"}",
             "{\"v\":2,\"get\":\"snapshot\"}x",
             "",
+            // a positional array and explicit nulls are no request
+            "[2,\"pack\",1,\"clock\"]",
+            "[2,\"snapshot\"]",
+            "{\"v\":2,\"get\":\"snapshot\",\"address\":null}",
+            "{\"v\":2,\"get\":\"snapshot\",\"section\":null}",
+            "{\"v\":2,\"get\":\"pack\",\"address\":1,\"section\":\"clock\",\"extra\":null}",
+            "null",
         ] {
             assert_eq!(ok(bad), Line::Invalid, "{bad}");
         }
@@ -1472,6 +1531,13 @@ pub(crate) mod tests {
         let mut narrowed = full.clone();
         narrow(&mut narrowed, &only_a);
         assert_eq!(narrowed, never);
+        // the CCL step at an uncovered slave address: the app's restricted answer and a full one narrowed later agree
+        let slave = section(&g, &only_a, now, 9, Section::CclStep);
+        let mut later = section(&g, &all, now, 9, Section::CclStep);
+        assert_eq!(later["reason"], "master_only");
+        narrow(&mut later, &only_a);
+        assert_eq!(slave, later);
+        assert_eq!(slave["status"], "not_read");
         // every section of a link that read nothing: not_read (the CCL step at a slave: unsupported)
         for s in Section::ALL {
             let v = section(&gen_with(Some("a"), Bank::Confirmed), &all, now, 1, s);

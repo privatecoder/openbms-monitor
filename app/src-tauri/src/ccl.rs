@@ -317,6 +317,9 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     } else {
         crate::bank::board_read(&state, link.gen, MASTER, seen.as_read());
     }
+    if let Some(i) = read.as_ref().ok().and_then(|r| r.info.as_ref()) {
+        crate::profile::session_identity(&state, &link, t, i);
+    }
     state.ai_live.capture(t, Section::CclStep, &read, |r| (Diag::CclStep(r.step), r.info));
     read
 }

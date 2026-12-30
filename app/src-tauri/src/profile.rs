@@ -88,7 +88,7 @@ fn master_read<E>(state: &AppState, link: &Link, read: impl FnOnce() -> Result<(
     let r = state.ai_live.observed(link.gen, 0, read, |cache, t, r| {
         if let Ok((m, g)) = r {
             cache.identity(t, crate::ai_live::master_seen(m), crate::ai_live::ObsSource::MasterProfile, std::time::Instant::now(), crate::ai_live::wall_ms());
-            master_live(cache, t, &of("", Bus::CanSocketBus, Some((*m, *g))));
+            master_live(cache, t, &of("", Bus::CanSocketBus, Some((*m, *g))), true);
         }
     });
     crate::maint::firmware_flush(state, link.gen);
@@ -96,7 +96,9 @@ fn master_read<E>(state: &AppState, link: &Link, read: impl FnOnce() -> Result<(
 }
 
 /// The master's profile and the marker it showed, for the live cache under `t` (CAN socket only: RS485-1/2 has none).
-pub fn master_live(cache: &crate::ai_live::Cache, t: &crate::ai_live::Ticket, p: &Profile) {
+/// `with_marker`: only where this very read asked the master's state (a parameter write reads no marker: the profile's
+/// copy of it is the connect-time one, never newer than a later marker read).
+pub fn master_live(cache: &crate::ai_live::Cache, t: &crate::ai_live::Ticket, p: &Profile, with_marker: bool) {
     use crate::ai_live::{Gates, MarkerFacts, MasterProfile, ObsSource};
     if p.bus != Bus::CanSocketBus {
         return;
@@ -115,8 +117,18 @@ pub fn master_live(cache: &crate::ai_live::Cache, t: &crate::ai_live::Ticket, p:
     };
     let gates = view(0, p).gates.map(|g| Gates { write: g.write, start: g.start, power: g.power });
     cache.master_profile(t, MasterProfile { kind, info, gates, gates_stale: p.gates_stale }, ObsSource::MasterProfile, now, ms);
-    if let Some(s) = p.master.state() {
-        cache.master_marker(t, MarkerFacts { marker: Some(crate::maint::marker_name(s.marker())), slaves: Some(s.effective_slaves), polling: None }, ObsSource::MasterProfile, now, ms);
+    if let Some(s) = p.master.state().filter(|_| with_marker) {
+        cache.master_marker(t, Ok(MarkerFacts { marker: Some(crate::maint::marker_name(s.marker())), slaves: Some(s.effective_slaves), polling: None }), ObsSource::MasterProfile, now, ms);
+    }
+}
+
+/// The pack's own fresh 64/03 read inside a diagnostic session (before its result is kept): handed to the live cache
+/// under the session's ticket, so another build or capability ends what was read under the cached one before the
+/// session's result lands under its own build.
+pub fn session_identity(state: &AppState, link: &Link, t: Option<crate::ai_live::Ticket>, info: &openbms_proto::ExtInfo) {
+    let Some(t) = t else { return };
+    if state.ai_live.identity(&t, crate::ai_live::info_seen(info), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), crate::ai_live::wall_ms()) {
+        crate::maint::firmware_flush(state, link.gen);
     }
 }
 
@@ -284,7 +296,7 @@ pub fn after_master_write(state: &AppState, link: &Link, address: u8, r: Option<
     bank::set_profile(state, link.gen, p.clone());
     // the live cache under the write's ticket: a master changed meanwhile keeps nothing of it
     if let Some(t) = t {
-        master_live(&state.ai_live, &t, &p);
+        master_live(&state.ai_live, &t, &p, false);
     }
     if let Some(app) = state.app.get() {
         let _ = app.emit("firmware-profile", &view(link.gen, &p));
@@ -767,13 +779,21 @@ pub async fn patch_proof_confirm(state: tauri::State<'_, AppState>, installation
     }
     crate::maint::with_store(&state, |s| s.set_patch_proof(&installation, address, &serial, &confirmed_release(), "user", crate::history::now_ms()))
         .map_err(|e| format!("{e:?}"))?;
+    // the access decisions of the address were made without this proof
+    state.ai_live.access_inputs_changed(link.gen, address);
     pack_patch(&state, &link, address, Some(&serial)).ok_or_else(|| "no proof".into())
 }
 
 /// „Beleg zurücknehmen“.
 #[tauri::command]
 pub async fn patch_proof_revoke(state: tauri::State<'_, AppState>, installation: String, address: u8) -> Result<(), String> {
-    crate::maint::with_store(&state, |s| s.clear_patch_proof(&installation, address)).map_err(|e| format!("{e:?}"))
+    crate::maint::with_store(&state, |s| s.clear_patch_proof(&installation, address)).map_err(|e| format!("{e:?}"))?;
+    // a view of the running connection that relied on it no longer holds
+    let link = link_now(&state);
+    if link.installation.as_deref() == Some(installation.as_str()) {
+        state.ai_live.access_inputs_changed(link.gen, address);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1096,6 +1116,26 @@ mod tests {
         after_master_write(&state, &link, 0, None, None);
         let p = bank::profile(&state, link.gen).unwrap();
         assert!(p.gates_stale && view(link.gen, &p).gates_stale);
+    }
+
+    /// A parameter write to the master moves only its gates in the live cache (C1/A1): the profile's marker is the
+    /// connect-time one and never replaces a later marker read.
+    #[test]
+    fn a_master_write_keeps_the_later_marker_reading() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("inst".into()));
+        let link = crate::link_now(&state);
+        bank::begin(&state, link.gen, false, None);
+        state.ai_live.roster(link.gen, &[0]);
+        bank::set_profile(&state, link.gen, profile(patched([1, 5], LISTED), Bus::CanSocketBus));
+        let read = state.ai_live.ticket(link.gen, None, 0).unwrap();
+        let off = crate::ai_live::MarkerFacts { marker: Some("off"), slaves: Some(2), polling: Some("unverified") };
+        state.ai_live.master_marker(&read, Ok(off), crate::ai_live::ObsSource::MarkerRead, std::time::Instant::now(), 0);
+        let write = state.ai_live.ticket(link.gen, None, 0);
+        after_master_write(&state, &link, 0, None, write);
+        let m = state.ai_live.copy().master;
+        assert_eq!((m.marker.as_ref().map(|o| o.source), m.marker.unwrap().value), (Some(crate::ai_live::ObsSource::MarkerRead), Ok(off)));
+        assert!(m.profile.unwrap().value.unwrap().gates_stale, "the gates follow the write");
     }
 
     fn status(event6: u8, switch_state: u8) -> openbms_proto::Status {

@@ -234,6 +234,8 @@ pub(crate) struct SnapshotSession {
     pub identity: PackIdentity,
     pub snapshot: SocSnapshot,
     pub at_ms: i64,
+    /// the same arrival on the monotonic clock (the live cache's age)
+    pub at: std::time::Instant,
     pub policy: Option<Policy>,
     pub limits: Option<Limits>,
     pub detail_at_ms: Option<i64>,
@@ -244,7 +246,7 @@ pub(crate) fn snapshot_session(dev: &mut impl FdIo, address: u8, detail: bool) -
     let policy_bit = info.cap(CAP_FULL_DETECT);
     let snapshot = dev.snapshot(address, policy_bit).map_err(|e| read_error(dev.channel(), e))?;
     // the sample's time is its own arrival, not after the optional reads below
-    let at_ms = now_ms();
+    let (at_ms, at) = (now_ms(), std::time::Instant::now());
     let (policy, limits, detail_at_ms) = if detail {
         // a pack without bit 6 has no setting: never one of another pack or build
         let policy = if policy_bit { dev.policy_read(address).ok() } else { None };
@@ -253,7 +255,7 @@ pub(crate) fn snapshot_session(dev: &mut impl FdIo, address: u8, detail: bool) -
     } else {
         (None, None, None)
     };
-    Ok(SnapshotSession { identity: PackIdentity::of(&info), snapshot, at_ms, policy, limits, detail_at_ms })
+    Ok(SnapshotSession { identity: PackIdentity::of(&info), snapshot, at_ms, at, policy, limits, detail_at_ms })
 }
 
 /// The read's session: fresh 64/03 (bit 6), the pack's String 2, 64/0A, a fresh 0x47 (limits and Group0).
@@ -475,7 +477,10 @@ fn snapshot_command(state: &AppState, address: u8, detail: bool, gen: u64) -> Re
     let s = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { snapshot_session(&mut Ascii { c }, address, detail) } else { snapshot_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, detail) })
     })?;
-    state.ai_live.capture(t, Section::SocSnapshot, &s, snapshot_diag);
+    if let Ok(s) = &s {
+        crate::profile::session_identity(state, &link, t, &s.identity.info);
+    }
+    state.ai_live.capture_at(t, Section::SocSnapshot, &s, snapshot_diag);
     let s = s?;
     Ok(SnapshotRead { address, gen: link.gen, at_ms: s.at_ms, identity: s.identity, snapshot: s.snapshot, policy: s.policy, limits: s.limits, detail_at_ms: s.detail_at_ms })
 }
@@ -502,14 +507,18 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     } else {
         crate::bank::board_read(state, link.gen, address, seen.as_read());
     }
+    if let Ok(r) = &read {
+        crate::profile::session_identity(state, &link, t, &r.identity.info);
+    }
     state.ai_live.capture(t, Section::FullDetection, &read, read_diag);
     read
 }
 
-/// What the live cache keeps of a snapshot session: the snapshot, with its detail only where the session asked it.
-fn snapshot_diag(s: &SnapshotSession) -> (Diag, Option<ExtInfo>) {
+/// What the live cache keeps of a snapshot session: the snapshot at its own arrival, with its detail (and the detail's
+/// own time) only where the session asked it.
+fn snapshot_diag(s: &SnapshotSession) -> (Diag, Option<ExtInfo>, Option<(std::time::Instant, i64)>) {
     let detail = s.detail_at_ms.map(|at_ms| openbms_read::diag::Detail { policy: s.policy, limits: s.limits, at_ms });
-    (Diag::SocSnapshot(openbms_read::diag::Snapshot { snapshot: s.snapshot, detail }), Some(s.identity.info))
+    (Diag::SocSnapshot(openbms_read::diag::Snapshot { snapshot: s.snapshot, detail }), Some(s.identity.info), Some((s.at, s.at_ms)))
 }
 
 /// What the live cache keeps of a read: the setting, limits, Group0 and violations; never the String 2.
@@ -958,11 +967,11 @@ mod tests {
         // the snapshot with detail, then a lighter one whose evaluated mode contradicts the detail's setting
         let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0102371E02"))]);
         let t = c.ticket(gen, None, 1);
-        c.capture(t, Section::SocSnapshot, &snapshot_session(&mut d, 1, true), snapshot_diag);
+        c.capture_at(t, Section::SocSnapshot, &snapshot_session(&mut d, 1, true), snapshot_diag);
         let v = get(Section::SocSnapshot);
         assert_eq!((v["status"].as_str(), v["detail_t_ms"].is_i64()), (Some("ok"), true));
         let t = c.ticket(gen, None, 1);
-        c.capture(t, Section::SocSnapshot, &snapshot_session(&mut d, 1, false), snapshot_diag);
+        c.capture_at(t, Section::SocSnapshot, &snapshot_session(&mut d, 1, false), snapshot_diag);
         let v = get(Section::SocSnapshot);
         assert_eq!(v["values"]["detail"]["setting"]["mode"], "active", "the detail kept");
         assert_eq!((v["status"].as_str(), v["stale_reason"].as_str()), (Some("stale"), Some("newer_snapshot")), "the reference snapshot's mode is OEM");
@@ -976,6 +985,39 @@ mod tests {
         let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0101371E01"))]);
         c.capture(old, Section::FullDetection, &read_session(&mut d, 1, gen), read_diag);
         assert!(c.copy().meta.is_empty());
+    }
+
+    /// The session's own 64/03 reaches the cache before its result (C2), and the snapshot keeps its own arrival time,
+    /// apart from the detail read after it (C13): a lighter snapshot under another build never carries the detail of
+    /// the build before.
+    #[test]
+    fn a_snapshot_under_another_build_drops_the_detail_of_the_first() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let link = crate::link_now(&state);
+        let c = &state.ai_live;
+        c.roster(link.gen, &[1]);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let get = || openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, Section::SocSnapshot);
+        let session = |d: &mut Script, detail: bool| {
+            let t = c.ticket(link.gen, None, 1);
+            let s = snapshot_session(d, 1, detail);
+            if let Ok(s) = &s {
+                crate::profile::session_identity(&state, &link, t, &s.identity.info);
+            }
+            c.capture_at(t, Section::SocSnapshot, &s, snapshot_diag);
+            s
+        };
+        let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0102371E02"))]);
+        let s = session(&mut d, true).unwrap();
+        let v = get();
+        assert_eq!((v["release"].as_str(), v["t_ms"].as_i64(), v["detail_t_ms"].as_i64()), (Some("EMU1101-EXT Full 1.6.8"), Some(s.at_ms), s.detail_at_ms));
+        assert_eq!(c.copy().meta[&1].firmware.ext.as_ref().map(|o| o.source), Some(crate::ai_live::ObsSource::PackProbe), "the session's identity");
+        // the same address now answers as Light 1.5.7, without an explicit probe in between
+        d.infos.insert(1, info(LIGHT_157));
+        session(&mut d, false).unwrap();
+        let v = get();
+        assert_eq!((v["release"].as_str(), v["values"]["detail"].is_null(), v["status"].as_str()), (Some("EMU1101-EXT Light 1.5.7"), true, Some("ok")));
     }
 
     #[test]

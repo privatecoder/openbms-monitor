@@ -422,20 +422,7 @@ impl Feeder {
                 Some((v, t)) => (entry.ccl, entry.ccl_at) = (Some(v), Some(t)),
                 None => (entry.ccl, entry.ccl_at) = (None, None),
             }
-            // the master's step for the live cache: a newer reading, or its withdrawal; a repeat keeps its first receipt
-            if p.address == 0 {
-                match (entry.ccl.zip(entry.ccl_at), self.ccl_t) {
-                    (Some((v, t)), last) if last.is_none_or(|l| t > l) => {
-                        self.ccl_t = Some(t);
-                        out.push(Effect::Ccl(Some((v, t))));
-                    }
-                    (None, Some(_)) => {
-                        self.ccl_t = None;
-                        out.push(Effect::Ccl(None));
-                    }
-                    _ => {}
-                }
-            }
+            let ccl_now = entry.ccl.zip(entry.ccl_at);
             if let Some(part) = &p.params {
                 self.params(p.address, part);
             }
@@ -449,8 +436,28 @@ impl Feeder {
             };
             let device = p.device.as_ref().and_then(|d| d.value.as_ref().ok().map(|v| (crate::ai_live::device_of(v), d.t))).filter(|d| newer(d.1, &mut last.0));
             let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::info_seen(i), d.t))).filter(|i| newer(i.1, &mut last.1));
+            let new_identity = identity.is_some();
             if device.is_some() || identity.is_some() {
                 out.push(Effect::Firmware { address: p.address, device, identity });
+            }
+            // the master's step for the live cache, after the message's identity (another build ends the step read under
+            // the old one, so this message's step is handed on again): a newer reading, or its withdrawal; a repeat keeps
+            // its first receipt
+            if p.address == 0 {
+                if new_identity {
+                    self.ccl_t = None;
+                }
+                match (ccl_now, self.ccl_t) {
+                    (Some((v, t)), last) if last.is_none_or(|l| t > l) => {
+                        self.ccl_t = Some(t);
+                        out.push(Effect::Ccl(Some((v, t))));
+                    }
+                    (None, Some(_)) => {
+                        self.ccl_t = None;
+                        out.push(Effect::Ccl(None));
+                    }
+                    _ => {}
+                }
             }
         }
         if !self.master_sent {
@@ -652,6 +659,8 @@ pub(crate) fn take_over(state: &AppState, installation: Option<&str>) -> u64 {
     new_link(state, installation.map(str::to_owned));
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
+    // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
+    state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
     if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
         h.connected_on(id, "mqtt", gen);
@@ -769,6 +778,8 @@ fn new_boot(state: &AppState, installation: Option<&str>) -> u64 {
     new_link(state, installation.map(str::to_owned));
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
+    // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
+    state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
     if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
         h.connected_on(id, "mqtt", gen);
@@ -1102,6 +1113,37 @@ mod tests {
         assert_eq!(ccl(&e), vec![None]);
         let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(Value::Null)), 0, 3);
         assert!(ccl(&e).is_empty());
+    }
+
+    /// A message with a new identity and the master's step hands the identity on first, then the step again (C6): the
+    /// identity ends the step read under the old build, and the step of this message lands after it.
+    #[test]
+    fn a_new_identity_comes_before_the_step_of_the_same_message() {
+        let mut f = Feeder::new("seplos");
+        let with = |it: i64, caps: u16| json!([{"addr": 0, "maint": {"t": it, "hex": ext_identity(caps)}, "ccl": {"t": 5_000, "hex": "010a010114"}}]);
+        let kinds = |e: &[Effect]| e.iter().filter_map(|x| match x { Effect::Firmware { .. } => Some("fw"), Effect::Ccl(_) => Some("ccl"), _ => None }).collect::<Vec<_>>();
+        assert_eq!(kinds(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(1, 0x001F)), 0, 0)), ["fw", "ccl"]);
+        assert!(kinds(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(1, 0x001F)), 0, 1)).is_empty(), "a repeat");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(2, 0x003F)), 0, 2);
+        assert_eq!(kinds(&e), ["fw", "ccl"], "the same step again, after the new identity");
+        // in the cache, in that order: the step survives the identity of its own message
+        let c = crate::ai_live::Cache::default();
+        c.begin(1, Some("a".into()), None);
+        c.roster(1, &[0]);
+        for x in &e {
+            match x {
+                Effect::Firmware { identity: Some((seen, t)), .. } => {
+                    let tk = c.ticket(1, None, 0).unwrap();
+                    c.identity(&tk, *seen, crate::ai_live::ObsSource::Feed, std::time::Instant::now(), *t);
+                }
+                Effect::Ccl(Some((s, _))) => {
+                    let tk = c.ticket(1, None, 0).unwrap();
+                    assert!(c.diag(crate::ai_live::Section::CclStep, crate::ai_live::obs(tk, Ok(crate::ai_live::Diag::CclStep(*s)), None, None, crate::ai_live::ObsSource::Feed)));
+                }
+                _ => {}
+            }
+        }
+        assert!(c.copy().meta[&0].diag.contains_key(&crate::ai_live::Section::CclStep));
     }
 
     #[test]
