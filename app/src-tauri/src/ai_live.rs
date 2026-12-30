@@ -161,7 +161,14 @@ impl Cache {
     /// (applied only while the ticket is still accepted). The exchange is the producer's own: nothing is asked for the
     /// cache.
     pub fn observed<R>(&self, link: u64, address: u8, exchange: impl FnOnce() -> R, observe: impl FnOnce(&Self, &Ticket, &R)) -> R {
-        let t = self.ticket(link, None, address);
+        self.observed_in(link, address, None, exchange, observe)
+    }
+
+    /// A nested probe shares the current command's order so its identity fence admits that command's own
+    /// result. After serial discovery the probe needs a new revision. Never promote the earlier data ticket.
+    pub fn observed_in<R>(&self, link: u64, address: u8, parent: Option<Ticket>, exchange: impl FnOnce() -> R, observe: impl FnOnce(&Self, &Ticket, &R)) -> R {
+        let t = parent.filter(|t| t.link == link && t.address == address && self.gen.read().is_ok_and(|g| g.accepts(t)))
+            .or_else(|| self.ticket(link, None, address));
         let r = exchange();
         if let Some(t) = t {
             observe(self, &t, &r);
@@ -214,6 +221,9 @@ impl Cache {
                 let gone: Vec<Section> = m.diag.iter().filter(|(s, d)| drop(s, d)).map(|(s, _)| *s).collect();
                 for s in gone {
                     m.diag.remove(&s);
+                }
+                if let Some(view) = m.diag.get_mut(&Section::Access) {
+                    check_access_identity(view, &seen);
                 }
                 let changed = before.is_some_and(|b| b != seen);
                 if changed {
@@ -281,11 +291,8 @@ impl Cache {
                     }
                 }
             }
-            // decisions made from another identity than the one observed for the address are not current
-            if let (Ok(Diag::Access(a)), Some((s, _))) = (&d.obs.value, ext) {
-                if !facts_match(&a.facts, &s) {
-                    d.add_stale(openbms_read::diag::stale::INPUTS_CHANGED);
-                }
+            if let Some((s, _)) = ext {
+                check_access_identity(&mut d, &s);
             }
             m.diag.insert(section, d);
             applied = true;
@@ -781,6 +788,15 @@ fn mark_stale(m: &mut PackMeta, section: Section, why: &'static str, seq: u64) {
         d.add_stale(why);
     }
     fence(m, Some(section), seq);
+}
+
+/// The first identity and a view based on stored proof can arrive in either order. Never attribute a
+/// contradictory view to the build that disproved it.
+fn check_access_identity(d: &mut DiagObs, seen: &ExtSeen) {
+    if matches!(&d.obs.value, Ok(Diag::Access(a)) if !facts_match(&a.facts, seen)) {
+        d.build = None;
+        d.add_stale(openbms_read::diag::stale::INPUTS_CHANGED);
+    }
 }
 
 /// Whether access facts were made from the identity the cache observed: the same patch, and the same image flags and
@@ -2095,6 +2111,58 @@ mod tests {
         obs(t, Ok(Diag::Access(a)), None, None, ObsSource::Read)
     }
 
+    #[test]
+    fn r3_access_and_first_identity_in_either_order() {
+        for first in [false, true] {
+            let c = Cache::default();
+            linked(&c, &[1]);
+            let identify = || {
+                let t = c.ticket(1, None, 1).unwrap();
+                c.identity(&t, ExtSeen::Proven(openbms_proto::ExtInfo::parse(&LIGHT_157).unwrap()), ObsSource::PackProbe, Instant::now(), 0);
+            };
+            if first {
+                identify();
+            }
+            let mut view = view_obs(c.ticket(1, None, 1).unwrap());
+            if let Ok(Diag::Access(a)) = &mut view.obs.value {
+                a.proof = "stored";
+                a.facts.flags = None;
+                a.facts.caps = None;
+                a.decisions = openbms_proto::access::view(&a.facts);
+            }
+            assert!(c.diag(Section::Access, view));
+            if !first {
+                identify();
+            }
+            assert_eq!(status_of(&c, 1, Section::Access), "stale");
+            assert!(c.copy().meta[&1].diag[&Section::Access].build.is_none());
+        }
+    }
+
+    #[test]
+    fn r3_groups_survive_their_own_identity_retry_only() {
+        for nested in [true, false] {
+            let c = Cache::default();
+            linked(&c, &[1]);
+            c.board_changed(1, 1, true, Some(7));
+            c.bound(1, 1, 7);
+            let old = c.ticket(1, None, 1).unwrap();
+            c.identity(&old, ExtSeen::Undecided, ObsSource::PackProbe, Instant::now(), 0);
+            let read = c.ticket(1, None, 1).unwrap();
+            c.observed_in(1, 1, nested.then_some(read), proven, |cache, t, seen| {
+                cache.identity(t, *seen, ObsSource::PackProbe, Instant::now(), 1);
+            });
+            c.groups(&read, 0x40, Some(0), ObsSource::Read);
+            let g = c.copy();
+            let groups = g.meta[&1].groups.as_ref();
+            assert_eq!(groups.is_some(), nested);
+            if let Some(o) = groups {
+                assert_eq!(o.ticket, read);
+                assert_eq!(o.value.unwrap().build, proven().info().copied());
+            }
+        }
+    }
+
     /// Round 2, C2: access decisions computed from another identity than the one the cache observed for the address
     /// are never shown as current.
     #[test]
@@ -2233,7 +2301,8 @@ mod tests {
         let probe = c.ticket(1, None, 1).unwrap();
         c.identity(&probe, ExtSeen::Proven(openbms_proto::ExtInfo::parse(&LIGHT_157).unwrap()), ObsSource::PackProbe, Instant::now(), 0);
         let full = openbms_proto::ExtInfo::parse(&FULL_168).unwrap();
-        assert!(!c.diag(Section::Memory, obs(session, Err(FailKind::Silent), Some(full), None, ObsSource::Read)) || status_of(&c, 1, Section::Memory) == "read_failed");
+        assert!(!c.diag(Section::Memory, obs(session, Err(FailKind::Silent), Some(full), None, ObsSource::Read)));
+        assert_eq!(status_of(&c, 1, Section::Memory), "not_read");
         let mut d = obs(session, Ok(Diag::CclStep(openbms_proto::CclStep { down: 1, up: 1, min: 1, max: 20 })), Some(full), None, ObsSource::Read);
         d.obs.ticket.address = 1;
         assert!(!c.diag(Section::CclStep, d), "read under Full, the pack says Light");

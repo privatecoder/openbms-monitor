@@ -17,7 +17,7 @@ use crate::ai_live::{Diag, Section};
 use crate::bms_memory::{on_bus, uart1_error, uart1_refusal};
 use openbms_read::diag::reason;
 use crate::control::PackAction;
-use crate::uart1_id::{identity, Conn, Dev, Expected, Facts, Session};
+use crate::uart1_id::{identity, Conn, Dev, Expected, Facts, IdSpy, Session};
 use crate::{with_link, AppState, Link};
 use openbms_proto::access::{self, Action, Channel, Reason, State};
 use openbms_proto::full_detect::{self, Limits, Mode, Policy, Setting, Violation};
@@ -62,19 +62,6 @@ impl FdIo for Conn<'_> {
     }
     fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
         self.params(address)
-    }
-}
-
-/// A session's exchanges with the 64/03 it decoded kept (`info`), so the identity reaches the live cache also when the
-/// session refuses afterwards (no capability) or a later read fails.
-pub(crate) struct IdSpy<'d, D> {
-    pub dev: &'d mut D,
-    pub info: Option<ExtInfo>,
-}
-
-impl<'d, D> IdSpy<'d, D> {
-    pub fn new(dev: &'d mut D) -> Self {
-        IdSpy { dev, info: None }
     }
 }
 
@@ -464,7 +451,8 @@ fn expected_board(state: &AppState, inst: &str, address: u8, expected: &str) -> 
 }
 
 /// One write of the setting at `address` over `channel` (`on_bus`); the caller holds that pack's reservation.
-pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, address: u8, s: &Setting, expected: &str, build_id: &str) -> Result<Policy, String> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, address: u8, s: &Setting, expected: &str, build_id: &str, decoded: &mut Option<ExtInfo>) -> Result<Policy, String> {
     let inst = link.installation.as_deref().ok_or("view only: writing to a pack needs a connection with an installation")?;
     if channel == Channel::Uart0 {
         let stored = expected_board(state, inst, address, expected)?;
@@ -474,7 +462,9 @@ pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, address: u8, 
             return Err(uart1_refusal("unchecked"));
         }
         return crate::bank::observe_write(state, link, address, |seen| {
-            with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(write_session_uart0_seen(&mut Ascii { c }, address, &stored, build_id, s, seen)))?
+            with_link(&state.conn, &state.flashing, &state.link, link, |c| {
+                Ok(IdSpy::record(&mut Ascii { c }, decoded, |d| write_session_uart0_seen(d, address, &stored, build_id, s, seen)))
+            })?
         });
     }
     // what this connection proved for exactly this pack (the master's profile, a slave's own 64/03): a known lack of the
@@ -486,7 +476,9 @@ pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, address: u8, 
     }
     let stored = expected_board(state, inst, address, expected)?;
     let (inst, facts) = crate::uart1_id::prepare(state, link, address, Expected::Board(&stored))?;
-    let session = crate::uart1_id::run_session(state, link, address, |c| write_session(&mut Conn { c, bus: Bus::CanSocketBus }, &inst, address, &stored, build_id, &facts, s))?;
+    let session = crate::uart1_id::run_session(state, link, address, |c| {
+        IdSpy::record(&mut Conn { c, bus: Bus::CanSocketBus }, decoded, |d| write_session(d, &inst, address, &stored, build_id, &facts, s))
+    })?;
     session.result.unwrap_or_else(|| Err("no result".into()))
 }
 
@@ -519,17 +511,9 @@ fn snapshot_command(state: &AppState, address: u8, detail: bool, gen: u64) -> Re
     let mut decoded = None;
     let s = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 {
-            let mut a = Ascii { c };
-            let mut spy = IdSpy::new(&mut a);
-            let r = snapshot_session(&mut spy, address, detail);
-            decoded = spy.info;
-            r
+            IdSpy::record(&mut Ascii { c }, &mut decoded, |d| snapshot_session(d, address, detail))
         } else {
-            let mut a = Conn { c, bus: Bus::CanSocketBus };
-            let mut spy = IdSpy::new(&mut a);
-            let r = snapshot_session(&mut spy, address, detail);
-            decoded = spy.info;
-            r
+            IdSpy::record(&mut Conn { c, bus: Bus::CanSocketBus }, &mut decoded, |d| snapshot_session(d, address, detail))
         })
     })?;
     if let Some(i) = decoded {
@@ -556,17 +540,9 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     let mut decoded = None;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 {
-            let mut a = Ascii { c };
-            let mut spy = IdSpy::new(&mut a);
-            let r = read_session_seen(&mut spy, address, link.gen, &mut seen);
-            decoded = spy.info;
-            r
+            IdSpy::record(&mut Ascii { c }, &mut decoded, |d| read_session_seen(d, address, link.gen, &mut seen))
         } else {
-            let mut a = Conn { c, bus: Bus::CanSocketBus };
-            let mut spy = IdSpy::new(&mut a);
-            let r = read_session_seen(&mut spy, address, link.gen, &mut seen);
-            decoded = spy.info;
-            r
+            IdSpy::record(&mut Conn { c, bus: Bus::CanSocketBus }, &mut decoded, |d| read_session_seen(d, address, link.gen, &mut seen))
         })
     });
     let read = read?;
@@ -618,7 +594,7 @@ fn write_command(state: &AppState, installation: Option<&str>, address: u8, sett
     }
     let channel = on_bus(Action::WriteFullDetect, bus)?;
     let t = state.ai_live.ticket(link.gen, None, address);
-    let r = run(state, &link, channel, address, &s, expected, build_id);
+    let r = crate::profile::with_session_identity(state, &link, t, |decoded| run(state, &link, channel, address, &s, expected, build_id, decoded));
     written(state, t, if channel == Channel::Uart0 { "uart0" } else { "uart1" }, &r);
     let policy = r?;
     Ok(FdSaved { address, gen: link.gen, policy, serial: expected.to_string() })
@@ -1089,6 +1065,28 @@ mod tests {
         assert_eq!((v["release"].as_str(), v["values"]["detail"].is_null(), v["status"].as_str()), (Some("EMU1101-EXT Light 1.5.7"), true, Some("ok")));
     }
 
+    #[test]
+    fn r3_refused_write_invalidates_the_previous_build() {
+        let state = AppState::default();
+        crate::new_link(&state, None);
+        let link = crate::link_now(&state);
+        let c = &state.ai_live;
+        c.roster(link.gen, &[1]);
+        let old = c.ticket(link.gen, None, 1);
+        crate::profile::session_identity(&state, &link, old, &info(FULL_168));
+        written(&state, old, "uart0", &Ok(pol("0100000000")));
+        let mut dev = uart0(Ok(pol("0100000000")), vec![]);
+        dev.infos.insert(1, info(LIGHT_157));
+        let t = c.ticket(link.gen, None, 1);
+        let result = crate::profile::with_session_identity(&state, &link, t, |decoded| {
+            IdSpy::record(&mut dev, decoded, |d| write_session_uart0(d, 1, "SYN-1", BUILD_168, &Setting::OEM))
+        });
+        assert!(result.is_err());
+        written(&state, t, "uart0", &result);
+        assert!(!c.copy().meta[&1].diag.contains_key(&Section::FullDetection));
+        assert_eq!(dev.sent, ["64/03@1"]);
+    }
+
     /// Round 2, C2: the 64/03 a session decoded reaches the cache also when the session then refuses (no capability) or
     /// fails (no snapshot): the sections read under the build before go.
     #[test]
@@ -1237,7 +1235,7 @@ mod tests {
         assert_eq!(r.unwrap_err(), crate::LINK_CHANGED);
         // „Nur ansehen“ writes nothing
         let view = Link { installation: None, ..crate::link_now(&state) };
-        assert!(run(&state, &view, Channel::Uart1, 1, &Setting::OEM, "SYN-1", BUILD_168).unwrap_err().contains("view only"));
+        assert!(run(&state, &view, Channel::Uart1, 1, &Setting::OEM, "SYN-1", BUILD_168, &mut None).unwrap_err().contains("view only"));
     }
 
     #[test]

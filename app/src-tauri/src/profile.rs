@@ -84,8 +84,8 @@ pub fn detect(conn: &mut Connection) -> (Master, Option<u8>) {
 
 /// A read of the master's profile on `link` (`detect`), with the live cache's ticket taken before it: the identity it
 /// found is kept for address 0 unless the master's board changed meanwhile.
-fn master_read<E>(state: &AppState, link: &Link, read: impl FnOnce() -> Result<(Master, Option<u8>), E>) -> Result<(Master, Option<u8>), E> {
-    let r = state.ai_live.observed(link.gen, 0, read, |cache, t, r| {
+fn master_read<E>(state: &AppState, link: &Link, parent: Option<crate::ai_live::Ticket>, read: impl FnOnce() -> Result<(Master, Option<u8>), E>) -> Result<(Master, Option<u8>), E> {
+    let r = state.ai_live.observed_in(link.gen, 0, parent, read, |cache, t, r| {
         if let Ok((m, g)) = r {
             cache.identity(t, crate::ai_live::master_seen(m), crate::ai_live::ObsSource::MasterProfile, std::time::Instant::now(), crate::ai_live::wall_ms());
             master_live(cache, t, &of("", Bus::CanSocketBus, Some((*m, *g))), true);
@@ -130,6 +130,16 @@ pub fn session_identity(state: &AppState, link: &Link, t: Option<crate::ai_live:
     if state.ai_live.identity(&t, crate::ai_live::info_seen(info), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), crate::ai_live::wall_ms()) {
         crate::maint::firmware_flush(state, link.gen);
     }
+}
+
+/// Publish a diagnostic session's identity before the caller applies its outcome, including a refusal.
+pub(crate) fn with_session_identity<R>(state: &AppState, link: &Link, t: Option<crate::ai_live::Ticket>, session: impl FnOnce(&mut Option<openbms_proto::ExtInfo>) -> R) -> R {
+    let mut decoded = None;
+    let r = session(&mut decoded);
+    if let Some(i) = decoded {
+        session_identity(state, link, t, &i);
+    }
+    r
 }
 
 /// Group0 and Group7 a parameter write leaves, as far as its result shows them (the same rule as `group0_after`, from
@@ -259,7 +269,7 @@ pub async fn firmware_profile_check(state: tauri::State<'_, AppState>, gen: u64)
         return Ok(view(gen, &old));
     }
     let _op = crate::control::reserve_bus_wait(&state).ok_or("the port is busy")?;
-    let read = master_read(&state, &link, || with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(detect(c))))?;
+    let read = master_read(&state, &link, None, || with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(detect(c))))?;
     let p = of(&old.endpoint, old.bus, Some(read));
     bank::set_profile(&state, gen, p.clone());
     let v = view(gen, &p);
@@ -534,13 +544,17 @@ pub fn probe_view(gen: u64, address: u8, f: &PackFinding) -> PackProbeView {
 /// lock with the generation check; the finding is kept for this connection and the UI is told. A link failure is an error;
 /// silence is a finding („undecided“), never a lost pack or original firmware.
 pub fn probe_pack_on(state: &AppState, link: &Link, address: u8) -> Result<PackFinding, String> {
+    probe_in(state, link, address, None)
+}
+
+fn probe_in(state: &AppState, link: &Link, address: u8, parent: Option<crate::ai_live::Ticket>) -> Result<PackFinding, String> {
     let exchange = || {
         with_link(&state.conn, &state.flashing, &state.link, link, |c| {
             dialog::probe_pack(c, &SystemClock::new(), address, identity_budget(c)).map_err(|e| openbms_transport::Error::Io(std::io::Error::other(e.to_string())))
         })
     };
     // the live cache's ticket before the exchange: a board replaced meanwhile does not get this answer
-    let answer = state.ai_live.observed(link.gen, address, exchange, |cache, t, r| {
+    let answer = state.ai_live.observed_in(link.gen, address, parent, exchange, |cache, t, r| {
         if let Ok(a) = r {
             cache.identity(t, crate::ai_live::seen_of(&PackFinding::of(*a)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), crate::ai_live::wall_ms());
         }
@@ -571,16 +585,20 @@ pub fn ask_again(address: u8, bus: Bus, master_unknown: bool, live: Option<&Pack
 /// `ask_again` on `link`, run by a parameter read under the pack's reservation: a silent 64/03 (a network gateway, the
 /// bank's own traffic) does not leave the column unproven for the whole connection. Errors say nothing (still unproven).
 pub fn reask_identity(state: &AppState, link: &Link, address: u8) {
+    reask_in(state, link, address, None);
+}
+
+pub(crate) fn reask_in(state: &AppState, link: &Link, address: u8, parent: Option<crate::ai_live::Ticket>) {
     let Some(p) = bank::profile(state, link.gen) else { return };
     let live = bank::live(state, link.gen, address);
     if !ask_again(address, p.bus, matches!(p.master, Master::Unknown), live.as_ref()) {
         return;
     }
     if address != 0 || p.bus == Bus::PackBus {
-        let _ = probe_pack_on(state, link, address);
+        let _ = probe_in(state, link, address, parent);
         return;
     }
-    let Ok(read) = master_read(state, link, || with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(detect(c)))) else { return };
+    let Ok(read) = master_read(state, link, parent, || with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(detect(c)))) else { return };
     let fresh = of(&p.endpoint, p.bus, Some(read));
     if bank::profile(state, link.gen).is_some_and(|now| now.at == p.at) {
         bank::set_profile(state, link.gen, fresh.clone());

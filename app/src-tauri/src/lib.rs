@@ -873,8 +873,8 @@ fn read_parameters(state: &AppState, address: u8) -> Result<uart1_id::ParamRead,
     // the live cache's ticket before the read: its Group0/Group7 belong to the board at the address then
     let t = state.ai_live.ticket(link.gen, None, address);
     let r = match channel {
-        openbms_proto::access::Channel::Uart1 => uart1_id::read(state, &link, bus, address),
-        _ => read_parameters_ascii(state, &link, address),
+        openbms_proto::access::Channel::Uart1 => uart1_id::read(state, &link, bus, address, t),
+        _ => read_parameters_ascii(state, &link, address, t),
     };
     if let (Some(t), Ok(p)) = (t, &r) {
         state.ai_live.groups(&t, p.parameters.function_switches[0], Some(p.parameters.function_switches[7]), ai_live::ObsSource::Read);
@@ -882,7 +882,7 @@ fn read_parameters(state: &AppState, address: u8) -> Result<uart1_id::ParamRead,
     r
 }
 
-fn read_parameters_ascii(state: &AppState, before: &Link, address: u8) -> Result<uart1_id::ParamRead, String> {
+fn read_parameters_ascii(state: &AppState, before: &Link, address: u8, t: Option<ai_live::Ticket>) -> Result<uart1_id::ParamRead, String> {
     // the board first (one 0xA4): the values always go to the UI, a snapshot only for a known board or one without a
     // serial; „Nur ansehen“ stores nothing anyway
     let checked = if before.installation.is_some() { bank::check(state, before, address) } else { Err(String::new()) };
@@ -891,7 +891,7 @@ fn read_parameters_ascii(state: &AppState, before: &Link, address: u8) -> Result
     let serial = checked.as_ref().ok().and_then(|(_, read)| maint_store::real(read).map(String::from));
     // the pack's own 64/03 at its address (asked again where this connection has no finding yet), so EMU1101-EXT is
     // proven on RS485-1/2 for this very read, the master too
-    profile::reask_identity(state, before, address);
+    profile::reask_in(state, before, address, t);
     let patch = profile::pack_patch(state, before, address, serial.as_deref());
     if bank::snapshot_allowed(&checked) {
         let id = bms_memory::snapshot_seen(state, before, address, history::SnapshotKind::Read, &p.block, serial.as_deref());

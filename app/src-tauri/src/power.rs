@@ -26,7 +26,7 @@ pub(crate) trait PowerDev: Dev {
     /// returns when the restart was sent (no answer expected)
     fn restart(&mut self, address: u8) -> openbms_transport::Result<Instant>;
     fn clock(&mut self, address: u8) -> openbms_transport::Result<BmsTime>;
-    fn set_clock(&mut self, address: u8, time: BmsTime) -> openbms_transport::Result<()>;
+    fn set_clock(&mut self, address: u8, time: BmsTime) -> Result<(), openbms_transport::SwitchFailure>;
     /// one command answered with an empty RTN 00 (`Act::frame`)
     fn frame(&mut self, address: u8, act: Act) -> openbms_transport::Result<()>;
 }
@@ -41,8 +41,8 @@ impl PowerDev for Conn<'_> {
     fn clock(&mut self, address: u8) -> openbms_transport::Result<BmsTime> {
         self.c.clock(address)
     }
-    fn set_clock(&mut self, address: u8, time: BmsTime) -> openbms_transport::Result<()> {
-        self.c.set_clock(address, time)
+    fn set_clock(&mut self, address: u8, time: BmsTime) -> Result<(), openbms_transport::SwitchFailure> {
+        self.c.set_clock_phased(address, time)
     }
     fn frame(&mut self, address: u8, act: Act) -> openbms_transport::Result<()> {
         act.frame(self.c, address)
@@ -236,9 +236,9 @@ fn command(dev: &mut impl PowerDev, address: u8, fw: &access::Facts, act: Act) -
         Act::SetClock(time) => {
             // the error says whether the set frame may have taken effect (`sent`): its answer lost or broken, or any
             // read-back failure after it was taken; a refusal of the frame took nothing
-            dev.set_clock(address, time).map_err(|e| {
-                let open = matches!(e, openbms_transport::Error::Timeout(_) | openbms_transport::Error::Incomplete) || matches!(&e, openbms_transport::Error::Proto(p) if !matches!(p, openbms_proto::Error::Rtn(_)));
-                let text = power_error(e);
+            dev.set_clock(address, time).map_err(|failure| {
+                let open = failure.unclear();
+                let text = power_error(failure.error);
                 if open { sent(text) } else { text }
             })?;
             dev.clock(address).map(Done::Clock).map_err(|e| sent(power_error(e)))
@@ -327,9 +327,11 @@ mod tests {
             self.sent.push("clock");
             self.read_back.take().expect("one read-back")
         }
-        fn set_clock(&mut self, _address: u8, _time: BmsTime) -> openbms_transport::Result<()> {
+        fn set_clock(&mut self, address: u8, time: BmsTime) -> Result<(), openbms_transport::SwitchFailure> {
+            use openbms_transport::SwitchFailure;
+            openbms_proto::memory::set_clock_request(address, time).map_err(|e| SwitchFailure { sent: false, error: e.into() })?;
             self.sent.push("set_clock");
-            self.answer.take().expect("one command")
+            self.answer.take().expect("one command").map_err(|error| SwitchFailure { sent: true, error })
         }
         fn frame(&mut self, _address: u8, _act: Act) -> openbms_transport::Result<()> {
             self.sent.push("frame");
@@ -465,6 +467,23 @@ mod tests {
         d.bank.strings2.insert(4, Some(raw("SYN-1")));
         let s = session(&mut d, "A", 1, "SYN-1", &facts(vec![board(1, "SYN-1", Some(true)), board(4, "SYN-1", Some(true))]), &fw(), Act::Restart);
         check(&mut d, s, "duplicate");
+    }
+
+    #[test]
+    fn r3_clock_local_calendar_error_was_never_sent() {
+        let mut d = script(0xF7, Ok(()));
+        let e = run(&mut d, Act::SetClock(BmsTime { month: 13, ..TIME })).result.unwrap().unwrap_err();
+        assert!(!crate::bms_memory::power_set_open(&e));
+        assert!(d.sent.is_empty());
+    }
+
+    #[test]
+    fn r3_clock_lost_acknowledgement_is_open() {
+        for failure in [E::Closed, E::Io(std::io::ErrorKind::BrokenPipe.into())] {
+            let mut d = script(0xF7, Err(failure));
+            let e = run(&mut d, Act::SetClock(TIME)).result.unwrap().unwrap_err();
+            assert!(crate::bms_memory::power_set_open(&e));
+        }
     }
 
     /// Round 2, C10: a clock set that went out stays open whatever its read-back says (RTN 05, a broken answer, a lost

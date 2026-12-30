@@ -187,7 +187,7 @@ fn header_of(request: &[u8]) -> Option<(u8, u8)> {
     Some((hex(&request[1..3])?, hex(&request[5..7])?))
 }
 
-/// A failed write sent at most once (ein/aus `Connection::on_off_phased`, the CCL step `set_ccl_step`): `sent` whether
+/// A failed write sent at most once (switch, clock or EXT setting). `sent` tells whether
 /// the request had left completely before `error`.
 #[derive(Debug)]
 pub struct SwitchFailure {
@@ -589,8 +589,13 @@ impl Connection {
 
     /// Set the BMS clock (0x4E; RS485-1/2, and the CAN socket of a pack with the power and clock service). Implausible calendar fields are refused before sending.
     pub fn set_clock(&mut self, address: u8, time: BmsTime) -> Result<()> {
-        self.ascii(&memory::set_clock_request(address, time)?, address)?;
-        Ok(())
+        self.set_clock_phased(address, time).map_err(|f| f.error)
+    }
+
+    /// Keep the send phase even if the gateway closes before the acknowledgement.
+    pub fn set_clock_phased(&mut self, address: u8, time: BmsTime) -> std::result::Result<(), SwitchFailure> {
+        let request = memory::set_clock_request(address, time).map_err(|e| SwitchFailure { sent: false, error: e.into() })?;
+        self.ascii_set_phased(address, &request)
     }
 
     /// One calibration step (0xA0; RS485-1/2 only). A refusal comes back as RTN 06, an unknown sub as RTN 04
@@ -642,13 +647,17 @@ impl Connection {
     /// or after (`sent: true`: a missing, broken or refused answer). Never repeated here.
     pub fn on_off_phased(&mut self, address: u8, on: bool) -> std::result::Result<(), SwitchFailure> {
         let request = control::on_off_request(address, on).map_err(|e| SwitchFailure { sent: false, error: e.into() })?;
-        let before = self.drop_input().map_err(Error::from).and_then(|_| self.send(&request));
+        self.ascii_set_phased(address, &request)
+    }
+
+    fn ascii_set_phased(&mut self, address: u8, request: &[u8]) -> std::result::Result<(), SwitchFailure> {
+        let before = self.drop_input().map_err(Error::from).and_then(|_| self.send(request));
         if before.is_err() {
             self.note_failure(&before, address);
             return before.map_err(|error| SwitchFailure { sent: false, error });
         }
         let limit = self.reply_budget(Class::Ascii, self.timeout);
-        let r = self.ascii_answer(&request, address, &|_| true, limit).map(|_| ());
+        let r = self.ascii_answer(request, address, &|_| true, limit).map(|_| ());
         self.note_failure(&r, address);
         r.map_err(|error| SwitchFailure { sent: true, error })
     }
@@ -1537,6 +1546,17 @@ mod tests {
         ex.extend(crc.to_le_bytes());
         let mut c = scripted(vec![(modbus::read_request(0x04, 0, 21), ex)]);
         assert_eq!(c.master_battery_serial().unwrap(), SerialValue::Unavailable);
+    }
+
+    #[test]
+    fn r3_clock_failure_reports_the_send_phase() {
+        let t = BmsTime { year: 2026, month: 1, day: 2, hour: 3, minute: 4, second: 5 };
+        let invalid = closing(vec![]).set_clock_phased(1, BmsTime { month: 13, ..t }).unwrap_err();
+        assert!(!invalid.sent && matches!(invalid.error, Error::Proto(_)));
+        let lost = closing(vec![]).set_clock_phased(1, t).unwrap_err();
+        assert!(lost.unclear() && matches!(lost.error, Error::Closed));
+        let refused = scripted(vec![(memory::set_clock_request(1, t).unwrap(), answer(1, 5, &[]))]).set_clock_phased(1, t).unwrap_err();
+        assert!(refused.sent && !refused.unclear());
     }
 
     #[test]

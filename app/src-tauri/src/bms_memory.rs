@@ -276,21 +276,9 @@ pub(crate) fn power_set_open(e: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(e).is_ok_and(|v| v["sent"] == true) || crate::ai_live::unverified(e, &["power-no-answer", "rtc-failed"])
 }
 
-/// Whether an RS485-1/2 clock set may have reached the pack: it went out and its answer was lost or broken. An RTN
-/// refused it; a busy or refused bus and a link error sent nothing.
-/// `valid`: the calendar fields passed the local check (an implausible time is refused before sending).
-pub(crate) fn ascii_set_open(set: &openbms_transport::Result<()>, valid: bool) -> bool {
-    use openbms_transport::Error as E;
-    if !valid {
-        return false;
-    }
-    match set {
-        Ok(()) => true,
-        Err(E::Timeout(_) | E::Incomplete) => true,
-        Err(E::Proto(openbms_proto::Error::Rtn(_))) => false,
-        Err(E::Proto(_)) => true,
-        Err(_) => false,
-    }
+/// An acknowledgement needs verification. A failure is open only if the request left without a definite answer.
+fn ascii_set_open(set: &Result<(), openbms_transport::SwitchFailure>) -> bool {
+    match set { Ok(()) => true, Err(f) => f.unclear() }
 }
 
 /// The live cache after a clock set under `t`: the read-back is the clock now; a set that may have applied without one
@@ -300,8 +288,7 @@ fn clock_written(state: &AppState, t: Option<crate::ai_live::Ticket>, r: &Result
     match r {
         Ok(time) => {
             let c = Diag::Clock(openbms_read::diag::Clock { time: *time });
-            let fresh = c.clone();
-            state.ai_live.diag_written(&t, Section::Clock, |d| *d = c, || Some(fresh), std::time::Instant::now(), crate::ai_live::wall_ms());
+            state.ai_live.diag(Section::Clock, crate::ai_live::obs(t, Ok(c), None, None, crate::ai_live::ObsSource::ReadBack));
         }
         Err(_) if sent => {
             state.ai_live.diag_unverified(&t, Section::Clock);
@@ -328,9 +315,9 @@ pub async fn set_bms_clock(state: State<'_, AppState>, address: u8, installation
     let checked = check_target(&state, &link, address)?;
     let mut sent = false;
     let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        let set = c.set_clock(address, time);
-        sent = ascii_set_open(&set, time.is_valid());
-        set?;
+        let set = c.set_clock_phased(address, time);
+        sent = ascii_set_open(&set);
+        set.map_err(|f| f.error)?;
         c.clock(address)
     });
     clock_written(&state, t, &r, sent);
@@ -1127,6 +1114,19 @@ mod tests {
         openbms_read::live::section(&state.ai_live.copy(), &openbms_read::policy::Policy { enabled: true, ..Default::default() }, std::time::Instant::now(), 1, s)
     }
 
+    #[test]
+    fn r3_clock_readback_replaces_pre_binding_time() {
+        let (state, gen) = live_state();
+        let c = &state.ai_live;
+        let time = BmsTime { year: 2030, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+        clock_written(&state, c.ticket(gen, None, 1), &Ok(time), true);
+        c.board_changed(gen, 1, true, Some(7));
+        assert!(c.bound(gen, 1, 7));
+        clock_written(&state, c.ticket(gen, None, 1), &Ok(BmsTime { hour: 1, ..time }), true);
+        let p = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        assert_eq!(openbms_read::live::snapshot(&c.copy(), &p, std::time::Instant::now())["firmware"][0]["board_checked"], true);
+    }
+
     /// The clock's outcomes by what actually happened (C10): a CAN read's failure by its word, a set that never went
     /// out leaves the earlier read as it was, one that may have applied without its read-back leaves it stale.
     /// Round 2, C10: a CAN clock read keeps its failure kind (a broken answer too); an ASCII set the calendar check
@@ -1139,8 +1139,9 @@ mod tests {
         assert_eq!(status_of(&state, Section::Clock)["fail"], "malformed");
         clock_read_kept(&state, state.ai_live.ticket(gen, None, 1), &Err(uart1_refusal("power-unsupported")));
         assert_eq!(status_of(&state, Section::Clock)["reason"], "capability");
-        assert!(!ascii_set_open(&Err(E::Proto(openbms_proto::Error::Layout("implausible clock time"))), false));
-        assert!(ascii_set_open(&Err(E::Proto(openbms_proto::Error::Layout("x"))), true));
+        let malformed = |sent| Err(openbms_transport::SwitchFailure { sent, error: E::Proto(openbms_proto::Error::Layout("x")) });
+        assert!(!ascii_set_open(&malformed(false)));
+        assert!(ascii_set_open(&malformed(true)));
     }
 
     /// Round 2, A6: a failed master write changes neither the gates nor the groups; a refusal whose switches went live
@@ -1170,9 +1171,11 @@ mod tests {
         for (e, open) in [("power-no-answer", true), ("rtc-failed", true), ("power-locked", false), ("not-ready", false), ("board-duplicate", false), ("no-board", false)] {
             assert_eq!(power_set_open(&uart1_refusal(e)), open, "{e}");
         }
-        assert!(ascii_set_open(&Ok(()), true) && ascii_set_open(&Err(E::Timeout(std::time::Duration::from_millis(1))), true) && ascii_set_open(&Err(E::Incomplete), true));
-        assert!(!ascii_set_open(&Err(E::BusBusy(std::time::Duration::from_millis(1))), true) && !ascii_set_open(&Err(E::Refused("bus-polled".into())), true));
-        assert!(!ascii_set_open(&Err(E::Proto(openbms_proto::Error::Rtn(4))), true));
+        let open = |sent, error| ascii_set_open(&Err(openbms_transport::SwitchFailure { sent, error }));
+        assert!(ascii_set_open(&Ok(())) && open(true, E::Timeout(std::time::Duration::from_millis(1))) && open(true, E::Incomplete));
+        assert!(open(true, E::Closed) && open(true, E::Io(std::io::ErrorKind::BrokenPipe.into())));
+        assert!(!open(false, E::BusBusy(std::time::Duration::from_millis(1))) && !open(false, E::Refused("bus-polled".into())));
+        assert!(!open(true, E::Proto(openbms_proto::Error::Rtn(4))));
         let (state, gen) = live_state();
         let time = BmsTime { year: 2030, month: 1, day: 1, hour: 1, minute: 1, second: 1 };
         let t = state.ai_live.ticket(gen, None, 1);

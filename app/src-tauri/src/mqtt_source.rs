@@ -439,13 +439,8 @@ impl Feeder {
             };
             let device = p.device.as_ref().and_then(|d| d.value.as_ref().ok().map(|v| (crate::ai_live::device_of(v), d.t))).filter(|d| newer(d.1, &mut last.0));
             let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::info_seen(i), d.t))).filter(|i| newer(i.1, &mut last.1));
-            // another identity of the master than the one handed on before (a re-read of the same one is no change)
-            let new_identity = p.address == 0 && identity.as_ref().is_some_and(|(s, _)| self.ccl_identity.as_ref() != Some(s));
-            if p.address == 0 {
-                if let Some((s, _)) = &identity {
-                    self.ccl_identity = Some(*s);
-                }
-            }
+            // A first identity can follow a step. Only replacing an existing identity drops the step in the cache.
+            let changed_identity = p.address == 0 && identity.as_ref().is_some_and(|(s, _)| self.ccl_identity.replace(*s).is_some_and(|old| old != *s));
             if device.is_some() || identity.is_some() {
                 out.push(Effect::Firmware { address: p.address, device, identity });
             }
@@ -453,11 +448,8 @@ impl Feeder {
             // under the old one, so this message's step is handed on again): a newer reading, or its withdrawal; a repeat
             // under the same identity keeps its first receipt
             if p.address == 0 {
-                if new_identity {
-                    self.ccl_t = None;
-                }
                 match (ccl_now, self.ccl_t) {
-                    (Some((v, t)), last) if last.is_none_or(|l| t > l) => {
+                    (Some((v, t)), last) if changed_identity || last.is_none_or(|l| t > l) => {
                         self.ccl_t = Some(t);
                         out.push(Effect::Ccl(Some((v, t))));
                     }
@@ -1153,6 +1145,30 @@ mod tests {
             }
         }
         assert!(c.copy().meta[&0].diag.contains_key(&crate::ai_live::Section::CclStep));
+    }
+
+    #[test]
+    fn r3_first_identity_preserves_step_receipt_and_withdrawal() {
+        let step = json!({"t": 5_000, "hex": "010a010114"});
+        for withdraw in [true, false] {
+            let mut f = Feeder::new("seplos");
+            let first = json!([{"addr": 0, "ccl": step}]);
+            let next = if withdraw { Value::Null } else { step.clone() };
+            let second = json!([{"addr": 0, "maint": {"t": 2, "hex": ext_identity(0x001F)}, "ccl": next}]);
+            let feed = |f: &mut Feeder, packs| f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs), 0, 0);
+            let mut current = None;
+            let mut receipts = 0;
+            for batch in [first, second] {
+                for effect in feed(&mut f, batch) {
+                    if let Effect::Ccl(value) = effect {
+                        receipts += usize::from(value.is_some());
+                        current = value;
+                    }
+                }
+            }
+            assert_eq!(current.is_none(), withdraw);
+            assert_eq!(receipts, 1);
+        }
     }
 
     /// Round 2, C6/N4: only another identity resets the step's dedup. Same identity bytes re-read later: a withdrawal is

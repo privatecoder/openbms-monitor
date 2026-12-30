@@ -26,6 +26,41 @@ pub(crate) trait Dev {
     fn master(&mut self) -> openbms_transport::Result<SerialValue>;
 }
 
+/// Record a session's decoded 64/03 even if a later check refuses the operation. The caller publishes
+/// it after the port is released and the board observations have been applied.
+pub(crate) struct IdSpy<'d, D> {
+    pub dev: &'d mut D,
+    pub info: Option<openbms_proto::ExtInfo>,
+}
+
+impl<'d, D> IdSpy<'d, D> {
+    pub fn new(dev: &'d mut D) -> Self {
+        Self { dev, info: None }
+    }
+
+    pub fn record<R>(dev: &'d mut D, decoded: &mut Option<openbms_proto::ExtInfo>, session: impl FnOnce(&mut Self) -> R) -> R {
+        let mut spy = Self::new(dev);
+        let r = session(&mut spy);
+        *decoded = spy.info;
+        r
+    }
+}
+
+impl<D: Dev> Dev for IdSpy<'_, D> {
+    fn serial(&mut self, address: u8, cmd: u8) -> openbms_transport::Result<Vec<u8>> {
+        self.dev.serial(address, cmd)
+    }
+    fn params(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
+        self.dev.params(address)
+    }
+    fn write(&mut self, address: u8, block: &[u8]) -> openbms_transport::Result<()> {
+        self.dev.write(address, block)
+    }
+    fn master(&mut self) -> openbms_transport::Result<SerialValue> {
+        self.dev.master()
+    }
+}
+
 pub(crate) struct Conn<'c> {
     pub c: &'c mut Connection,
     pub bus: Bus,
@@ -96,7 +131,7 @@ pub struct ParamRead {
 /// failed 0x47: an older image would only wait twice more). Kept as a snapshot only for a strictly known board, with
 /// exactly that String 2; a board that is not yet one the CAN socket may write to is noted for „Übernehmen“.
 /// The caller holds the pack's reservation; `link` and `bus` are the connection taken under it.
-pub(crate) fn read(state: &AppState, link: &Link, bus: Bus, address: u8) -> Result<ParamRead, String> {
+pub(crate) fn read(state: &AppState, link: &Link, bus: Bus, address: u8, t: Option<crate::ai_live::Ticket>) -> Result<ParamRead, String> {
     let link = link.clone();
     let (parameters, serials) = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         let mut d = Conn { c, bus };
@@ -113,7 +148,7 @@ pub(crate) fn read(state: &AppState, link: &Link, bus: Bus, address: u8) -> Resu
     // another board than at the last read here: its finding is dropped; at the master also the profile, so the
     // identity is asked again for this read (a replaced master never keeps its predecessor's flags)
     bank::board_read(state, link.gen, address, string2(serials.as_ref()));
-    crate::profile::reask_identity(state, &link, address);
+    crate::profile::reask_in(state, &link, address, t);
     let patch = crate::profile::pack_patch(state, &link, address, bms_serial.as_deref());
     if let (Some(s), Some(serial)) = (&serials, &bms_serial) {
         let facts = link.installation.as_deref().and_then(|inst| crate::maint::with_store(state, |st| Ok((st.current_refs(inst)?, st.serial_places(serial)?))).ok());
