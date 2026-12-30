@@ -112,7 +112,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms, the firmware seen, which diagnostics were read, the hard stop; the master's profile, marker and CCL step; the recorder.",
+      "description": "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms, the firmware seen, which diagnostics were read, the hard stop; the master's profile, marker and CCL step; the recorder; open bootloader records, whether notifications can fire, each board's bank verdict, answer times, the Home Assistant feed's health.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -131,7 +131,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "One diagnostic of one pack as the user's own last read on this connection gave it (from the app's memory; never causes a bus request): full detection, live SOC snapshot, the master's CCL step, access routes, memory diagnosis, calibration, stored SOC, clock. Status not_read until the user read it in the app.",
+      "description": "One diagnostic of one pack as the user's own last read on this connection gave it (from the app's memory; never causes a bus request): full detection, live SOC snapshot, the master's CCL step, access routes, memory diagnosis, calibration, stored SOC, clock, the feed's parameter block. Status not_read until the user read it in the app.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
