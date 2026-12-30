@@ -1101,6 +1101,10 @@ fn cell_limits_count_every_current_board_for_the_bank() {
     let v = analysis::cell_limits(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap().value;
     assert_eq!(v["packs"].as_array().unwrap().iter().map(|p| p["pack"].clone()).collect::<Vec<_>>(), vec![json!(0), json!(1)], "pack 1's current board counts");
     assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("no_cell_type")));
+    // the master counts three packs (itself and two slaves): two places are not its bank
+    m.execute("INSERT INTO maint_expected VALUES('inst-a', 1, 2, 1)", []).unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["reason"], json!("not_the_bank"));
 }
 
 /// The inputs are the current board's only: a row recorded while another board was seen at the place since this one
