@@ -11,11 +11,13 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 
 /// A new connection (generation `gen`): its installation's name and settings.
+/// The settings are read under the engine's lock (engine, then store, as `settings_changed`), so a change made while
+/// the connect runs is never undone by a value read before it.
 pub(crate) fn begin(state: &AppState, gen: u64, installation: Option<&str>) {
-    let (name, settings) = installation
-        .and_then(|id| maint::with_store(state, |s| Ok((s.installation(id)?.name, Settings::parse(s.notifications(id)?.as_deref())))).ok())
-        .unwrap_or_default();
     if let Ok(mut n) = state.notify.lock() {
+        let (name, settings) = installation
+            .and_then(|id| maint::with_store(state, |s| Ok((s.installation(id)?.name, Settings::parse(s.notifications(id)?.as_deref())))).ok())
+            .unwrap_or_default();
         if let Some(i) = installation {
             state.ai_live.notify_enabled(Some(gen), i, settings.enabled);
         }
@@ -172,6 +174,34 @@ mod tests {
         // B is stored last; A's call arrives late
         maint::with_store(&state, |s| s.set_notifications(&a, Some("{\"enabled\":true}"))).unwrap();
         settings_changed(&state, &a, Some("{\"enabled\":false}"));
+        assert_eq!(state.ai_live.copy().notify.enabled, Some(true));
+        assert!(state.notify.lock().unwrap().settings().enabled);
+    }
+
+    /// A connect's begin applies the settings stored when it holds the engine, not ones read before: a change made
+    /// meanwhile is not undone.
+    #[test]
+    fn a_begin_applies_what_is_stored_when_it_holds_the_engine() {
+        let dir = std::env::temp_dir().join(format!("openbms-notify-begin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::maint_store::Store::open(&dir.join("maintenance.sqlite")).unwrap();
+        let a = store.create_installation("A", None, vec![]).unwrap().id;
+        store.set_notifications(&a, Some("{\"enabled\":false}")).unwrap();
+        let state = AppState::default();
+        *state.maint.lock().unwrap() = Some(store);
+        crate::new_link(&state, Some(a.clone()));
+        let gen = link_now(&state).gen;
+        std::thread::scope(|s| {
+            // a settings change holds the engine while the connect's begin starts
+            let engine = state.notify.lock().unwrap();
+            let begun = s.spawn(|| begin(&state, gen, Some(&a)));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            maint::with_store(&state, |st| st.set_notifications(&a, Some("{\"enabled\":true}"))).unwrap();
+            state.ai_live.notify_enabled(None, &a, true);
+            drop(engine);
+            begun.join().unwrap();
+        });
         assert_eq!(state.ai_live.copy().notify.enabled, Some(true));
         assert!(state.notify.lock().unwrap().settings().enabled);
     }
