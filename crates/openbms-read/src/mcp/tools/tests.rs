@@ -1049,11 +1049,11 @@ fn the_state_columns_are_exposed() {
     // pack 0's last two hours: 4 status rows, charge MOSFET on in 3, discharge in 1; charging 2, standby 2; port 53.10 V
     h.execute(
         "UPDATE pack SET res = 0, sw_n = 4, sw_dis = 1, sw_chg = 3, sw_lim = 0, sw_heat = 0, st_n = 4, st_dis = 0, st_chg = 2, st_standby = 2, st_off = 0,
-           port_v = 5310, port_n = 1, full_last = 28050, soh_last = 995, e_chg_last = 12345, e_dis_last = NULL WHERE pack = 0 AND t >= ?1",
+           port_sum = 5310, port_n = 1, full_last = 28050, soh_last = 995, e_chg_last = 12345, e_dis_last = NULL WHERE pack = 0 AND t >= ?1",
         [base],
     )
     .unwrap();
-    h.execute("UPDATE system SET res = 0, dvl = 4480, dvl_n = 1, sf_n = 1, sf_chg_ok = 1, sf_dis_ok = 0, sf_fault = 0 WHERE t >= ?1", [base]).unwrap();
+    h.execute("UPDATE system SET res = 0, dvl_sum = 4480, dvl_n = 1, sf_n = 1, sf_chg_ok = 1, sf_dis_ok = 0, sf_fault = 0 WHERE t >= ?1", [base]).unwrap();
     let c = ctx(&dir, 10);
     let lv = rec::latest_values(&c, &json!({ "installation": "inst-a" })).unwrap().value;
     let p0 = &lv["packs"][0];

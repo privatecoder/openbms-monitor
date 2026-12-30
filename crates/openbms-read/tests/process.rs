@@ -176,7 +176,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     // the newest rows with the history step 5 columns
     rusqlite::Connection::open(data.join("history.sqlite"))
         .unwrap()
-        .execute_batch(&format!("UPDATE pack SET res = 0, sw_n = 1, sw_chg = 1, sw_dis = 0, st_n = 1, st_chg = 1, port_v = 5310, port_n = 1, full_last = 28000 WHERE t >= {}; UPDATE system SET res = 0, dvl = 4480, dvl_n = 1 WHERE t >= {};", base + 7_000_000, base + 7_000_000))
+        .execute_batch(&format!("UPDATE pack SET res = 0, sw_n = 1, sw_chg = 1, sw_dis = 0, st_n = 1, st_chg = 1, port_sum = 5310, port_n = 1, full_last = 28000 WHERE t >= {}; UPDATE system SET res = 0, dvl_sum = 4480, dvl_n = 1 WHERE t >= {};", base + 7_000_000, base + 7_000_000))
         .unwrap();
     let before = files(&data);
     let mut m = Mcp::legacy(&data, &live);

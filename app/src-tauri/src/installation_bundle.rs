@@ -762,14 +762,14 @@ mod tests {
     fn state_columns(path: &std::path::Path) -> Vec<Vec<Option<i64>>> {
         let db = history::reader(path).unwrap();
         let mut out: Vec<Vec<Option<i64>>> = db
-            .prepare("SELECT t, res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last FROM pack ORDER BY t")
+            .prepare("SELECT t, res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, full_t, soh_t, e_chg_t, e_dis_t FROM pack ORDER BY t")
             .unwrap()
-            .query_map([], |r| (0..18).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>())
+            .query_map([], |r| (0..22).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>())
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
         out.extend(
-            db.prepare("SELECT t, res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault FROM system ORDER BY t")
+            db.prepare("SELECT t, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault FROM system ORDER BY t")
                 .unwrap()
                 .query_map([], |r| (0..8).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>())
                 .unwrap()

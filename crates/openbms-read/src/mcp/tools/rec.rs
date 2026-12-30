@@ -45,9 +45,17 @@ fn resolution(raw: bool, spread_lo: Option<i64>, res: Option<i64>) -> &'static s
 }
 
 /// The step 5 columns of a pack row, selected after a query's own (in this order).
-const STATE_COLS: &str = "res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last";
+const STATE_COLS: &str = "res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last";
 /// The same of a system row.
-const SYS_STATE_COLS: &str = "res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault";
+const SYS_STATE_COLS: &str = "res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault";
+
+/// The mean of a sum (10 mV) over its count, in V; null without answers.
+fn mean_10mv(sum: Option<i64>, n: Option<i64>) -> Value {
+    match (sum, n) {
+        (Some(s), Some(n)) if n > 0 => out::f(Some(s as f64 / n as f64 / 100.0), 3),
+        _ => Value::Null,
+    }
+}
 
 /// A share in % of `n` rows; null when nothing was counted (rows from before the counts, or none with a status).
 fn pct(count: Option<i64>, n: Option<i64>) -> Value {
@@ -69,7 +77,7 @@ fn pack_state(r: &rusqlite::Row, at: usize) -> Res<Map<String, Value>> {
     let v = json!({
         "switch_rows": sw_n, "mos_discharge_on_pct": pct(g(2)?, sw_n), "mos_charge_on_pct": pct(g(3)?, sw_n), "limiter_on_pct": pct(g(4)?, sw_n), "heater_on_pct": pct(g(5)?, sw_n),
         "state_rows": st_n, "state_discharging_pct": pct(g(7)?, st_n), "state_charging_pct": pct(g(8)?, st_n), "state_standby_pct": pct(g(9)?, st_n), "state_off_pct": pct(g(10)?, st_n),
-        "port_voltage_v": out::v_10mv(g(11)?), "full_ah_last": out::ah_10mah(g(13)?), "soh_pct_last": out::pct_permille(g(14)?),
+        "port_voltage_v": mean_10mv(g(11)?, g(12)?), "full_ah_last": out::ah_10mah(g(13)?), "soh_pct_last": out::pct_permille(g(14)?),
         "energy_charged_kwh_last": out::c_dc(g(15)?), "energy_discharged_kwh_last": out::c_dc(g(16)?),
     });
     Ok(v.as_object().cloned().unwrap_or_default())
@@ -82,7 +90,7 @@ fn system_state(r: &rusqlite::Row, at: usize) -> Res<Map<String, Value>> {
         return Ok(Map::new());
     }
     let n = g(3)?;
-    let v = json!({ "dvl_v": out::v_10mv(g(1)?), "flag_rows": n, "charge_allowed_pct": pct(g(4)?, n), "discharge_allowed_pct": pct(g(5)?, n), "comm_fault_pct": pct(g(6)?, n) });
+    let v = json!({ "dvl_v": mean_10mv(g(1)?, g(2)?), "flag_rows": n, "charge_allowed_pct": pct(g(4)?, n), "discharge_allowed_pct": pct(g(5)?, n), "comm_fault_pct": pct(g(6)?, n) });
     Ok(v.as_object().cloned().unwrap_or_default())
 }
 
@@ -329,7 +337,7 @@ fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, to: i64, step:
             }
         }
         if let (Some(v), Some(c)) = (g(11)?, g(12)?.filter(|c| *c > 0)) {
-            a.2 .0 += v as f64 * c as f64;
+            a.2 .0 += v as f64;
             a.2 .1 += c;
         }
         for (k, slot) in a.3.iter_mut().enumerate() {
@@ -370,7 +378,7 @@ fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, to: i64, step:
         let g = |i: usize| r.get::<_, Option<i64>>(1 + i).or_fail();
         let a = &mut sys[b];
         if let (Some(v), Some(c)) = (g(1)?, g(2)?.filter(|c| *c > 0)) {
-            a.0 .0 += v as f64 * c as f64;
+            a.0 .0 += v as f64;
             a.0 .1 += c;
         }
         for (k, slot) in a.1.iter_mut().enumerate() {
@@ -799,7 +807,7 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
     let mut flows: Vec<DayFlow> = (0..days.len() - 1).map(|_| DayFlow::default()).collect();
     let before: Option<i64> = h.conn.query_row("SELECT MAX(t) FROM pack WHERE site = ?1 AND pack = ?2 AND t < ?3", params![sid, pack, lo], |r| r.get(0)).or_fail()?;
     let after: Option<i64> = h.conn.query_row("SELECT MIN(t) FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3", params![sid, pack, hi], |r| r.get(0)).or_fail()?;
-    let sql = format!("SELECT t, session, current, soc, remaining, cycles, {RAW_SQL}, full_last, soh_last FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4 ORDER BY t");
+    let sql = format!("SELECT t, session, current, soc, remaining, cycles, {RAW_SQL}, full_last, soh_last, full_t, soh_t FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4 ORDER BY t");
     let mut medians: std::collections::HashMap<i64, Option<i64>> = Default::default();
     let mut st = h.conn.prepare_cached(&sql).or_fail()?;
     let mut rows = st.query(params![sid, pack, before.unwrap_or(lo), after.unwrap_or(hi)]).or_fail()?;
@@ -824,11 +832,13 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
                 f.cycles_end = cycles;
             }
             let (full, soh): (Option<i64>, Option<i64>) = (r.get(7).or_fail()?, r.get(8).or_fail()?);
+            // each with its own time (a minute row's value may be from before its last answer)
+            let (full_t, soh_t): (Option<i64>, Option<i64>) = (r.get(9).or_fail()?, r.get(10).or_fail()?);
             if let Some(x) = full {
-                f.full_end = Some((t, x));
+                f.full_end = Some((full_t.unwrap_or(t), x));
             }
             if let Some(x) = soh {
-                f.soh_end = Some((t, x));
+                f.soh_end = Some((soh_t.unwrap_or(t), x));
             }
             if !raw {
                 if let Some(c) = current {
