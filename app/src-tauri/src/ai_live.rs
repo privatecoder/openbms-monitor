@@ -698,6 +698,23 @@ impl Cache {
         }
     }
 
+    /// The feed's health of link `link` as its latest view gives it; the state's time stays while the state does.
+    pub fn feed(&self, link: u64, mut f: openbms_read::live::FeedLive, now: Instant) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link != link {
+                return;
+            }
+            let old = g.feed.take();
+            f.since = match &old {
+                Some(o) if o.state == f.state => o.since,
+                _ => Some(now),
+            };
+            // a link begun by a boot change keeps saying so
+            f.boot_changed |= old.is_some_and(|o| o.boot_changed);
+            g.feed = Some(f);
+        }
+    }
+
     /// The link and its installation now, for a producer that reads the store for it.
     pub fn link_installation(&self) -> (u64, Option<String>) {
         self.gen.read().map(|g| (g.link, g.installation.clone())).unwrap_or_default()

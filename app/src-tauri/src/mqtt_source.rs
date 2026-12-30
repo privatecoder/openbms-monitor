@@ -296,6 +296,36 @@ pub enum Effect {
     RoundEnd,
 }
 
+/// The feed view as the live cache keeps it (`openbms_read::live::FeedLive`): typed values only, no broker or version
+/// text, the add-on's parameter time as its own.
+pub fn feed_live(v: &FeedView) -> openbms_read::live::FeedLive {
+    let known = |s: &Option<SerialValue>| matches!(s, Some(SerialValue::Set { .. }));
+    openbms_read::live::FeedLive {
+        state: v.state,
+        since: None,
+        bus: v.bus.as_deref().map(|b| match b {
+            "uart1" => "can",
+            "uart0" => "rs485",
+            _ => "unknown",
+        }),
+        skew_ms: v.skew_ms,
+        version_supported: v.version_error.is_none(),
+        boot_changed: v.boot_changed,
+        packs: v
+            .packs
+            .iter()
+            .map(|p| openbms_read::live::FeedPack {
+                address: p.address,
+                device_known: p.device.is_some(),
+                identity_known: p.read_caps.is_some(),
+                serials_known: known(&p.bms_serial) || known(&p.battery_serial),
+                ccl_known: p.ccl.is_some(),
+                params_source_t_ms: p.parameters.as_ref().and(p.parameters_at),
+            })
+            .collect(),
+    }
+}
+
 /// How often the feed state goes to the UI while nothing about it changes (for the clock offset).
 const FEED_EVERY_MS: i64 = 10_000;
 
@@ -821,6 +851,8 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             let _ = app.emit("system", ui);
         }
         Effect::Feed(v) => {
+            // its health for the MCP server, typed, in the generation a boot of the same message started
+            state.ai_live.feed(*gen, feed_live(&v), std::time::Instant::now());
             let _ = app.emit("feed", FeedView { gen: *gen, ..v });
         }
         Effect::NewBoot => *gen = new_boot(state, installation),
@@ -1044,6 +1076,81 @@ mod tests {
 
     fn master_view(e: &[Effect]) -> MetaPackView {
         feeds(e)[0].packs.iter().find(|p| p.address == 0).cloned().unwrap()
+    }
+
+    fn params_hex(address: u8) -> String {
+        hex(&openbms_read::fixture::param_block(address, [0; 8]))
+    }
+
+    fn last_feed(e: &[Effect]) -> openbms_read::live::FeedLive {
+        feed_live(feeds(e).last().unwrap())
+    }
+
+    /// The health names every pack its metadata carries, also one without answers, by what is known of it; a broker
+    /// error is a state, never its text.
+    #[test]
+    fn the_feed_health_lists_its_packs_and_carries_no_text() {
+        let mut serial = b"BAT-1".to_vec();
+        serial.resize(30, 0);
+        let packs = json!([{"addr": 0, "a2": {"t": 3, "hex": hex(&serial)}, "maint": {"t": 4, "hex": ext_identity(0x001F)}, "ccl": {"t": 5, "hex": "010a010114"}, "r47": {"t": 6, "hex": params_hex(0)}},
+            {"addr": 2}]);
+        let mut f = Feeder::new("seplos");
+        let h = last_feed(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs), 0, 0));
+        assert_eq!((h.state, h.bus, h.version_supported), ("waiting", Some("can"), true));
+        assert_eq!(h.packs.iter().map(|p| (p.address, p.device_known, p.identity_known, p.serials_known, p.ccl_known, p.params_source_t_ms)).collect::<Vec<_>>(),
+            vec![(0, false, true, true, true, Some(6)), (2, false, false, false, false, None)]);
+        let h = last_feed(&f.link_lost("connection refused by broker.example: Private reason", 1));
+        assert_eq!(h.state, "broker");
+        let bad = serde_json::to_vec(&json!({"v": 9, "boot": "b1"})).unwrap();
+        let h = last_feed(&f.handle("seplos/openbms/v1/meta", &bad, 0, 2));
+        assert!(!h.version_supported);
+        assert!(!format!("{h:?}").contains("broker.example") && !format!("{h:?}").contains("Private"));
+    }
+
+    /// A parameter block that only a sample carries moves the health's parameter time.
+    #[test]
+    fn a_sample_only_parameter_change_reaches_the_feed_health() {
+        let mut f = Feeder::new("seplos");
+        f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([{"addr": 1}])), 0, 0);
+        let mut msg: Value = serde_json::from_slice(&pack_msg("b1", 1, 1, 4_000, 9_000)).unwrap();
+        msg["r47"] = json!({"t": 8_000, "hex": params_hex(1)});
+        let e = f.handle("seplos/openbms/v1/pack/1", &serde_json::to_vec(&msg).unwrap(), 9_000, 1);
+        assert_eq!(last_feed(&e).packs.iter().find(|p| p.address == 1).unwrap().params_source_t_ms, Some(8_000));
+    }
+
+    /// A boot and its first values in one message land together in the generation the boot started; a repeated view
+    /// keeps the state's age.
+    #[test]
+    fn a_boot_and_its_first_values_land_together_in_the_feed_health() {
+        let mut f = Feeder::new("seplos");
+        f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([])), 0, 0);
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b2", true, json!([{"addr": 0, "maint": {"t": 4, "hex": ext_identity(0x001F)}}])), 0, 1);
+        let c = crate::ai_live::Cache::default();
+        let mut link = 1;
+        c.begin(link, Some("a".into()), None);
+        let start = std::time::Instant::now();
+        for x in &e {
+            match x {
+                Effect::NewBoot => {
+                    link += 1;
+                    c.begin(link, Some("a".into()), None);
+                }
+                Effect::Feed(v) => c.feed(link, feed_live(v), start),
+                _ => {}
+            }
+        }
+        let g = c.copy();
+        let h = g.feed.clone().unwrap();
+        assert_eq!((g.link, h.boot_changed, h.packs.len()), (2, true, 1));
+        // the next view of the same state: its time stays; the boot change is this link's
+        let later = start + std::time::Duration::from_secs(30);
+        c.feed(link, feed_live(&FeedView { boot_changed: false, ..feeds(&e)[0].clone() }), later);
+        c.feed(link - 1, openbms_read::live::FeedLive { state: "off", ..Default::default() }, later);
+        let h = c.copy().feed.unwrap();
+        assert_eq!((h.since, h.boot_changed, h.state), (Some(start), true, "waiting"), "another link's view is dropped");
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::snapshot(&c.copy(), &all, later);
+        assert_eq!((v["feed"]["state"].as_str(), v["feed"]["state_age_s"].as_f64()), (Some("waiting"), Some(30.0)));
     }
 
     /// The identity of a new boot's meta comes after its `NewBoot`, so it lands in the generation that boot started;
