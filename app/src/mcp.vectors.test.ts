@@ -9,6 +9,8 @@ import { parseDiag } from "./diag/store";
 import { assignedNow, parseDevices } from "./devices";
 import type { SystemValues, Telemetry } from "./api";
 import { bankState, bankTotals, coversBank, groupTotals, masterScope } from "./bankTotals";
+import { checkPairs, pairedMeans, validPairs, type PackSample, type Pair, type PairCheck } from "./pairs";
+import { PAIR_WINDOW_MS } from "./livePairs";
 
 // The MCP server's Rust mirrors of UI rules (crates/openbms-read/src/derive/vectors.rs): the TS originals over the same
 // inputs give the same results, so neither side can change alone.
@@ -89,5 +91,21 @@ describe("the MCP server's mirrors match the UI's rules", () => {
     }
     expect(B.scopes.length).toBe(28);
     for (const c of B.scopes) expect(masterScope(c.profile, c.monitored), JSON.stringify(c)).toEqual(c.scope);
+  });
+
+  it("pairs answers and checks pairs like pairedMeans, validPairs and checkPairs (hysteresis carried)", () => {
+    const P = (VECTORS as unknown as { pairs: {
+      means: { plus: PackSample[]; minus: PackSample[]; now: number; out: unknown }[];
+      valid: { pairs: Pair[]; present: number[]; out: Pair[] }[];
+      steps: { pairs: Pair[]; current: Record<string, number>; soc: Record<string, number>; port: Record<string, number>; prev: PairCheck[]; out: PairCheck[] }[];
+    } }).pairs;
+    expect(P.means.length).toBeGreaterThan(5);
+    for (const c of P.means) expect(pairedMeans(c.plus, c.minus, c.now, PAIR_WINDOW_MS) ?? null, JSON.stringify(c)).toEqual(c.out);
+    for (const c of P.valid) expect(validPairs(c.pairs, c.present), JSON.stringify(c)).toEqual(c.out);
+    expect(P.steps.length).toBeGreaterThan(8);
+    for (const c of P.steps) {
+      const f = (m: Record<string, number>) => (a: number) => m[String(a)];
+      expect(checkPairs(c.pairs, f(c.current), c.prev, f(c.soc), f(c.port)), JSON.stringify(c)).toEqual(c.out);
+    }
   });
 });

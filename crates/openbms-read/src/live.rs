@@ -227,6 +227,18 @@ pub struct Generation {
     pub boards: BTreeMap<u8, BoardLive>,
     /// the groups and pairs of this link's installation as the store holds them now (`Layout`)
     pub layout: Option<Layout>,
+    /// the live pair check's memory (`PairLive`)
+    pub pairs: PairLive,
+}
+
+/// The live pair check's memory (`livePairs.ts`): the time-stamped answers of each pack within the window, the source's
+/// clock and the last result (its hysteresis). Fed by every pack answer; gone with the link.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PairLive {
+    pub samples: BTreeMap<u8, Vec<crate::derive::pairs::Sample>>,
+    /// the source's newest read time (ms) and when it arrived here
+    pub clock: Option<(i64, Instant)>,
+    pub last: Vec<crate::derive::pairs::Check>,
 }
 
 /// An installation's groups (pack membership only, names never) and pairs, copied at the link's begin and on every
@@ -439,7 +451,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new(), layout: None }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new(), layout: None, pairs: PairLive::default() }
     }
 }
 
@@ -617,6 +629,50 @@ pub enum Slot {
 }
 
 impl Generation {
+    /// One pack answer with telemetry for the pair check (`livePairs.ts` `addAnswer`, then `checkPairs` as the dashboard
+    /// runs it): `read_at` the telemetry's read time (ms), `sent_at` a feed's send time (its clock), `now` the arrival.
+    pub fn pair_answer(&mut self, address: u8, telemetry: &Telemetry, read_at: i64, sent_at: Option<i64>, now: Instant) {
+        use crate::derive::pairs::{self, Sample};
+        // the source's "now": a feed's send time, else the read time
+        let clock = sent_at.unwrap_or(read_at);
+        if self.pairs.clock.is_none_or(|(c, _)| clock >= c) {
+            self.pairs.clock = Some((clock, now));
+        }
+        let list = self.pairs.samples.entry(address).or_default();
+        list.retain(|x| read_at - x.t <= pairs::WINDOW_MS);
+        list.push(Sample { t: read_at, i: telemetry.effective_current(), u: telemetry.port_voltage });
+        if list.len() > pairs::MAX_SAMPLES {
+            list.remove(0);
+        }
+        // the check as the dashboard runs it on every new answer, with the last result as its hysteresis
+        let means = self.pair_means(now);
+        let soc = |a: u8| self.packs.get(&a).filter(|p| p.telemetry.fresh(now, p.interval)).and_then(|p| p.telemetry.value.as_ref()).map(|t| t.soc);
+        let checks = pairs::check_pairs(&self.valid_pairs(), |a| means.get(&a).map(|m| m.0), &self.pairs.last, soc, |a| means.get(&a).map(|m| m.1));
+        self.pairs.last = checks;
+    }
+
+    /// The layout's pairs of packs this link lists (`validPairs`).
+    fn valid_pairs(&self) -> Vec<(u8, u8)> {
+        layout_of(self).map_or(vec![], |l| crate::derive::pairs::valid_pairs(&l.pairs, &listed(self)))
+    }
+
+    /// Per pack of a valid pair its mean current and output voltage over the pair's paired answers in the window, as of
+    /// `now` on the source's clock (`windowNow`).
+    fn pair_means(&self, now: Instant) -> BTreeMap<u8, (f64, f64, usize)> {
+        use crate::derive::pairs;
+        let Some((read, at)) = self.pairs.clock else { return BTreeMap::new() };
+        let wnow = read + i64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(i64::MAX / 2);
+        let none = vec![];
+        let mut out = BTreeMap::new();
+        for (p, m) in self.valid_pairs() {
+            if let Some(x) = pairs::paired_means(self.pairs.samples.get(&p).unwrap_or(&none), self.pairs.samples.get(&m).unwrap_or(&none), wnow, pairs::WINDOW_MS) {
+                out.insert(p, (x.a, x.ua, x.n));
+                out.insert(m, (x.b, x.ub, x.n));
+            }
+        }
+        out
+    }
+
     /// Whether an observation under `t` may still be applied: same link, same polling set (if it had one), same board.
     pub fn accepts(&self, t: &Ticket) -> bool {
         t.link == self.link && t.poll.is_none_or(|p| p == self.poll) && self.meta.get(&t.address).map_or(0, |m| m.board.rev) == t.board_rev
@@ -890,6 +946,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["link_timing"] = timing(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["bank_summary"] = bank_summary(g, now);
+    head["pairs"] = live_pairs(g, now);
     head["system"] = match &g.system.value {
         Some(s) => {
             let fresh = g.system.ok && g.system.received.is_some_and(|r| now.saturating_duration_since(r) <= STALE_FALLBACK);
@@ -993,6 +1050,26 @@ fn bank_summary(g: &Generation, now: Instant) -> Value {
         "voltage_v": finite(t.voltage, 2), "current_a": finite(t.current, 2), "power_kw": finite((t.voltage * t.current).abs() / 1000.0, 2), "soc_pct": finite(t.soc, 1),
         "full_ah": finite(t.full_ah, 1), "remaining_ah": finite(t.remain_ah, 1), "state": bank::bank_state(s, t.current, !fresh.is_empty()),
         "master_coverage": coverage, "comparable": comparable, "groups": groups })
+}
+
+/// The dashboard's live pair check (`pairs.ts`): the last result of each pair of the layout whose packs still have paired
+/// answers in the window (a result whose answers left it is not shown).
+fn live_pairs(g: &Generation, now: Instant) -> Value {
+    let means = g.pair_means(now);
+    let valid = g.valid_pairs();
+    let out: Vec<Value> = g
+        .pairs
+        .last
+        .iter()
+        .filter(|c| means.contains_key(&c.plus) && valid.contains(&(c.plus, c.minus)))
+        .map(|c| {
+            json!({ "plus": c.plus, "minus": c.minus, "samples": means.get(&c.plus).map(|m| m.2), "total_a": out::f(Some(c.total), 2), "share_pct": out::f(Some(c.share * 100.0), 1),
+                "judged": c.judged, "opposite": c.opposite, "weak": c.weak, "low_total": c.low_total,
+                "equalizing": c.equalizing.map(|(pack, soc)| json!({ "pack": pack, "soc_pct": [out::f(Some(soc[0]), 1), out::f(Some(soc[1]), 1)] })),
+                "gap_mv": c.gap.map(|x| out::mv_f(Some(x * 1000.0))), "gap_high": c.gap_high })
+        })
+        .collect();
+    json!(out)
 }
 
 /// What was observed of each address's firmware on this link (D4): the OEM version, the CAN protocol by catalog code
@@ -1432,6 +1509,62 @@ pub(crate) mod tests {
         // a layout of another installation is not this link's
         g.layout = Some(Layout { installation: "b".into(), groups: vec![vec![0, 1, 2, 3]], pairs: vec![] });
         assert_eq!(snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"]["groups"], json!([]));
+    }
+
+    /// The live pair check: time-paired answers only (a delayed answer of the partner is left out), the hysteresis of the
+    /// last result carried, a pair taken out of the layout gone, and a pack gone silent leaves its pair once its answers
+    /// left the window.
+    #[test]
+    fn the_live_pairs_pair_answers_in_time_and_keep_their_hysteresis() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2, 3, 4];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2), (3, 4)] });
+        let answer = |g: &mut Generation, a: u8, i: f64, u: f64, ms: i64| {
+            let mut t = telemetry(i);
+            t.address = a;
+            t.port_voltage = u;
+            let at = t0 + Duration::from_millis(ms as u64);
+            g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+            g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+        };
+        // pair 1/2 under load with pack 2 weak; pair 3/4 even; pack 4 answers 5 s late at first (not paired)
+        for k in 0..4i64 {
+            let ms = k * 5_000;
+            answer(&mut g, 1, -40.0, 53.30, ms);
+            answer(&mut g, 2, -25.0, 53.10, ms + 500);
+            answer(&mut g, 3, -30.0, 53.20, ms + 1_000);
+            answer(&mut g, 4, -30.0, 53.21, ms + if k == 0 { 6_000 } else { 1_500 });
+        }
+        let now = t0 + Duration::from_millis(15_000 + 1_500);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let pairs = s["pairs"].as_array().unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!((pairs[0]["plus"].clone(), pairs[0]["weak"].clone(), pairs[0]["judged"].clone(), pairs[0]["samples"].clone()), (json!(1), json!(2), json!(true), json!(4)));
+        assert_eq!(pairs[0]["gap_mv"], json!(200));
+        assert_eq!(pairs[0]["gap_high"], json!(true));
+        assert_eq!(pairs[1]["samples"], json!(3), "the late answer of pack 4 paired with none");
+        // hysteresis: a share of 0.72 keeps the weak note (cleared only above 0.75), a fresh pair would not get it
+        for k in 4..16i64 {
+            let ms = k * 5_000;
+            answer(&mut g, 1, -40.0, 53.30, ms);
+            answer(&mut g, 2, -28.8, 53.25, ms + 500);
+            answer(&mut g, 3, -30.0, 53.20, ms + 1_000);
+            answer(&mut g, 4, -30.0, 53.21, ms + 1_500);
+        }
+        let now = t0 + Duration::from_millis(75_000 + 1_500);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        assert_eq!(s["pairs"][0]["weak"], json!(2));
+        assert_eq!(s["pairs"][0]["share_pct"], json!(72.0));
+        // the layout loses pair 1/2: it is gone at once; pack 4 goes silent: its pair leaves once its answers are old
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(3, 4)] });
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(80_000));
+        assert_eq!(s["pairs"].as_array().unwrap().iter().map(|p| p["plus"].clone()).collect::<Vec<_>>(), vec![json!(3)]);
+        for k in 16..30i64 {
+            answer(&mut g, 3, -30.0, 53.20, k * 5_000 + 1_000);
+        }
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(146_000));
+        assert_eq!(s["pairs"], json!([]));
     }
 
     /// The UI's vectors: gaps of 10 s then 2 s give 7.6 s, so stale after 15.2 s.

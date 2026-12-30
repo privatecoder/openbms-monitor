@@ -152,6 +152,7 @@ impl Cache {
             notify: openbms_read::live::NotifyLive { enabled: kept.notify.enabled, ..Default::default() },
             feed: kept.feed,
             layout: kept.layout,
+            pairs: kept.pairs,
             ..Default::default()
         };
         token
@@ -762,6 +763,8 @@ impl Cache {
     pub fn layout(&self, link: u64, inst: &str, groups: Vec<Vec<u8>>, pairs: Vec<(u8, u8)>) {
         if let Ok(mut g) = self.gen.write() {
             if g.link == link && g.installation.as_deref() == Some(inst) {
+                // a pair taken out loses its last result: set up again later, it starts without the old note
+                g.pairs.last.retain(|c| pairs.contains(&(c.plus, c.minus)));
                 g.layout = Some(openbms_read::live::Layout { installation: inst.to_string(), groups, pairs });
             }
         }
@@ -802,7 +805,7 @@ impl Cache {
     /// A pack's answers of one poll (None: that read failed), from the link `link` and, for a poller, its polling set's
     /// token (`poll`; None for a feed, which has no polling set).
     #[allow(clippy::too_many_arguments)]
-    pub fn pack(&self, link: u64, poll: Option<u64>, kind: &'static str, address: u8, telemetry: Option<&Telemetry>, status: Option<&Status>, source_time: Option<i64>, at: Instant) {
+    pub fn pack(&self, link: u64, poll: Option<u64>, kind: &'static str, address: u8, telemetry: Option<&Telemetry>, status: Option<&Status>, read_at: Option<i64>, source_time: Option<i64>, at: Instant) {
         let Ok(mut g) = self.gen.write() else { return };
         if g.link != link || poll.is_some_and(|p| p != g.poll) || (!g.roster.is_empty() && !g.roster.contains(&address)) {
             return;
@@ -821,6 +824,10 @@ impl Cache {
         p.status.attempt(at, status.cloned());
         if source_time.is_some() {
             p.source_time = source_time;
+        }
+        // the pair check at the telemetry's read time (the receive time for a source that sends none)
+        if let Some(t) = telemetry {
+            g.pair_answer(address, t, read_at.unwrap_or_else(wall_ms), source_time, at);
         }
     }
 
@@ -1581,6 +1588,29 @@ mod tests {
         assert_eq!(c.copy().layout, None);
     }
 
+    /// Every pack answer feeds the pair check at its read time; a pair taken out of the layout loses its last result
+    /// (a pair set up again starts without the old note), and a new link starts empty.
+    #[test]
+    fn pack_answers_feed_the_pair_check_and_a_removed_pair_starts_fresh() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), Some(1));
+        c.layout(1, "a", vec![], vec![(1, 2)]);
+        let poll = c.roster(1, &[1, 2]);
+        let t0 = Instant::now();
+        for k in 0..4u64 {
+            let at = t0 + Duration::from_secs(5 * k);
+            c.pack(1, Some(poll), "rs485", 1, Some(&telemetry(-40.0)), None, Some(1_000_000 + 5_000 * k as i64), None, at);
+            c.pack(1, Some(poll), "rs485", 2, Some(&telemetry(-25.0)), None, Some(1_000_500 + 5_000 * k as i64), None, at);
+        }
+        let g = c.copy();
+        assert_eq!(g.pairs.samples.get(&1).map(Vec::len), Some(4));
+        assert_eq!(g.pairs.last.iter().map(|x| (x.plus, x.weak)).collect::<Vec<_>>(), vec![(1, Some(2))]);
+        c.layout(1, "a", vec![], vec![]);
+        assert!(c.copy().pairs.last.is_empty(), "a removed pair's result is cleared");
+        c.begin(2, Some("a".into()), Some(1));
+        assert_eq!(c.copy().pairs, openbms_read::live::PairLive::default());
+    }
+
     #[test]
     fn first_poll_of_a_rostered_pack_keeps_the_verdict_even_if_silent() {
         let c = Cache::default();
@@ -1590,8 +1620,8 @@ mod tests {
             let poll = c.roster(1, &[0, 1]);
             let (_, rev) = c.packs_of(1).unwrap();
             c.set_bank(1, rev, bank);
-            c.pack(1, Some(poll), "can", 0, Some(&telemetry(1.0)), None, None, Instant::now());
-            c.pack(1, Some(poll), "can", 1, None, None, None, Instant::now());
+            c.pack(1, Some(poll), "can", 0, Some(&telemetry(1.0)), None, None, None, Instant::now());
+            c.pack(1, Some(poll), "can", 1, None, None, None, None, Instant::now());
             let g = c.copy();
             assert_eq!((g.bank, g.rev), (bank, rev));
             assert_eq!(openbms_read::live::snapshot(&g, &policy, Instant::now())["live"] == "ok", bank != Bank::Foreign);
@@ -1607,9 +1637,9 @@ mod tests {
         let old = c.roster(1, &[1]);
         let new = c.roster(1, &[1]);
         assert_ne!(old, new);
-        c.pack(1, Some(old), "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        c.pack(1, Some(old), "rs485", 1, Some(&telemetry(9.0)), None, None, None, Instant::now());
         assert!(c.copy().packs.is_empty(), "the stopped poller's in-flight answer");
-        c.pack(1, Some(new), "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        c.pack(1, Some(new), "rs485", 1, Some(&telemetry(9.0)), None, None, None, Instant::now());
         assert_eq!(c.copy().packs.len(), 1);
         assert!(c.copy().system.attempted.is_some(), "the initial system read survives the new polling set");
     }
@@ -1638,13 +1668,13 @@ mod tests {
         c.roster(1, &[1]);
         c.begin(2, Some("b".into()), Some(2));
         // the poll thread of link 1 still delivers bank A's answer
-        c.pack(1, None, "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        c.pack(1, None, "rs485", 1, Some(&telemetry(9.0)), None, None, None, Instant::now());
         let g = c.copy();
         assert_eq!((g.link, g.installation.as_deref()), (2, Some("b")));
         assert!(g.packs.is_empty());
         // and an old polling set's pack outside the new roster too
         c.roster(2, &[3]);
-        c.pack(2, None, "rs485", 1, Some(&telemetry(9.0)), None, None, Instant::now());
+        c.pack(2, None, "rs485", 1, Some(&telemetry(9.0)), None, None, None, Instant::now());
         assert!(c.copy().packs.is_empty());
     }
 
@@ -1669,7 +1699,7 @@ mod tests {
             c.set_bank(1, c.copy().rev, Bank::Confirmed);
             c.board_changed(1, 2, false, token);
             // The endpoint takes only the cache lock. Even before a separate refresh it must see no confirmation.
-            c.pack(1, Some(poll), "rs485", 2, None, None, None, Instant::now());
+            c.pack(1, Some(poll), "rs485", 2, None, None, None, None, Instant::now());
             let g = c.copy();
             assert_eq!(g.bank, Bank::Unconfirmed);
             let only = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Default::default() };
@@ -1749,7 +1779,7 @@ mod tests {
     fn metadata_of_a_foreign_address_changes_no_answer_fact() {
         let c = Cache::default();
         let poll = linked(&c, &[1]);
-        c.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, Instant::now());
+        c.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, None, Instant::now());
         let policy = Policy { enabled: true, ..Policy::default() };
         let before = openbms_read::live::snapshot(&c.copy(), &policy, Instant::now());
         // a scan found address 9, outside the roster
@@ -2085,7 +2115,7 @@ mod tests {
         let poll = linked(&c, &[1]);
         let (_, rev) = c.packs_of(1).unwrap();
         c.set_bank(1, rev, Bank::Confirmed);
-        c.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, Instant::now());
+        c.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, None, Instant::now());
         for a in [1, 9] {
             let t = c.ticket(1, None, a).unwrap();
             c.device(&t, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0);
@@ -2148,7 +2178,7 @@ mod tests {
         let c = Cache::default();
         c.begin(1, Some("a".into()), Some(1));
         c.roster(1, &[1, 2]);
-        c.pack(1, None, "rs485", 1, Some(&telemetry(5.0)), None, None, Instant::now());
+        c.pack(1, None, "rs485", 1, Some(&telemetry(5.0)), None, None, None, Instant::now());
         let off = dir("off", &Policy::default());
         assert_eq!(response(&c, &off, openbms_read::live::Request::Snapshot), "{\"error\":\"not_enabled\"}");
         let on = dir("on", &Policy { enabled: true, ..Policy::default() });
@@ -2175,7 +2205,7 @@ mod tests {
         let poll = cache.roster(1, &[1]);
         let (_, rev) = cache.packs_of(1).unwrap();
         cache.set_bank(1, rev, Bank::Confirmed);
-        cache.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, Instant::now());
+        cache.pack(1, Some(poll), "rs485", 1, Some(&telemetry(1.0)), None, None, None, Instant::now());
         for a in [1, 9] {
             let t = cache.ticket(1, None, a).unwrap();
             cache.device(&t, Some((16, 6)), None, ObsSource::Scan, Instant::now(), 0);
@@ -2232,7 +2262,7 @@ mod tests {
         let t = c.ticket(1, None, 0).unwrap();
         c.diag(Section::CclStep, obs(t, Err(FailKind::Silent), None, None, ObsSource::Read));
         assert_eq!(snap()["master"]["ccl"], serde_json::json!({ "status": "read_failed", "down_a": null, "age_s": 0 }));
-        c.pack(1, Some(poll), "can", 0, Some(&telemetry(1.0)), None, None, Instant::now());
+        c.pack(1, Some(poll), "can", 0, Some(&telemetry(1.0)), None, None, None, Instant::now());
         c.board_changed(1, 0, false, Some(9));
         assert!(snap()["master"].is_null());
         // the step at a slave address is no section
@@ -2720,7 +2750,7 @@ mod tests {
         let stalled = std::os::unix::net::UnixStream::connect(ep.join("live.sock")).unwrap();
         let t0 = Instant::now();
         for i in 0..200 {
-            cache.pack(1, None, "rs485", 1, Some(&telemetry(i as f64)), None, None, Instant::now());
+            cache.pack(1, None, "rs485", 1, Some(&telemetry(i as f64)), None, None, None, Instant::now());
         }
         assert!(t0.elapsed() < Duration::from_millis(500));
         let before = cache.copy().token;

@@ -1075,7 +1075,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                     rec.pack(history::now_ms(), address, &v);
                 }
                 ai_live_label(&state, gen);
-                state.ai_live.pack(gen, Some(poll), ai_live::kind_of(bus), address, update.telemetry.as_ref(), update.status.as_ref(), None, std::time::Instant::now());
+                state.ai_live.pack(gen, Some(poll), ai_live::kind_of(bus), address, update.telemetry.as_ref(), update.status.as_ref(), update.read_at, None, std::time::Instant::now());
                 let answered = update.telemetry.is_some();
                 let _ = app.emit("pack", update);
                 // once per board on this connection, after it was bound: 0x51 for the OEM version kept in

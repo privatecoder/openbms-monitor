@@ -130,6 +130,15 @@ pub fn worst_generation(now: Instant) -> Generation {
     g.boards = (0..16).map(|a| (a, crate::live::BoardLive { verdict: "unconfirmed", why: Some("foreign"), serial_state: "real", canonical: Some(true) })).collect();
     // one group per pack (the most group totals) and eight pairs
     g.layout = Some(crate::live::Layout { installation: "inst-worst-case-0000000000000000".into(), groups: (0..16).map(|a| vec![a]).collect(), pairs: (0..8).map(|k| (2 * k, 2 * k + 1)).collect() });
+    // every pair with paired answers and every note of its check
+    g.pairs.clock = Some((1_000_000, now));
+    for a in 0..16u8 {
+        g.pairs.samples.insert(a, (0..crate::derive::pairs::MAX_SAMPLES as i64).map(|k| crate::derive::pairs::Sample { t: 1_000_000 - k * 400, i: -123.456_789, u: 53.123_456 }).collect());
+    }
+    g.pairs.last = (0..8)
+        .map(|k| crate::derive::pairs::Check { plus: 2 * k, minus: 2 * k + 1, total: -246.913_578, share: 0.123_456_789, judged: true, low_total: true, weak: Some(2 * k + 1), opposite: true,
+            equalizing: Some((2 * k + 1, [12.345_678, 98.765_432])), gap: Some(-0.123_456_789), gap_high: true })
+        .collect();
     g.recording = Some(crate::live::Recording {
         enabled: true, active: false, held: true, held_reason: Some("foreign"), link: Some(1), site: g.installation.clone(), packs: Some((0..16).collect()), system: true,
         interval_s: 300, first_row: Some(i64::MAX / 4), last_row: Some(i64::MAX / 4), saved_packs: (0..16).collect(), saved_system: true,
@@ -200,6 +209,7 @@ fn the_worst_live_snapshot_fits_the_result_and_the_transport() {
     assert_eq!(v["pending_bootloader"].as_array().map(Vec::len), Some(16));
     assert_eq!(v["feed"]["packs"].as_array().map(Vec::len), Some(16));
     assert!(v["master"].is_object() && v["firmware"][0]["diagnostics"]["access"] == "stale");
+    assert_eq!((v["pairs"].as_array().map(Vec::len), v["bank_summary"]["groups"].as_array().map(Vec::len)), (Some(8), Some(16)));
     let (bytes, _) = assert_fits("live_state", &v);
     assert!(bytes <= crate::live::MAX_RESPONSE);
 }

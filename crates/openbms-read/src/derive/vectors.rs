@@ -177,6 +177,95 @@ fn bank_cases() -> Value {
     json!({ "totals": totals, "groups": groups, "scopes": scopes })
 }
 
+/// A pair check result in the UI's shape (`PairCheck`; keys the UI leaves undefined left out).
+fn check_json(c: &crate::derive::pairs::Check) -> Value {
+    let mut v = json!({ "pair": { "plus": c.plus, "minus": c.minus }, "total": c.total, "share": c.share, "judged": c.judged, "lowTotal": c.low_total, "gapHigh": c.gap_high });
+    if c.opposite {
+        v["opposite"] = json!(true);
+    }
+    if let Some(w) = c.weak {
+        v["weak"] = json!(w);
+    }
+    if let Some((pack, soc)) = c.equalizing {
+        v["equalizing"] = json!({ "pack": pack, "soc": soc });
+    }
+    if let Some(g) = c.gap {
+        v["gap"] = json!(g);
+    }
+    v
+}
+
+/// `pairs.ts`: `pairedMeans` with delayed, duplicate and old answers; `validPairs`; `checkPairs` over sequences whose
+/// results feed the next step (hysteresis of the weak note, the low total and the gap), against each other, idle.
+fn pair_cases() -> Value {
+    use crate::derive::pairs::{self, Sample};
+    let s = |t: i64, i: f64, u: f64| Sample { t, i, u };
+    let sample_json = |x: &[Sample]| json!(x.iter().map(|s| json!({ "t": s.t, "i": s.i, "u": s.u })).collect::<Vec<_>>());
+    let mean_sets: Vec<(Vec<Sample>, Vec<Sample>, i64)> = vec![
+        (vec![s(0, -10.0, 53.1), s(5_000, -11.0, 53.2), s(10_000, -12.0, 53.3)], vec![s(500, -9.0, 53.0), s(5_400, -8.0, 53.1), s(10_100, -7.0, 53.0)], 12_000),
+        // a partner 5 s late at first: not paired
+        (vec![s(0, -10.0, 53.1), s(5_000, -11.0, 53.2), s(10_000, -12.0, 53.3), s(15_000, -12.5, 53.3)], vec![s(6_000, -9.0, 53.0), s(6_500, -8.0, 53.1), s(11_500, -7.0, 53.0), s(16_500, -6.5, 53.0)], 16_500),
+        // two partners equally close to one answer: the first listed wins, each answer used once
+        (vec![s(1_000, 30.0, 54.0), s(2_000, 31.0, 54.1), s(9_000, 32.0, 54.2)], vec![s(1_500, 20.0, 53.9), s(1_500, 21.0, 53.8), s(9_000, 22.0, 54.0)], 9_000),
+        // answers older than the window left out
+        (vec![s(0, 5.0, 53.0), s(30_000, 5.0, 53.0), s(61_000, 6.0, 53.1), s(70_000, 6.0, 53.1)], vec![s(0, 4.0, 53.0), s(30_100, 4.0, 53.0), s(61_200, 4.5, 53.0), s(70_300, 4.5, 53.0)], 91_000),
+        // too few pairs
+        (vec![s(0, 1.0, 53.0), s(5_000, 1.0, 53.0)], vec![s(0, 1.0, 53.0), s(5_000, 1.0, 53.0)], 6_000),
+        (vec![], vec![s(0, 1.0, 53.0)], 0),
+        (vec![s(0, 1.0, 53.0), s(3_000, 2.0, 53.0), s(6_000, 3.0, 53.0)], vec![s(3_000, 1.5, 53.0), s(3_000, 2.5, 53.0), s(6_001, 3.5, 53.0)], 6_001),
+    ];
+    let means: Vec<Value> = mean_sets
+        .iter()
+        .map(|(p, m, now)| {
+            let out = pairs::paired_means(p, m, *now, pairs::WINDOW_MS).map(|x| json!({ "a": x.a, "b": x.b, "ua": x.ua, "ub": x.ub, "n": x.n }));
+            json!({ "plus": sample_json(p), "minus": sample_json(m), "now": now, "out": out })
+        })
+        .collect();
+    type Pairs = Vec<(u8, u8)>;
+    let valid_sets: Vec<(Pairs, Vec<u8>)> =
+        vec![(vec![(0, 1), (2, 3)], vec![0, 1, 2]), (vec![(0, 1), (1, 2), (3, 3), (4, 5)], vec![0, 1, 2, 3, 4, 5]), (vec![(5, 4), (0, 1)], vec![1, 0, 4, 5]), (vec![], vec![0])];
+    let pj = |p: &[(u8, u8)]| json!(p.iter().map(|(a, b)| json!({ "plus": a, "minus": b })).collect::<Vec<_>>());
+    let valid: Vec<Value> = valid_sets.iter().map(|(p, present)| json!({ "pairs": pj(p), "present": present, "out": pj(&pairs::valid_pairs(p, present)) })).collect();
+    // sequences: each step's input; the previous step's result is the next one's `prev`
+    type Step = (Pairs, Vec<(u8, f64)>, Vec<(u8, f64)>, Vec<(u8, f64)>);
+    let seqs: Vec<Vec<Step>> = vec![
+        // weak pack 1 under load, then 0.72 (kept by the hysteresis), then 0.8 (cleared); the gap high, then 0.09 (kept), 0.07 (cleared)
+        vec![
+            (vec![(0, 1), (2, 3)], vec![(0, -40.0), (1, -25.0), (2, -30.0), (3, -31.0)], vec![(0, 60.0), (1, 70.0), (2, 50.0), (3, 50.0)], vec![(0, 53.3), (1, 53.15), (2, 53.2), (3, 53.21)]),
+            (vec![(0, 1), (2, 3)], vec![(0, -40.0), (1, -28.8), (2, -30.0), (3, -31.0)], vec![(0, 60.0), (1, 70.0)], vec![(0, 53.3), (1, 53.21)]),
+            (vec![(0, 1), (2, 3)], vec![(0, -40.0), (1, -32.0), (2, -30.0), (3, -31.0)], vec![], vec![(0, 53.3), (1, 53.23)]),
+        ],
+        // a low total among three pairs, kept between 0.85 and 0.9 of the median, a new partner starts fresh
+        vec![
+            (vec![(0, 1), (2, 3), (4, 5)], vec![(0, 30.0), (1, 30.0), (2, 30.0), (3, 30.0), (4, 25.0), (5, 25.0)], vec![], vec![]),
+            (vec![(0, 1), (2, 3), (4, 5)], vec![(0, 30.0), (1, 30.0), (2, 30.0), (3, 30.0), (4, 26.5), (5, 26.5)], vec![], vec![]),
+            (vec![(0, 1), (2, 3), (5, 4)], vec![(0, 30.0), (1, 30.0), (2, 30.0), (3, 30.0), (4, 26.5), (5, 26.5)], vec![], vec![]),
+        ],
+        // against each other, idle (below PAIR_MIN_A), a missing current, an even count of packs for the median
+        vec![
+            (vec![(0, 1), (2, 3)], vec![(0, 5.0), (1, -4.0), (2, 35.0), (3, 1.0)], vec![], vec![(0, 53.0)]),
+            (vec![(0, 1), (2, 3)], vec![(0, 8.0), (1, 9.0), (2, 0.0)], vec![], vec![]),
+            (vec![(0, 1)], vec![(0, 0.0), (1, 0.0)], vec![], vec![(0, 53.0), (1, 52.9)]),
+            (vec![(0, 1), (2, 3)], vec![(0, -60.0), (1, -20.0), (2, -50.0), (3, -45.0)], vec![(0, 40.0), (1, 30.0), (2, 50.0), (3, 50.0)], vec![]),
+        ],
+    ];
+    fn get(m: &[(u8, f64)], a: u8) -> Option<f64> {
+        m.iter().find(|(x, _)| *x == a).map(|(_, v)| *v)
+    }
+    let mut steps = vec![];
+    for seq in &seqs {
+        let mut prev: Vec<pairs::Check> = vec![];
+        for (ps, cur, soc, port) in seq {
+            let out = pairs::check_pairs(ps, |a| get(cur, a), &prev, |a| get(soc, a), |a| get(port, a));
+            let map = |m: &[(u8, f64)]| json!(m.iter().map(|(a, v)| (a.to_string(), json!(v))).collect::<serde_json::Map<_, _>>());
+            steps.push(json!({ "pairs": pj(ps), "current": map(cur), "soc": map(soc), "port": map(port), "prev": prev.iter().map(check_json).collect::<Vec<_>>(),
+                "out": out.iter().map(check_json).collect::<Vec<_>>() }));
+            prev = out;
+        }
+    }
+    json!({ "means": means, "valid": valid, "steps": steps })
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let resolutions: Vec<Value> = [3.0f64, -3.0, 0.5, 10.0, -123.4, 400.0].iter().map(|i| json!([i, crate::stored::resolution_mohm(*i)])).collect();
@@ -193,6 +282,7 @@ fn the_mcp_vectors_are_current() {
         "diag_parse": diag_parses(),
         "devices": device_parses(),
         "bank": bank_cases(),
+        "pairs": pair_cases(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");
