@@ -277,11 +277,12 @@ fn median_f(v: &mut [f64]) -> Option<f64> {
 /// counts of more rows. The time on a minute boundary decides nothing: an answer polled on the full minute is raw. A row
 /// without cells (no spread) or from before the range columns is raw too: it is counted, not taken for a minute.
 pub fn raw(r: &Row) -> bool {
-    r.n == 1 && r.bal_n.is_none_or(|n| n <= 1) && r.spread_lo == r.spread_hi && r.i_lo == r.i_hi
+    // a stored resolution decides (history step 5); the contents only for rows from before it
+    r.res.map_or_else(|| r.n == 1 && r.bal_n.is_none_or(|n| n <= 1) && r.spread_lo == r.spread_hi && r.i_lo == r.i_hi, |x| x == 0)
 }
 
 /// `raw` as an SQL expression over the pack table's columns (the health report's pair rows and spread days).
-pub const RAW_SQL: &str = "(n = 1 AND IFNULL(bal_n, 0) <= 1 AND spread_lo IS spread_hi AND i_lo IS i_hi)";
+pub const RAW_SQL: &str = "COALESCE(res = 0, (n = 1 AND IFNULL(bal_n, 0) <= 1 AND spread_lo IS spread_hi AND i_lo IS i_hi))";
 
 /// Whether the BMS reported cell `k` (0-based) balancing in the row.
 fn bit(balancing: Option<i64>, k: usize) -> bool {
@@ -308,7 +309,7 @@ fn each_line(db: &Connection, site: &str, pack: u8, from: i64, to: i64, mut f: i
     let mut rows = st.query(params![site, pack, from, to]).map_err(|e| e.to_string())?;
     while let Some(r) = rows.next().map_err(|e| e.to_string())? {
         let row = balancer::read_row(r).map_err(|e| e.to_string())?;
-        let cells = r.get::<_, Option<Vec<u8>>>(13).map_err(|e| e.to_string())?.map(|b| crate::query::series::unblob_u16(&b)).filter(|c| !c.is_empty());
+        let cells = r.get::<_, Option<Vec<u8>>>(balancer::ROW_COLS_N).map_err(|e| e.to_string())?.map(|b| crate::query::series::unblob_u16(&b)).filter(|c| !c.is_empty());
         f(Line { row, cells });
     }
     Ok(())
@@ -323,7 +324,7 @@ fn each_head(db: &Connection, site: &str, pack: u8, from: i64, to: i64, mut f: i
     let mut st = db.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = st.query(params![site, pack, from, to]).map_err(|e| e.to_string())?;
     while let Some(r) = rows.next().map_err(|e| e.to_string())? {
-        f(balancer::read_row(r).map_err(|e| e.to_string())?, r.get::<_, i64>(13).map_err(|e| e.to_string())? as usize);
+        f(balancer::read_row(r).map_err(|e| e.to_string())?, r.get::<_, i64>(balancer::ROW_COLS_N).map_err(|e| e.to_string())? as usize);
     }
     Ok(())
 }

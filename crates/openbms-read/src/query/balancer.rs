@@ -87,6 +87,8 @@ pub struct Row {
     pub balancing: Option<i64>,
     pub bal_rows: Option<i64>,
     pub bal_n: Option<i64>,
+    /// the stored resolution (history step 5): 0 one answer, 1 a minute row; None for rows from before
+    pub res: Option<i64>,
 }
 
 impl Row {
@@ -397,9 +399,11 @@ pub struct Timeline {
 }
 
 /// The columns of a `Row`, in the order `read_row` takes them.
-pub const ROW_COLS: &str = "t, session, n, current, cell_max, cell_min, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n";
+pub const ROW_COLS: &str = "t, session, n, current, cell_max, cell_min, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n, res";
+/// How many columns ROW_COLS are: a query's own columns after them start here.
+pub const ROW_COLS_N: usize = 14;
 
-/// A `Row` from the first 13 columns of a query that selects ROW_COLS first.
+/// A `Row` from the first ROW_COLS_N columns of a query that selects ROW_COLS first.
 pub fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
     Ok(Row {
         t: r.get(0)?,
@@ -415,6 +419,7 @@ pub fn read_row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         balancing: r.get(10)?,
         bal_rows: r.get(11)?,
         bal_n: r.get(12)?,
+        res: r.get(13)?,
     })
 }
 
