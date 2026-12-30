@@ -575,10 +575,11 @@ impl Feeder {
         }
         let Some(kind) = rest.strip_prefix("/openbms/v1/") else { return out };
         let Ok(v) = serde_json::from_slice::<Value>(payload) else { return out };
-        if let Some(n) = v["v"].as_u64() {
-            self.version_ok = Some(n == feed::VERSION);
-        }
         if kind == "meta" {
+            // only the feed's own meta establishes its version (a pack or another subtopic decides nothing)
+            if let Some(n) = v["v"].as_u64() {
+                self.version_ok = Some(n == feed::VERSION);
+            }
             match feed::decode_meta(&v) {
                 Ok(m) => {
                     self.version_error = None;
@@ -1213,6 +1214,22 @@ mod tests {
         assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &no_boot, 0, 1)).version_supported, Some(true));
         let v9 = serde_json::to_vec(&json!({"v": 9, "boot": "b1"})).unwrap();
         assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &v9, 0, 2)).version_supported, Some(false));
+    }
+
+    /// Only the feed's own meta establishes the version: a pack message of another version (or of an old boot, or under
+    /// another subtopic) changes nothing; an unsupported meta says so in its own batch.
+    #[test]
+    fn only_the_feeds_meta_establishes_its_version() {
+        let mut f = Feeder::new("seplos");
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, json!([])), 0, 0)).version_supported, Some(true));
+        let v9_pack = serde_json::to_vec(&json!({"v": 9, "boot": "b1", "seq": 5, "addr": 0})).unwrap();
+        f.handle("seplos/openbms/v1/pack/0", &v9_pack, 0, 1);
+        f.handle("seplos/openbms/v1/other", &serde_json::to_vec(&json!({"v": 9})).unwrap(), 0, 2);
+        assert_eq!(last_feed(&f.handle("seplos/availability", b"offline", 0, 3)).version_supported, Some(true), "a pack of another version decides nothing");
+        let v9 = serde_json::to_vec(&json!({"v": 9, "boot": "b2"})).unwrap();
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &v9, 0, 4)).version_supported, Some(false), "in the same batch");
+        f.handle("seplos/openbms/v1/pack/0", &pack_msg("b0", 1, 0, 1, 2), 0, 5);
+        assert_eq!(last_feed(&f.handle("seplos/availability", b"online", 0, 6)).version_supported, Some(false), "a rejected v1 pack decides nothing");
     }
 
     /// A new block from the meta or a sample becomes a `Params` effect with its projection; a repeat does not.
