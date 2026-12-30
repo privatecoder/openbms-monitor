@@ -9,6 +9,8 @@ import { parseDiag } from "./diag/store";
 import { assignedNow, parseDevices } from "./devices";
 import type { FdPolicy, SocSnapshot, SystemValues, Telemetry } from "./api";
 import { whyNotFull } from "./fullDetectLive";
+import type { HealthReport } from "./api";
+import { packRows, type PackRow } from "./history/report";
 import { bankState, bankTotals, coversBank, groupTotals, masterScope } from "./bankTotals";
 import { checkPairs, pairedMeans, validPairs, type PackSample, type Pair, type PairCheck } from "./pairs";
 import { PAIR_WINDOW_MS } from "./livePairs";
@@ -141,6 +143,12 @@ describe("the MCP server's mirrors match the UI's rules", () => {
       }
       for (const [n, values, findings] of c.findings) expect([...paramFindings(cell, n, values)], `${c.cell} ${n}`).toEqual(findings);
     }
+  });
+
+  it("rates the packs of a health report like packRows", () => {
+    const R = (VECTORS as unknown as { pack_rows: { report: HealthReport; out: PackRow[] }[] }).pack_rows;
+    expect(R.length).toBeGreaterThan(4);
+    for (const c of R) expect(packRows(c.report), JSON.stringify(c.report.packs.map((p) => p.pack))).toEqual(c.out);
   });
 
   it("says why a pack is not full like whyNotFull", () => {

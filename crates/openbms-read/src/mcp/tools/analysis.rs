@@ -38,6 +38,7 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
     }
     let explicit = crate::mcp::ctx::explicit(args)?;
     let asked = packs_arg(args, "packs")?;
+    let with_slots = crate::mcp::ctx::opt_bool(args, "temp_slots", false)?;
     let asked_pairs: Option<Vec<Pair>> = match args.get("pairs") {
         None | Some(Value::Null) => None,
         Some(Value::Array(a)) if a.len() <= 8 => Some(
@@ -65,7 +66,7 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
         "stored"
     };
     let pairs = asked_pairs.unwrap_or(stored_pairs);
-    let filter = filter_hash(args, &["from", "to", "packs", "pairs"]);
+    let filter = filter_hash(args, &["from", "to", "packs", "pairs", "temp_slots"]);
     let resume = Cursor::resume(super::cursor_arg(args)?, "health_report", &inst.id, ctx.policy.scope_tag(), filter, 4..=20)?;
     let h = ctx.history()?;
     // the period (clamped to the recording) and the packs are resolved once and pinned in the cursor
@@ -100,6 +101,17 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
         });
     };
     let page: Vec<u8> = pinned.packs.iter().skip(pinned.pack_off).take(4).copied().collect();
+    // the UI's verdict per pack (`report.ts` `packRows`) over the whole selected cohort and period, on the first page
+    let assessment = if pinned.pack_off == 0 && day0 == 0 {
+        ctx.deadline.check()?;
+        let r = health::report_packs(&h.conn, &inst.id, &all_days, &[], Some(&pinned.packs)).map_err(|e| h.fail_of(&e))?;
+        ctx.deadline.check()?;
+        json!(crate::derive::report::pack_rows(&r.packs).iter().map(|x| json!({ "pack": x.pack, "rest_p50_mv": x.rest_p50, "rest_p95_mv": x.rest_p95, "load_p95_mv": x.load_p95,
+            "rest_trend": x.rest_trend.map(|t| json!({ "dir": t.dir, "change_mv": out::f(Some(t.change), 1) })), "cycles": x.cycles, "cycles_per_30d": out::f(x.rate, 2),
+            "temp_max_c": out::f(x.temp_max, 1), "flags": x.flags, "unrated": x.unrated, "rate_short": x.rate_short })).collect::<Vec<_>>())
+    } else {
+        Value::Null
+    };
     // the pairs with the first pack group
     let page_pairs: &[Pair] = if pinned.pack_off == 0 { &pairs } else { &[] };
     // one page: ≤ 60 days × ≤ 4 packs, fewer days when it would not fit
@@ -117,11 +129,16 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
                 .days
                 .iter()
                 .map(|d| {
-                    json!({ "day_t": out::t(d.day), "day_t_ms": d.day, "rows": d.rows,
+                    let mut v = json!({ "day_t": out::t(d.day), "day_t_ms": d.day, "rows": d.rows,
                     "spread_p50_mv": d.spread_p50, "spread_p95_mv": d.spread_p95, "spread_source": if d.spread_raw { "raw" } else { "minute_max" },
                     "rest_p50_mv": d.rest_p50, "rest_p95_mv": d.rest_p95, "rest_minutes": d.rest_minutes, "cycles": d.cycles, "temp_max_c": out::f(d.temp_max, 1),
-                    "balancing_cells_or": out::cells_of(d.bal_mask),
-                    "balancing_rows_pct": d.bal_rows.zip(d.bal_n).filter(|(_, n)| *n > 0).map(|(r, n)| out::f(Some(100.0 * r as f64 / n as f64), 1)) })
+                    "rest_rows": d.rest_rows, "bal_rows": d.bal_rows, "bal_n": d.bal_n, "balancing_cells_or": out::cells_of(d.bal_mask),
+                    "balancing_rows_pct": d.bal_rows.zip(d.bal_n).filter(|(_, n)| *n > 0).map(|(r, n)| out::f(Some(100.0 * r as f64 / n as f64), 1)) });
+                    // the warmest cell per quarter hour since local midnight (92, 96 or 100 by the day's length)
+                    if with_slots {
+                        v["temp_slots"] = json!(d.temp_slots.iter().map(|x| out::f(*x, 1)).collect::<Vec<_>>());
+                    }
+                    v
                 })
                 .collect();
             out_packs.push(json!({ "pack": p.pack, "days": days, "period": { "cycles_per_30d": out::f(c.rate, 2), "cycles_gained": c.gained, "cycle_resets": c.resets, "span_days": c.span_ms.map(|s| out::f(Some(s as f64 / DAY_MS as f64), 1)) } }));
@@ -175,9 +192,9 @@ pub fn health_report(ctx: &Ctx, args: &Value) -> Res<Out> {
             .encode()
         });
         let value = json!({
-            "from_t": out::t(from), "to_t": out::t(to), "day_bounds_t_ms": days, "packs": out_packs, "days": per_day, "pairs": pairs_out, "pairs_from": pairs_from,
+            "from_t": out::t(from), "to_t": out::t(to), "day_bounds_t_ms": days, "packs": out_packs, "assessment": assessment, "days": per_day, "pairs": pairs_out, "pairs_from": pairs_from,
             "spread_from_t": out::t_opt(r.spread_from), "raw_from_t": out::t_opt(r.raw_from), "cursor": next, "time_zone": out::time_zone(),
-            "rules": { "rest_below_a": 2, "raw_rest_needs_previous_row_at_rest": true, "pair_min_a_per_pack": 20, "pair_match_s": 3, "pair_marked_outside_pct": 5, "pair_marked_min_minutes": 30,
+            "rules": { "assessment": "each pack against the median of the others over the whole period and the packs asked (history/report.ts); on the first page", "rest_below_a": 2, "raw_rest_needs_previous_row_at_rest": true, "pair_min_a_per_pack": 20, "pair_match_s": 3, "pair_marked_outside_pct": 5, "pair_marked_min_minutes": 30,
                 "spread_source": "raw: percentiles of single answers; minute_max: of the minutes' largest spread (no raw row that day)" },
         });
         let (bytes, numbers) = out::cost(&value);

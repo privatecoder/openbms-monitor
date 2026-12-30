@@ -393,6 +393,61 @@ fn why_cases() -> Value {
         .collect::<Vec<_>>())
 }
 
+/// `history/report.ts` `packRows` over synthetic reports: a cohort of three with one pack's rest spread high and rising,
+/// one counting cycles faster and one warmer over the common quarter hours; minute-only rest days with a cleared
+/// counter and a pack without temperatures; a lone pack; spans too different for cycles; too few common slots.
+fn pack_row_cases() -> Value {
+    use crate::query::health::{PackDay, PackReport};
+    const D: i64 = 86_400_000;
+    let day = |k: i64, raw: bool, rest: Option<i64>, rows: u32, minutes: u32, cycles: Option<i64>, temp: Option<f64>, slots: usize| PackDay {
+        day: 1_790_000_000_000 + k * D,
+        rows: rows + 10,
+        spread_p50: Some(8),
+        spread_raw: raw,
+        spread_p95: Some(15 + k),
+        rest_rows: rows,
+        rest_minutes: minutes,
+        rest_p50: rest.map(|r| r - 2),
+        rest_p95: rest,
+        cycles,
+        temp_max: temp,
+        temp_slots: (0..96).map(|i| temp.filter(|_| i < slots).map(|t| t - (i % 3) as f64)).collect(),
+        bal_mask: None,
+        bal_rows: None,
+        bal_n: None,
+    };
+    let pack = |pack: u8, days: Vec<PackDay>, rate: Option<f64>, gained: Option<i64>, span: Option<i64>, resets: u32| PackReport { pack, days, cycles_per_30d: rate, cycles_gained: gained, cycles_span_ms: span, cycle_resets: resets };
+    let even = |rest: i64, temp: f64| (0..5).map(|k| day(k, true, Some(rest), 200, 70, Some(100 + k), Some(temp), 8)).collect::<Vec<_>>();
+    let rising: Vec<PackDay> = (0..5).map(|k| day(k, true, Some(20 + 6 * k), 200, 70, Some(100 + 3 * k), Some(31.0), 8)).collect();
+    let reports = [
+        vec![pack(0, even(10, 24.0), Some(10.0), Some(10), Some(30 * D), 0), pack(1, rising, Some(14.0), Some(14), Some(30 * D), 0), pack(2, even(11, 25.0), Some(9.0), Some(9), Some(30 * D), 0)],
+        vec![
+            pack(3, (0..4).map(|k| day(k, false, Some(12), 40, 70, Some(50), None, 0)).collect(), None, Some(2), Some(3 * D), 1),
+            pack(4, (0..4).map(|k| day(k, false, Some(30), 40, 70, Some(60), Some(20.0), 6)).collect(), Some(5.0), Some(5), Some(30 * D), 0),
+        ],
+        vec![pack(5, even(10, 24.0), Some(10.0), Some(10), Some(30 * D), 0)],
+        vec![pack(6, even(10, 24.0), Some(10.0), Some(20), Some(30 * D), 0), pack(7, even(10, 24.0), Some(20.0), Some(30), Some(28 * D), 0)],
+        vec![pack(8, (0..2).map(|k| day(k, true, Some(10), 10, 5, None, Some(24.0), 1)).collect(), None, None, None, 0), pack(9, (0..2).map(|k| day(k, true, None, 0, 0, None, None, 0)).collect(), None, None, None, 0)],
+    ];
+    json!(reports
+        .iter()
+        .map(|packs| {
+            let rows: Vec<Value> = crate::derive::report::pack_rows(packs)
+                .iter()
+                .map(|r| {
+                    let mut v = json!({ "pack": r.pack, "restP50": r.rest_p50, "restP95": r.rest_p95, "loadP95": r.load_p95, "cycles": r.cycles, "rate": r.rate,
+                        "tempMax": r.temp_max, "flags": r.flags, "unrated": r.unrated, "rateShort": r.rate_short });
+                    if let Some(t) = r.rest_trend {
+                        v["restTrend"] = json!({ "dir": t.dir, "change": t.change });
+                    }
+                    v
+                })
+                .collect();
+            json!({ "report": { "from": 0, "to": 1, "packs": packs, "pairs": [], "spread_from": null, "raw_from": null }, "out": rows })
+        })
+        .collect::<Vec<_>>())
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let resolutions: Vec<Value> = [3.0f64, -3.0, 0.5, 10.0, -123.4, 400.0].iter().map(|i| json!([i, crate::stored::resolution_mohm(*i)])).collect();
@@ -412,6 +467,7 @@ fn the_mcp_vectors_are_current() {
         "pairs": pair_cases(),
         "cells": cell_cases(),
         "why_not_full": why_cases(),
+        "pack_rows": pack_row_cases(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");

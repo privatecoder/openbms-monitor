@@ -276,7 +276,7 @@ fn forged_cursors_are_field_errors_never_panics() {
     let cases: Vec<Case> = vec![
         (inst::firmware_logs, "firmware_logs", json!({ "installation": "inst-a" }), vec![], vec![]),
         (inst::parameter_snapshots, "parameter_snapshots", json!({ "installation": "inst-a" }), vec!["address"], vec![1, -4]),
-        (analysis::health_report, "health_report", range.clone(), vec!["from", "to", "packs", "pairs"], vec![-1, 0, 0, 0]),
+        (analysis::health_report, "health_report", range.clone(), vec!["from", "to", "packs", "pairs", "temp_slots"], vec![-1, 0, 0, 0]),
         (rec::daily_summary, "daily_summary", range.clone(), vec!["from", "to", "packs"], vec![base, base + 1000, 7, 99, 0]),
         (rec::events, "events", range.clone(), vec!["from", "to", "packs", "severity"], vec![1]),
     ];
@@ -343,7 +343,7 @@ fn day_cursors_keep_the_request_and_refuse_other_pins() {
     let pinned_to = from + 300 * 86_400_000;
     let day = crate::query::health::local_days(from, pinned_to)[1];
     let mut a = args.clone();
-    a["cursor"] = json!(seal("health_report", &args, &["from", "to", "packs", "pairs"], vec![from, pinned_to, day, 0, 0]));
+    a["cursor"] = json!(seal("health_report", &args, &["from", "to", "packs", "pairs", "temp_slots"], vec![from, pinned_to, day, 0, 0]));
     assert!(analysis::health_report(&c, &a).is_ok());
     // daily: pins that disagree with the explicit arguments, are out of order or overflow
     let args = json!({ "installation": "inst-a", "from": t(base - 86_400_000), "to": t(base), "packs": [0, 1] });
@@ -994,6 +994,49 @@ pub(crate) mod firmware_state {
         assert_eq!(v["places"][15]["earlier_boards"].as_array().unwrap().len(), 4);
         crate::mcp::size::assert_fits("firmware_state", &v);
     }
+}
+
+/// The report's extras: rest and balancing row counts per day, the quarter-hour maxima on request (bound into the
+/// cursor), and the UI's verdict per pack (trend, flags, comparisons that could not be made) over the whole selected
+/// cohort on the first page only.
+#[test]
+fn the_health_report_gives_counts_slots_and_the_cohorts_verdict() {
+    let dir = crate::fixture::temp_dir("tools-health-extras");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 30);
+    let args = json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 7_200_000) });
+    let v = analysis::health_report(&c, &args).unwrap().value;
+    let day = v["packs"][1]["days"].as_array().unwrap().iter().find(|d| d["rows"].as_u64() > Some(100)).unwrap().clone();
+    assert!(day["rest_rows"].is_u64() && day["bal_n"].as_u64() > Some(0) && day["bal_rows"] == day["bal_n"], "{day}");
+    assert!(day.get("temp_slots").is_none(), "only on request");
+    // the cohort's verdict: both packs, as packRows gives it for the whole period
+    let a = v["assessment"].as_array().unwrap();
+    assert_eq!(a.iter().map(|x| x["pack"].clone()).collect::<Vec<_>>(), vec![json!(0), json!(1)]);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let all = crate::query::health::local_days(base - 2 * 86_400_000, base + 7_200_000 + 1);
+    let r = crate::query::health::report_packs(&h, "inst-a", &all, &[], Some(&[0, 1])).unwrap();
+    let want = crate::derive::report::pack_rows(&r.packs);
+    assert_eq!(a[1]["unrated"], json!(want[1].unrated));
+    assert_eq!(a[0]["temp_max_c"], json!(want[0].temp_max));
+    // the slots on request, bound into the cursor: a continuation without them is refused
+    let mut s = args.clone();
+    s["temp_slots"] = json!(true);
+    s["packs"] = json!([0]);
+    let v = analysis::health_report(&c, &s).unwrap().value;
+    let slots = v["packs"][0]["days"].as_array().unwrap().iter().find(|d| d["rows"].as_u64() > Some(100)).unwrap()["temp_slots"].clone();
+    assert!(slots.as_array().is_some_and(|x| x.len() >= 92 && x.iter().any(|y| y.as_f64() == Some(21.5))), "{slots}");
+    let mut long = s.clone();
+    long["from"] = json!(t(base - 200 * 86_400_000));
+    Connection::open(dir.join("history.sqlite")).unwrap().execute("UPDATE sessions SET first = ?1 WHERE id = 1", [base - 201 * 86_400_000]).unwrap();
+    let first = analysis::health_report(&c, &long).unwrap().value;
+    crate::mcp::size::assert_fits("health_report", &first);
+    let cur = first["cursor"].as_str().unwrap().to_string();
+    let mut next = long.clone();
+    next["cursor"] = json!(cur);
+    let page2 = analysis::health_report(&c, &next).unwrap().value;
+    assert_eq!(page2["assessment"], Value::Null, "the verdict on the first page only");
+    next["temp_slots"] = json!(false);
+    assert_eq!(analysis::health_report(&c, &next).err().map(|e| e.field), Some(Some("cursor")));
 }
 
 /// The cell limits of each place: the newest read or written block of the current board (a refusal and another

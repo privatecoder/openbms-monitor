@@ -249,6 +249,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let h = m.ok("health_report", json!({ "installation": "inst-a" }));
     assert_eq!(h["pairs_from"], "stored");
     assert!(!h["packs"].as_array().unwrap().is_empty());
+    assert_eq!(h["assessment"].as_array().map(Vec::len), Some(2));
 
     let mut c = range.clone();
     c["pack"] = json!(1);

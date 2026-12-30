@@ -610,7 +610,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Per pack and local day: cell spread and rest spread percentiles, cycles, warmest cell, balancing; per pair the current share; cycle rate of the whole period. Default: the last 30 days.",
+      "description": "Per pack and local day: cell spread and rest spread percentiles with their row counts, cycles, warmest cell (per quarter hour on request), balancing; per pair the current share; cycle rate of the whole period; on the first page the app's verdict per pack against the others (trend, flags, comparisons that could not be made). Default: the last 30 days.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -658,6 +658,11 @@
               "type": "object"
             },
             "type": "array"
+          },
+          "temp_slots": {
+            "default": false,
+            "description": "Per day the warmest cell per quarter hour since local midnight",
+            "type": "boolean"
           },
           "to": {
             "description": "End, RFC 3339 (default: now)",
