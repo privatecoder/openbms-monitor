@@ -348,6 +348,8 @@ pub fn apply(store: &Shared<Option<Store>>, history: &Shared<History>, imports: 
     let mut state = store_do(store, |s| s.import_maint(&data, export_id, &sha, into, &plan, now))?;
     // The store is committed. A later recording or log failure leaves a resumable installation.
     policy.positions_changed(cache);
+    // the connected installation's live groups and pairs follow the committed settings, whatever fails later
+    crate::maint::live_layout_with(store, cache);
     let (mut rows, mut events) = (0, 0);
     if !state.recording {
         let values = m.files.contains_key(RECORDING).then(|| dir.join(RECORDING));
@@ -464,6 +466,26 @@ mod tests {
         assert!(store_do(&b.store, |s| s.installation(&id)).is_ok());
         assert!(!crate::ai_access::current(&b.dir).scope.allows(&id));
         assert_eq!(cache.copy().label, None);
+    }
+
+    /// The settings an import brings are committed before its recording and logs: the connected installation's live
+    /// layout follows them at once, also when a later step fails and the import is left to resume (review C13).
+    #[test]
+    fn a_committed_import_refreshes_the_live_layout_before_a_later_failure() {
+        let a = env("layout-source");
+        let id = seeded(&a);
+        store_do(&a.store, |s| s.set_groups(&id, Some(r#"[{"name":"Tower","packs":[0]}]"#))).unwrap();
+        let zip = a.dir.join("out.zip");
+        export(&a.store, None, &a.logs, &id, &zip, false, 1000).unwrap();
+        let b = env("layout-target");
+        let p = inspect(&b.store, &b.imports, &zip).unwrap();
+        let lock = crate::ai_access::hold_dir(&b.dir).unwrap();
+        let cache = crate::ai_live::Cache::default();
+        cache.begin(1, Some(id.clone()), Some(1));
+        let blocked = b.dir.join("file-not-log-dir");
+        std::fs::write(&blocked, b"").unwrap();
+        assert!(super::apply(&b.store, &b.history, &b.imports, &blocked, &p.export_id, &ImportInto::New { copy: false }, (&lock, &cache)).is_err());
+        assert_eq!(cache.copy().layout.map(|l| l.groups), Some(vec![vec![0]]));
     }
 
     #[test]

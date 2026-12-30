@@ -123,6 +123,8 @@ pub async fn installations_migrate(state: State<'_, AppState>, local: BTreeMap<S
             eprintln!("parameter blocks of {id}: {e:?}");
         }
     }
+    // the moved settings may give the connected installation its groups and pairs (review L1)
+    crate::maint::live_layout(&state);
     Ok(done)
 }
 
@@ -450,7 +452,6 @@ pub async fn installation_import_apply(app: AppHandle, state: State<'_, AppState
     // an import into the connected installation may have brought notification settings
     if let Some(inst) = crate::link_now(&state).installation {
         crate::notifications::reload(&state, &inst);
-        crate::maint::live_layout(&state);
     }
     Ok(applied)
 }
