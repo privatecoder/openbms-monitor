@@ -141,7 +141,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = str_arg(args, "installation")?;
     let bundled = cells::bundled_ids();
     let user = cells::user(ctx.root.as_ref());
-    let (inst, places, counts, notifications, connection) = {
+    let (inst, places, counts, notifications, connection, extra) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
@@ -158,8 +158,9 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
                 .iter()
                 .filter(|b| b.address == a)
                 .map(|b| {
-                    json!({ "bms_serial": ctx.serial(&b.bms_serial), "battery_serial": b.battery_serial.as_deref().map(|s| ctx.serial(s)), "current": b.current, "gone": b.gone,
-                        "first_seen_t": out::t(b.first_seen), "last_seen_t": out::t(b.last_seen) })
+                    json!({ "board_ref": store::board_ref(&boards, Some(b.id)), "bms_serial": ctx.serial(&b.bms_serial), "battery_serial": b.battery_serial.as_deref().map(|s| ctx.serial(s)),
+                        "current": b.current, "gone": b.gone, "first_seen_t": out::t(b.first_seen), "last_seen_t": out::t(b.last_seen),
+                        "last_confirmed_t": out::t_opt(b.current_at), "last_confirmed_t_ms": b.current_at, "serial_canonical": b.canonical, "alias_count": b.aliases })
                 })
                 .collect();
             let snap = latest.iter().find(|s| s.address == a).map(|s| json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS) }));
@@ -191,17 +192,23 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         });
         let inverter = store::wiring_text(&m.conn, &inst.id)?.ok().flatten().and_then(|t| crate::stored::inverter(&t));
         let connection = json!({ "pack_selection": selection, "inverter": inverter, "help_id": "topic.wiring" });
-        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }), notifications, connection)
+        // the master serial's time and board, and the last connect: no serial
+        let master = store::master_serial(&m.conn, &inst.id, &boards)?.map(|(at, board, r)| json!({ "t": out::t(at), "t_ms": at, "board": board, "board_ref": r }));
+        let last_connect = store::last_connect(&m.conn, &inst.id)?;
+        let extra = json!({ "master_serial": master, "last_connect_t": out::t_opt(last_connect), "last_connect_t_ms": last_connect });
+        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }), notifications, connection, extra)
     };
     let recording = match ctx.history() {
         Ok(h) => recording(&h, &inst.id)?,
         Err(f) if f.code == Code::NoRecording => Value::Null,
         Err(f) => return Err(f),
     };
-    Ok(Out {
-        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording, "notifications": notifications, "connection": connection, "snapshots": "independent" }),
-        insts: vec![inst.id], live: false
-    })
+    let mut value = json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording,
+        "notifications": notifications, "connection": connection, "snapshots": "independent" });
+    if let (Value::Object(v), Value::Object(e)) = (&mut value, extra) {
+        v.extend(e);
+    }
+    Ok(Out { value, insts: vec![inst.id], live: false })
 }
 
 pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
@@ -233,7 +240,8 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
         let current = boards.iter().find(|b| b.address == s.address && b.current);
         let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
         let item = json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
-            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?, "switches_unconfirmed": unconfirmed,
+            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?,
+            "board_ref": store::board_ref(&boards, store::board_id_of(&m.conn, &inst.id, s.address, s.bms_serial.as_deref())?), "switches_unconfirmed": unconfirmed,
             "read_under": read_under(store::snapshot_patch(&m.conn, &inst.id, s.id)?) });
         if i == limit || !budget.take(&item) {
             if i == 0 {
@@ -273,6 +281,13 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
         (Some(o), Some(oi)) => read_under(store::snapshot_patch(&m.conn, &oi.id, o.id)?),
         _ => Value::Null,
     };
+    // the last write at the block's place, apart from the unconfirmed-switch rule
+    let boards = store::boards(&m.conn, &inst.id)?;
+    let current = boards.iter().find(|b| b.address == snap.address && b.current);
+    let last_write = store::last_write(&m.conn, &inst.id, snap.address, current)?.map(|(w, prev)| {
+        json!({ "id": snapshot_ref(ctx, &inst.id, w.id), "t": out::t(w.at), "t_ms": w.at,
+            "previous": prev.map(|p| json!({ "id": snapshot_ref(ctx, &inst.id, p.id), "t": out::t(p.at), "t_ms": p.at })) })
+    });
     drop(m);
     let p = openbms_proto::Parameters::parse(&snap.block).map_err(|_| Fail::new(Code::LayoutUnknown, 73))?;
     let q = match &other {
@@ -284,7 +299,8 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
     let switches = crate::params_view::switches(&view, before.as_ref());
     let head = |s: &store::Snap, token: &str, under: &Value| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS), "read_under": under });
     Ok(Out {
-        value: json!({ "snapshot": head(&snap, id, &under), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token, &other_under)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
+        value: json!({ "snapshot": head(&snap, id, &under), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token, &other_under)), "switches_unconfirmed": unconfirmed,
+            "last_write": last_write, "parameters": params, "switches": switches,
             "note": crate::params_view::NOTE }),
         insts,
         live: false,
@@ -311,19 +327,28 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
     let hwm = resume.as_ref().map_or(max_id.unwrap_or(0), |c| c.hwm);
     let after = resume.as_ref().and_then(|c| c.key.first().copied()).unwrap_or(0);
     let rows = store::archive(&m.conn, &inst.id, pack, after, hwm, limit + 1)?;
+    // each record's board by the String 2 checked for its read (the serial stays here)
+    let boards = store::boards(&m.conn, &inst.id)?;
+    let current = boards.iter().find(|b| b.address == pack && b.current);
+    let mut attributed = vec![];
+    for (_, _, _, serial) in &rows {
+        let board = store::board_of(&m.conn, &inst.id, serial.as_deref(), current)?;
+        attributed.push((board, store::board_ref(&boards, store::board_id_of(&m.conn, &inst.id, pack, serial.as_deref())?)));
+    }
     drop(m);
     let mut budget = Budget::new(2048);
     let mut items = vec![];
     let mut next = None;
     let mut last = after;
-    for (i, (rid, raw, read_at)) in rows.iter().enumerate() {
+    for (i, (rid, raw, read_at, _)) in rows.iter().enumerate() {
         let item = match openbms_proto::memory::record_from_raw(raw) {
             Ok(r) => {
                 let t = &r.time;
                 let valid = (2000..=2099).contains(&t.year) && (1..=12).contains(&t.month) && (1..=31).contains(&t.day) && t.hour < 24 && t.minute < 60 && t.second < 60;
                 json!({ "read_t": out::t(*read_at),
                     "clock": { "y": t.year, "m": t.month, "d": t.day, "h": t.hour, "mi": t.minute, "s": t.second }, "clock_valid": valid,
-                    "events": r.alarms.iter().map(|a| catalog::alarm_key(&a.id)).collect::<Vec<_>>(),
+                    "events": r.alarms.iter().map(|a| catalog::alarm_key(&a.id)).collect::<Vec<_>>(), "event_raw": r.events,
+                    "board": attributed[i].0, "board_ref": attributed[i].1,
                     "system_status": r.system_status,
                     "current_a": out::f(Some(r.current), 2), "voltage_v": out::f(Some(r.pack_voltage), 3), "soc_pct": out::f(Some(r.soc), 1), "soh_pct": out::f(Some(r.soh), 1),
                     "remaining_ah": out::f(Some(r.remaining_capacity_ah), 2), "full_ah": out::f(Some(r.full_capacity_ah), 2), "rated_ah": out::f(Some(r.rated_capacity_ah), 2),
@@ -331,7 +356,7 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
                     "temps_c": r.cell_temperatures.iter().map(|v| out::f(Some(*v), 1)).collect::<Vec<_>>(),
                     "ambient_c": out::f(Some(r.ambient_temperature), 1), "mosfet_c": out::f(Some(r.power_temperature), 1), "port_voltage_v": out::f(Some(r.port_voltage), 3) })
             }
-            Err(_) => json!({ "read_t": out::t(*read_at), "undecodable": true }),
+            Err(_) => json!({ "read_t": out::t(*read_at), "undecodable": true, "board": attributed[i].0, "board_ref": attributed[i].1 }),
         };
         if i == limit || !budget.take(&item) {
             if items.is_empty() {

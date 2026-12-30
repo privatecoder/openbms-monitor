@@ -803,7 +803,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "The pack's own history archive as read by the app: records with the board's clock fields, events and values.",
+      "description": "The pack's own history archive as read by the app: records with the board's clock fields, events (and their raw bytes), values and which board they were read from.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

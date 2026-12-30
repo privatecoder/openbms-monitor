@@ -513,4 +513,83 @@ mod tests {
         assert!(o(&dir)["pack_selection"].is_null(), "beyond its bound");
         assert!(!o(&dir).to_string().contains("Private"));
     }
+
+    fn overview(dir: &std::path::Path) -> Value {
+        super::super::inst::installation_overview(&ctx(dir), &json!({ "installation": "inst-a" })).unwrap().value
+    }
+
+    /// Boards carry a neutral reference, when they were last confirmed, whether their serial was recorded canonically
+    /// and how many aliases they have; the master serial's time and board, and the last connect, without any serial.
+    #[test]
+    fn boards_carry_their_attribution_without_serials() {
+        let (dir, m) = fixture("ctx-boards");
+        m.execute_batch(
+            "UPDATE boards SET serial_canonical = 1, current_at = 1700000000000 WHERE id = 1;
+             INSERT INTO serial_alias(board, serial, at) VALUES (1, 'SYNOLD000001', 2), (1, 'SYNOLD000002', 3);
+             UPDATE installations SET last_connect = 1700000005000 WHERE id = 'inst-a';
+             UPDATE master_serial SET serial = 'SYN123456789', at = 1700000001000 WHERE installation = 'inst-a';",
+        )
+        .unwrap();
+        let o = overview(&dir);
+        let b = &o["places"][0]["boards"][0];
+        assert_eq!((b["board_ref"].as_str(), b["last_confirmed_t_ms"].as_i64(), b["serial_canonical"].as_bool(), b["alias_count"].as_u64()), (Some("b1"), Some(1_700_000_000_000), Some(true), Some(2)));
+        assert_eq!(o["places"][1]["boards"][0]["serial_canonical"], Value::Null, "recorded before that was known");
+        assert_eq!((o["master_serial"]["board"].as_str(), o["master_serial"]["t_ms"].as_i64()), (Some("current"), Some(1_700_000_001_000)));
+        assert_eq!(o["last_connect_t_ms"], 1_700_000_005_000i64);
+        m.execute("UPDATE master_serial SET serial = 'SYN-SOMEWHERE-ELSE'", []).unwrap();
+        assert_eq!(overview(&dir)["master_serial"]["board"], "unclear", "a serial of no board at the master's place");
+        let text = overview(&dir).to_string();
+        assert!(!text.contains("SYNOLD") && !text.contains("MASTERSERIAL") && !text.contains("SOMEWHERE"));
+    }
+
+    /// Two boards whose serials end alike are told apart by the full serial; an alias names its board; an alias two
+    /// boards share is unclear.
+    #[test]
+    fn history_is_attributed_to_a_unique_board_across_aliases() {
+        let (dir, m) = fixture("ctx-board-history");
+        m.execute_batch(
+            "INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES (9, 'inst-a', 0, 'OTHER0006789', 0, 0, 0);
+             INSERT INTO serial_alias(board, serial, at) VALUES (1, 'ALIAS-ONE', 1), (1, 'ALIAS-BOTH', 1), (9, 'ALIAS-BOTH', 1);
+             DELETE FROM param_snapshots;",
+        )
+        .unwrap();
+        let block = crate::fixture::param_block(0, [0; 8]);
+        for (i, serial) in ["SYN123456789", "OTHER0006789", "ALIAS-ONE", "ALIAS-BOTH"].iter().enumerate() {
+            m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES ('inst-a', 0, ?1, ?2, 'read', ?3)", rusqlite::params![serial, 100 - i as i64, block]).unwrap();
+        }
+        let v = super::super::inst::parameter_snapshots(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
+        let got: Vec<(Value, Value)> = v["snapshots"].as_array().unwrap().iter().map(|s| (s["board"].clone(), s["board_ref"].clone())).collect();
+        assert_eq!(got, vec![(json!("current"), json!("b1")), (json!("previous"), json!("b4")), (json!("current"), json!("b1")), (json!("current"), Value::Null)]);
+        // the archive: each record with its board and its raw event bytes
+        m.execute("UPDATE bms_records SET bms_serial = 'OTHER0006789' WHERE read_at = (SELECT MAX(read_at) FROM bms_records)", []).unwrap();
+        let a = super::super::inst::bms_history(&ctx(&dir), &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value;
+        let r = a["records"].as_array().unwrap();
+        assert_eq!((r[0]["board"].as_str(), r[0]["board_ref"].as_str(), r[1]["board"].as_str(), r[1]["board_ref"].as_str()), (Some("current"), Some("b1"), Some("previous"), Some("b4")));
+        assert_eq!(r[0]["event_raw"].as_array().map(Vec::len), Some(8));
+        assert!(!a.to_string().contains("OTHER") && !v.to_string().contains("ALIAS"));
+    }
+
+    /// The last write of the snapshot's place as the app shows it: the newest written block of the current (or an
+    /// unclear) board, and the read before it that no refusal follows.
+    #[test]
+    fn a_snapshot_names_the_last_write_of_its_place() {
+        let (dir, m) = fixture("ctx-last-write");
+        m.execute("DELETE FROM param_snapshots", []).unwrap();
+        let block = crate::fixture::param_block(0, [0; 8]);
+        for (at, kind, serial) in [(10, "read", "SYN123456789"), (20, "refused", "SYN123456789"), (30, "read", "SYN123456789"), (40, "written", "SYN123456789"), (50, "written", "OTHER0006789"), (60, "read", "SYN123456789")] {
+            m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES ('inst-a', 0, ?1, ?2, ?3, ?4)", rusqlite::params![serial, at, kind, block]).unwrap();
+        }
+        let list = super::super::inst::parameter_snapshots(&ctx(&dir), &json!({ "installation": "inst-a", "address": 0 })).unwrap().value;
+        let newest = &list["snapshots"][0]["id"];
+        let v = super::super::inst::parameter_snapshot(&ctx(&dir), &json!({ "installation": "inst-a", "id": newest })).unwrap().value;
+        let w = &v["last_write"];
+        // another board's write does not count; a read after a refusal shows RAM, the read before the refusal is the state
+        assert_eq!((w["t_ms"].as_i64(), w["previous"]["t_ms"].as_i64()), (Some(40), Some(10)));
+        assert!(w["previous"]["id"].is_string());
+        // a refusal older than the only read before the write: no previous state
+        m.execute("UPDATE param_snapshots SET kind = 'refused' WHERE at = 10", []).unwrap();
+        m.execute("UPDATE param_snapshots SET at = 35 WHERE at = 20", []).unwrap();
+        let v = super::super::inst::parameter_snapshot(&ctx(&dir), &json!({ "installation": "inst-a", "id": newest })).unwrap().value;
+        assert_eq!((v["last_write"]["t_ms"].as_i64(), v["last_write"]["previous"].is_null()), (Some(40), true));
+    }
 }

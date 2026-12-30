@@ -223,6 +223,19 @@ pub struct Generation {
     pub feed: Option<FeedLive>,
     /// the answer times the poll thread measured on this link (`LinkTiming`); None before its first round
     pub timing: Option<LinkTiming>,
+    /// per address what the bank decided about the board answering there (`BoardLive`)
+    pub boards: BTreeMap<u8, BoardLive>,
+}
+
+/// What this link's bank check decided about the board at an address, without its serial: "known" (a board of this
+/// installation here), "unconfirmed" (with why: "new", "moved", "foreign", "legacy", "earlier"), "unchecked" (no serial
+/// to compare), "failed"; and its String 2 as this link read it ("real", "none") and whether from canonical bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BoardLive {
+    pub verdict: &'static str,
+    pub why: Option<&'static str>,
+    pub serial_state: &'static str,
+    pub canonical: Option<bool>,
 }
 
 /// A connection's answer times per request class, as the UI's link timing shows them.
@@ -408,7 +421,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new() }
     }
 }
 
@@ -816,7 +829,8 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         let mut v = json!({ "address": a, "state": if answered { "answered" } else { "waiting" }, "answered_once": answered,
             "telemetry_fresh": tf, "telemetry_age_s": p.telemetry.age_s(now), "status_fresh": sf, "status_age_s": p.status.age_s(now),
             "interval_s": p.interval.map(|i| out::f(Some(i.as_secs_f64()), 1)), "values": p.telemetry.value.as_ref().map(telemetry_values),
-            "protection_state_known": sf });
+            "protection_state_known": sf,
+            "board": g.boards.get(a).map(|b| json!({ "verdict": b.verdict, "why": b.why, "serial_state": b.serial_state, "canonical": b.canonical })) });
         match p.status.value.as_ref().filter(|_| sf) {
             Some(s) => {
                 if let (Value::Object(o), Value::Object(add)) = (&mut v, status_values(s)) {

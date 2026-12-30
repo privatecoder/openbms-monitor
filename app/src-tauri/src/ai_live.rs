@@ -724,6 +724,15 @@ impl Cache {
         }
     }
 
+    /// What the bank decided about the boards of link `link` (the verdict's polling set `rev`, as `set_bank`).
+    pub fn board_states(&self, link: u64, rev: u64, boards: std::collections::BTreeMap<u8, openbms_read::live::BoardLive>) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link && g.rev == rev {
+                g.boards = boards;
+            }
+        }
+    }
+
     /// The link and its installation now, for a producer that reads the store for it.
     pub fn link_installation(&self) -> (u64, Option<String>) {
         self.gen.read().map(|g| (g.link, g.installation.clone())).unwrap_or_default()

@@ -196,6 +196,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let o = m.ok("installation_overview", json!({ "installation": "inst-a" }));
     let serials: Vec<&str> = o["places"].as_array().unwrap().iter().flat_map(|p| p["boards"].as_array().unwrap().iter().map(|b| b["bms_serial"].as_str().unwrap())).collect();
     assert_eq!(serials, ["…6789", "****", "****"], "12, 4 and 3 characters");
+    assert_eq!((o["places"][0]["boards"][0]["board_ref"].as_str(), o["master_serial"]["board"].as_str()), (Some("b1"), Some("unclear")), "the master serial is no board of its place");
     assert_eq!(o["recording"]["keep_full_days"], 7);
     assert_eq!((o["notifications"]["stored"].as_bool(), o["notifications"]["enabled"].as_bool()), (Some(true), Some(false)));
     assert_eq!((o["connection"]["pack_selection"]["mode"].as_str(), o["connection"]["inverter"].is_null()), (Some("search"), true), "a private wiring text is no setting");
@@ -270,6 +271,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let arch = m.ok("bms_history", json!({ "installation": "inst-a", "pack": 0 }));
     assert!(arch["records"].as_array().unwrap().iter().all(|x| x.get("id").is_none()));
     assert_eq!(arch["records"][0]["clock_valid"], true);
+    assert_eq!((arch["records"][0]["board"].as_str(), arch["records"][0]["board_ref"].as_str(), arch["records"][0]["event_raw"].as_array().map(Vec::len)), (Some("current"), Some("b1"), Some(8)));
     assert_eq!(arch["records"][1]["clock_valid"], false, "an unset board clock is not made an instant");
     assert!(arch["records"][1].get("t").is_none());
 

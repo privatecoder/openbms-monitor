@@ -12,12 +12,24 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub const QUERIES: &[&str] = &[
     Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
     Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG, Q_MASTER_READ, Q_PATCH_PROOF, Q_HARD_STOP, Q_EXPECTED, Q_FIRMWARE_SEEN, Q_SNAPSHOT_PATCH, Q_PENDING,
-    Q_DIAGNOSIS, Q_LATEST_LOGS, Q_OUTCOME, Q_NOTIFICATIONS, Q_PACKS, Q_WIRING,
+    Q_DIAGNOSIS, Q_LATEST_LOGS, Q_OUTCOME, Q_NOTIFICATIONS, Q_PACKS, Q_WIRING, Q_BOARD_ID, Q_MASTER_SERIAL, Q_LAST_CONNECT,
 ];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
-const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone FROM boards WHERE installation = ?1
+const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone, current_at, serial_canonical,
+    (SELECT COUNT(*) FROM serial_alias s WHERE s.board = boards.id) FROM boards WHERE installation = ?1
   ORDER BY address, current_at IS NULL, current_at DESC, id DESC LIMIT ?2";
+/// The one board of a place a String 2 names (its own or an alias): how many there are, and the lowest id.
+const Q_BOARD_ID: &str = "SELECT COUNT(DISTINCT b.id), MIN(b.id) FROM boards b WHERE b.installation = ?1 AND b.address = ?2
+  AND (b.bms_serial = ?3 OR EXISTS(SELECT 1 FROM serial_alias s WHERE s.board = b.id AND s.serial = ?3))";
+/// When the master's serial was kept, and which board of the master's place it names: compared inside SQL, never read.
+const Q_MASTER_SERIAL: &str = "SELECT m.at,
+    (SELECT COUNT(DISTINCT b.id) FROM boards b WHERE b.installation = m.installation AND b.address = 0
+       AND (b.bms_serial = m.serial OR EXISTS(SELECT 1 FROM serial_alias s WHERE s.board = b.id AND s.serial = m.serial))),
+    (SELECT MIN(b.id) FROM boards b WHERE b.installation = m.installation AND b.address = 0
+       AND (b.bms_serial = m.serial OR EXISTS(SELECT 1 FROM serial_alias s WHERE s.board = b.id AND s.serial = m.serial)))
+  FROM master_serial m WHERE m.installation = ?1";
+const Q_LAST_CONNECT: &str = "SELECT last_connect FROM installations WHERE id = ?1";
 const Q_ALIAS: &str = "SELECT EXISTS(SELECT 1 FROM serial_alias WHERE board = ?1 AND board IN (SELECT id FROM boards WHERE installation = ?2) AND serial = ?3)";
 
 /// Bounds of the lists read whole (far above any real installation): beyond them a tool answers `range_too_large`
@@ -56,7 +68,7 @@ const Q_DECISIVE: &str = "SELECT id, address, bms_serial, at, kind, block FROM p
 /// The newest read of the same board before a refusal (the stored state then).
 const Q_STORED_READ: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   AND bms_serial IS ?3 AND kind = 'read' AND (at < ?4 OR (at = ?4 AND id < ?5)) ORDER BY at DESC, id DESC LIMIT 1";
-const Q_ARCHIVE: &str = "SELECT id, record, read_at FROM bms_records WHERE installation = ?1 AND address = ?2 AND id > ?3 AND id <= ?4 ORDER BY id LIMIT ?5";
+const Q_ARCHIVE: &str = "SELECT id, record, read_at, bms_serial FROM bms_records WHERE installation = ?1 AND address = ?2 AND id > ?3 AND id <= ?4 ORDER BY id LIMIT ?5";
 const Q_ARCHIVE_STATS: &str = "SELECT COUNT(*), MAX(read_at), MAX(id) FROM bms_records WHERE installation = ?1 AND address = ?2";
 const Q_LOGS: &str = "SELECT id, address, at, kind, release, result FROM logs WHERE installation = ?1 AND (at < ?2 OR (at = ?2 AND id < ?3)) AND id <= ?4
   ORDER BY at DESC, id DESC LIMIT ?5";
@@ -123,6 +135,11 @@ pub struct Board {
     pub gone: bool,
     /// the place's current board (made current last and not marked gone)
     pub current: bool,
+    /// when it was made or confirmed current last (`current_at` advances on reconfirmation)
+    pub current_at: Option<i64>,
+    /// its String 2 was recorded from canonical raw bytes; None: before that was known
+    pub canonical: Option<bool>,
+    pub aliases: i64,
 }
 
 /// The boards of an installation, per place newest first; the first of a place is current unless marked gone.
@@ -139,6 +156,9 @@ pub fn boards(c: &Connection, inst: &str) -> Res<Vec<Board>> {
                 last_seen: r.get(5)?,
                 gone: r.get::<_, Option<i64>>(6)?.is_some(),
                 current: false,
+                current_at: r.get(7)?,
+                canonical: r.get::<_, Option<i64>>(8)?.map(|c| c != 0),
+                aliases: r.get(9)?,
             })
         })
         .or_fail()?
@@ -160,6 +180,65 @@ pub fn board_of(c: &Connection, inst: &str, serial: Option<&str>, current: Optio
     let (Some(s), Some(b)) = (serial, current) else { return Ok("unclear") };
     let matches = b.bms_serial == s || c.prepare_cached(Q_ALIAS).or_fail()?.query_row(params![b.id, inst, s], |r| r.get::<_, bool>(0)).or_fail()?;
     Ok(if matches { "current" } else { "previous" })
+}
+
+/// The one board of the place `address` a String 2 names (its own serial or an alias); None: none, or several share
+/// it (unclear).
+pub fn board_id_of(c: &Connection, inst: &str, address: u8, serial: Option<&str>) -> Res<Option<i64>> {
+    let Some(s) = serial else { return Ok(None) };
+    let (n, id): (i64, Option<i64>) = c.prepare_cached(Q_BOARD_ID).or_fail()?.query_row(params![inst, address, s], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?;
+    Ok(id.filter(|_| n == 1))
+}
+
+/// The neutral reference of a board: `b<n>` by the order its rows were made in the installation.
+pub fn board_ref(boards: &[Board], id: Option<i64>) -> Option<String> {
+    let id = id?;
+    let mut ids: Vec<i64> = boards.iter().map(|b| b.id).collect();
+    ids.sort_unstable();
+    ids.iter().position(|x| *x == id).map(|n| format!("b{}", n + 1))
+}
+
+/// When the master's serial was kept, and its board at the master's place: "current", "previous" (another board
+/// there), "unclear" (none or several); None: none kept.
+pub fn master_serial(c: &Connection, inst: &str, boards: &[Board]) -> Res<Option<(i64, &'static str, Option<String>)>> {
+    let row: Option<(i64, i64, Option<i64>)> = c.query_row(Q_MASTER_SERIAL, [inst], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().or_fail()?;
+    Ok(row.map(|(at, n, id)| {
+        let id = id.filter(|_| n == 1);
+        let current = boards.iter().find(|b| b.address == 0 && b.current).map(|b| b.id);
+        let board = match id {
+            Some(i) if Some(i) == current => "current",
+            Some(_) => "previous",
+            None => "unclear",
+        };
+        (at, board, board_ref(boards, id))
+    }))
+}
+
+pub fn last_connect(c: &Connection, inst: &str) -> Res<Option<i64>> {
+    Ok(c.query_row(Q_LAST_CONNECT, [inst], |r| r.get(0)).optional().or_fail()?.flatten())
+}
+
+/// The last write at a block's place as the app shows it (`Store::last_write` without an expected board): the newest
+/// written block of the current board (or of an unclear one), and the newest read before it, cleared by a refusal
+/// before (older than) it; another board's blocks do not count.
+pub fn last_write(c: &Connection, inst: &str, address: u8, current: Option<&Board>) -> Res<Option<(Snap, Option<Snap>)>> {
+    let mut rows = vec![];
+    for s in place_snapshots(c, inst, address)? {
+        if matches!(board_of(c, inst, s.bms_serial.as_deref(), current)?, "current" | "unclear") {
+            rows.push(s);
+        }
+    }
+    let Some(w) = rows.iter().position(|x| x.kind == "written") else { return Ok(None) };
+    let mut previous = None;
+    for x in &rows[w + 1..] {
+        match x.kind.as_str() {
+            "read" if previous.is_none() => previous = Some(x.clone()),
+            "refused" => previous = None,
+            "written" => break,
+            _ => {}
+        }
+    }
+    Ok(Some((rows[w].clone(), previous)))
 }
 
 /// The cell model id of each place: the app stores an assignment (`{"cell": <id>, "parallel": n}`, `packCheck.ts`);
@@ -371,9 +450,12 @@ pub fn switches_unconfirmed(read: &Snap, older: &[Snap]) -> bool {
 }
 
 /// Records of the packs' own history archive, oldest first, after `after` and at or below `hwm`.
-pub fn archive(c: &Connection, inst: &str, pack: u8, after: i64, hwm: i64, limit: usize) -> Res<Vec<(i64, Vec<u8>, i64)>> {
+pub type ArchiveRow = (i64, Vec<u8>, i64, Option<String>);
+
+/// Records of the packs' own history archive, oldest first, with the String 2 checked for their read.
+pub fn archive(c: &Connection, inst: &str, pack: u8, after: i64, hwm: i64, limit: usize) -> Res<Vec<ArchiveRow>> {
     let mut st = c.prepare_cached(Q_ARCHIVE).or_fail()?;
-    let rows = st.query_map(params![inst, pack, after, hwm, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    let rows = st.query_map(params![inst, pack, after, hwm, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
     Ok(rows)
 }
 
@@ -792,8 +874,10 @@ mod tests {
     /// The only tables and columns any query may name. Everything else (names, endpoints, links, control, legacy,
     /// master serial, MQTT, file names) must never appear; JSON settings only for their strict parsers.
     const ALLOWED: &[(&str, &[&str])] = &[
-        ("installations", &["id", "created", "archived"]),
-        ("boards", &["id", "installation", "address", "bms_serial", "battery_serial", "first_seen", "last_seen", "gone", "current_at"]),
+        ("installations", &["id", "created", "archived", "last_connect"]),
+        ("boards", &["id", "installation", "address", "bms_serial", "battery_serial", "first_seen", "last_seen", "gone", "current_at", "serial_canonical"]),
+        // compared inside SQL only (`Q_MASTER_SERIAL`): the serial itself is never selected
+        ("master_serial", &["installation", "serial", "at"]),
         ("serial_alias", &["serial", "board", "id"]),
         ("place", &["installation", "address", "cell_type"]),
         ("layout", &["installation", "groups", "pairs"]),
@@ -803,7 +887,7 @@ mod tests {
         ("packs", &["installation", "data"]),
         ("wiring", &["installation", "data"]),
         ("param_snapshots", &["id", "installation", "address", "bms_serial", "at", "kind", "block"]),
-        ("bms_records", &["id", "installation", "address", "record", "read_at"]),
+        ("bms_records", &["id", "installation", "address", "record", "read_at", "bms_serial"]),
         ("logs", &["id", "installation", "address", "at", "kind", "release", "result"]),
         ("master_read", &["installation", "data", "marker_on", "at"]),
         ("patch_proof", &["installation", "address", "bms_serial", "release", "source", "at"]),
@@ -854,7 +938,7 @@ mod tests {
         for q in QUERIES {
             assert!(!tokens(q).contains(&"installation_links".to_string()), "{q}");
         }
-        for never in ["name", "control", "legacy", "file", "endpoint", "serial_canonical"] {
+        for never in ["name", "control", "legacy", "file", "endpoint"] {
             assert!(QUERIES.iter().all(|q| !tokens(q).contains(&never.to_string())), "{never}");
         }
     }
@@ -1099,7 +1183,7 @@ mod tests {
         let i = all.iter().position(|x| x.id == newest.id).unwrap();
         assert!(switches_unconfirmed(&all[i], &all[i + 1..]), "the full-history rule");
         assert!(unconfirmed(&db, "i", &newest).unwrap(), "the query rule agrees beyond 5 000 rows");
-        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, current: true };
+        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, current: true, current_at: None, canonical: None, aliases: 0 };
         let shown = latest_per_place(&db, "i", &[board]).unwrap();
         assert_eq!((shown[0].0.id, shown[0].1), (newest.id, true), "the current board's newest, not the other board's");
     }

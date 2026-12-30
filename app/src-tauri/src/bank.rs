@@ -606,6 +606,31 @@ pub(crate) fn refresh_live(state: &AppState, gen: u64) {
     state.ai_live.set_bank(gen, rev, v);
     // the notification status as the settings show it (`notify_status`), from the same rules
     state.ai_live.notify_bank(gen, rev, unchecked_can(&b, gen), confirmed_none(&b, gen));
+    state.ai_live.board_states(gen, rev, board_states(&b, gen));
+}
+
+/// What the bank decided about each board of connection `gen`, without its serial (`openbms_read::live::BoardLive`).
+fn board_states(b: &BankState, gen: u64) -> BTreeMap<u8, openbms_read::live::BoardLive> {
+    let Some(b) = b.current(gen) else { return BTreeMap::new() };
+    b.packs
+        .iter()
+        .map(|(a, seen)| {
+            let (verdict, why) = match seen {
+                Seen::Known => ("known", None),
+                Seen::Unchecked => ("unchecked", None),
+                Seen::Failed => ("failed", None),
+                Seen::Unconfirmed(h) => ("unconfirmed", Some(match h.why {
+                    Why::New => "new",
+                    Why::Moved => "moved",
+                    Why::Foreign => "foreign",
+                    Why::Legacy => "legacy",
+                    Why::Earlier => "earlier",
+                })),
+            };
+            let serial_state = if b.boards_read.contains_key(a) { "real" } else { "none" };
+            (*a, openbms_read::live::BoardLive { verdict, why, serial_state, canonical: b.canonical.get(a).copied() })
+        })
+        .collect()
 }
 
 /// The CAN socket's master battery serial differs from the one stored for the installation (a positive conflict).
@@ -1294,6 +1319,28 @@ mod tests {
         assert!(!can_unchecked(&state, gen) && !can_master_unread(&state, gen));
         can_master_read(&state, gen, false);
         assert!(notify_check(&state, gen, 0) == Check::Waiting && !can_master_unread(&state, gen), "answered: not asked again");
+    }
+
+    /// Each answering pack's board in the live state: the bank's verdict and why, and the String 2 state, no serial.
+    #[test]
+    fn the_live_board_state_is_the_banks_verdict_without_the_serial() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1, 2, 3]);
+        board_read(&state, gen, 1, String2::Real("SYN-PRIVATE-1"));
+        note(&state, gen, 1, Seen::Known);
+        board_read(&state, gen, 2, String2::Real("SYN-PRIVATE-2"));
+        note(&state, gen, 2, held(Why::Foreign, NONE));
+        note(&state, gen, 3, Seen::Unchecked);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now());
+        let board = |a: u64| v["packs"].as_array().unwrap().iter().find(|p| p["address"] == a).unwrap()["board"].clone();
+        assert_eq!((board(1)["verdict"].as_str(), board(1)["serial_state"].as_str()), (Some("known"), Some("real")));
+        assert_eq!((board(2)["verdict"].as_str(), board(2)["why"].as_str()), (Some("unconfirmed"), Some("foreign")));
+        assert_eq!((board(3)["verdict"].as_str(), board(3)["serial_state"].as_str()), (Some("unchecked"), Some("none")));
+        assert!(!v.to_string().contains("SYN-PRIVATE"));
     }
 
     /// The live notification status follows the same rules as `notify_status` (`can_unchecked`, `none_confirmed`).
