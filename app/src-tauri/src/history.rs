@@ -50,11 +50,17 @@ CREATE TABLE pack(site INTEGER NOT NULL, pack INTEGER NOT NULL, t INTEGER NOT NU
   spread_lo INTEGER, spread_hi INTEGER, i_lo INTEGER, i_hi INTEGER,
   -- the BMS's balancing bits (bit n = cell n+1), NULL without a parsed status; per minute row the OR of its rows,
   -- bal_rows of them with a bit set out of bal_n with a status (a raw row: 0/1 of 1)
-  balancing INTEGER, bal_rows INTEGER, bal_n INTEGER, PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
+  balancing INTEGER, bal_rows INTEGER, bal_n INTEGER,
+  -- step 5 (see `pack_state_columns`): resolution, switch and operating-state counts, port voltage, last values
+  res INTEGER, sw_n INTEGER, sw_dis INTEGER, sw_chg INTEGER, sw_lim INTEGER, sw_heat INTEGER,
+  st_n INTEGER, st_dis INTEGER, st_chg INTEGER, st_standby INTEGER, st_off INTEGER, port_sum INTEGER, port_n INTEGER,
+  full_last INTEGER, soh_last INTEGER, e_chg_last INTEGER, e_dis_last INTEGER, full_t INTEGER, soh_t INTEGER, e_chg_t INTEGER, e_dis_t INTEGER,
+  PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
 CREATE INDEX pack_t ON pack(t);
 CREATE TABLE system(site INTEGER NOT NULL, t INTEGER NOT NULL, session INTEGER NOT NULL, n INTEGER NOT NULL,
   current INTEGER, soc INTEGER, voltage INTEGER, ccl INTEGER, dcl INTEGER, cvl INTEGER,
-  cell_max INTEGER, cell_min INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
+  cell_max INTEGER, cell_min INTEGER,
+  res INTEGER, dvl_sum INTEGER, dvl_n INTEGER, sf_n INTEGER, sf_chg_ok INTEGER, sf_dis_ok INTEGER, sf_fault INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
 CREATE INDEX system_t ON system(t);
 CREATE TABLE events(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, pack INTEGER NOT NULL, key TEXT NOT NULL,
   severity TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER);
@@ -63,7 +69,7 @@ CREATE INDEX events_start ON events(start);
 
 /// Migrations of an existing file, in order; a new file gets SCHEMA and counts them as done. The SQL is frozen
 /// as it was written: later changes are new steps.
-const MIGRATIONS: &[crate::migrate::Step] = &[site_keys, pack_spread, pack_balancing, pack_filter_per_site];
+const MIGRATIONS: &[crate::migrate::Step] = &[site_keys, pack_spread, pack_balancing, pack_filter_per_site, pack_state_columns];
 
 /// 1: `pack` and `system` keyed per site (from their session), so compaction no longer merges two installations'
 /// rows of the same minute. Rows whose session is gone were in no site's view; they keep the empty site.
@@ -146,6 +152,36 @@ fn pack_filter_per_site(db: &Connection) -> rusqlite::Result<()> {
         s.insert("moved".into(), json!({ "packs": packs, "sites": moved }));
     }
     db.execute("UPDATE meta SET value = ?1 WHERE key = 'settings'", [Value::Object(s).to_string()])?;
+    Ok(())
+}
+
+/// 5: per row the resolution and what the status, the telemetry and the master's values add (every count per row,
+/// summed by compaction; rows from before stay NULL = unknown):
+/// - pack `res`: 0 one answer, 1 a minute row (NULL: unknown, readers fall back to the row's contents);
+/// - `sw_n` rows with a parsed status, of them `sw_dis`, `sw_chg`, `sw_lim`, `sw_heat` with that switch on (wire bits
+///   0 discharge MOSFET, 1 charge MOSFET, 2 current limiter, 3 heater); `st_n` and `st_dis`, `st_chg`, `st_standby`,
+///   `st_off` the same for the operating state's bits (0x01, 0x02, 0x10, 0x20);
+/// - `port_sum` the sum of the output voltages (10 mV) of `port_n` answers with one (exact through reaggregation);
+/// - `full_last` (10 mAh), `soh_last` (0.1 %), `e_chg_last`, `e_dis_last` (0.1 kWh): the last valid value in the row,
+///   each with its own time (`full_t`, `soh_t`, `e_chg_t`, `e_dis_t`), so a later merge never moves it backwards;
+/// - system `res` as above, `dvl_sum` the sum (10 mV) over `dvl_n`, `sf_n` rows with the master's flags, of them
+///   `sf_chg_ok` charge allowed, `sf_dis_ok` discharge allowed, `sf_fault` a pack communication fault.
+///
+/// Each column only where the table lacks it, so a repeat changes nothing.
+fn pack_state_columns(db: &Connection) -> rusqlite::Result<()> {
+    const PACK: [&str; 21] = [
+        "res", "sw_n", "sw_dis", "sw_chg", "sw_lim", "sw_heat", "st_n", "st_dis", "st_chg", "st_standby", "st_off", "port_sum", "port_n", "full_last", "soh_last", "e_chg_last", "e_dis_last",
+        "full_t", "soh_t", "e_chg_t", "e_dis_t",
+    ];
+    const SYSTEM: [&str; 7] = ["res", "dvl_sum", "dvl_n", "sf_n", "sf_chg_ok", "sf_dis_ok", "sf_fault"];
+    for (table, cols) in [("pack", &PACK[..]), ("system", &SYSTEM[..])] {
+        for col in cols {
+            let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", [table, col], |r| r.get(0))?;
+            if !has {
+                db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} INTEGER;"))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -774,16 +810,21 @@ impl History {
                 let pack = tx
                     .execute(
                         "INSERT OR IGNORE INTO pack(site, pack, t, session, n, current, soc, voltage, remaining, cycles, cell_max, cell_min, temp_max, temp_min,
-                           ambient, mosfet, cells, temps, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n) SELECT ?2, pack, t, session, n, current, soc,
+                           ambient, mosfet, cells, temps, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n,
+                           res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, full_t, soh_t, e_chg_t, e_dis_t)
+                         SELECT ?2, pack, t, session, n, current, soc,
                            voltage, remaining, cycles, cell_max, cell_min, temp_max, temp_min, ambient, mosfet, cells, temps, spread_lo, spread_hi, i_lo, i_hi,
-                           balancing, bal_rows, bal_n FROM pack WHERE site = ?1",
+                           balancing, bal_rows, bal_n,
+                           res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, full_t, soh_t, e_chg_t, e_dis_t
+                         FROM pack WHERE site = ?1",
                         [o, new_id],
                     )
                     .map_err(e2s)? as u64;
                 let system = tx
                     .execute(
-                        "INSERT OR IGNORE INTO system(site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min)
-                         SELECT ?2, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE site = ?1",
+                        "INSERT OR IGNORE INTO system(site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault)
+                         SELECT ?2, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault
+                         FROM system WHERE site = ?1",
                         [o, new_id],
                     )
                     .map_err(e2s)? as u64;
@@ -980,11 +1021,14 @@ fn insert_pack(db: &Connection, site: i64, session: i64, t: i64, address: u8, up
         None if merged && tm.get("balancing").is_some() => None,
         None => own,
     };
+    let v = PackState::of(tm, &update["status"], t, merged, keep_existing).values();
     let changed = db
         .prepare_cached(&format!(
             "INSERT OR {} INTO pack(pack, t, session, n, current, soc, voltage, remaining, cycles, cell_max, cell_min,
-               temp_max, temp_min, ambient, mosfet, cells, temps, site, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n)
-               VALUES(?1, ?2, ?3, ?25, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+               temp_max, temp_min, ambient, mosfet, cells, temps, site, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n,
+               res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, full_t, soh_t, e_chg_t, e_dis_t)
+               VALUES(?1, ?2, ?3, ?25, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+               ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)",
             if keep_existing { "IGNORE" } else { "REPLACE" }
         ))?
         .execute(params![
@@ -998,8 +1042,9 @@ fn insert_pack(db: &Connection, site: i64, session: i64, t: i64, address: u8, up
         tm["cycles"].as_i64(),
         cell_max,
         cell_min,
-        temps.iter().max(),
-        temps.iter().min(),
+        // an export carries the minute's extremes; else the sensors' own
+        scaled(&tm["temp_max"], 10.0).or(temps.iter().max().copied()),
+        scaled(&tm["temp_min"], 10.0).or(temps.iter().min().copied()),
         scaled(&tm["ambient_temperature"], 10.0),
         scaled(&tm["power_temperature"], 10.0),
         cells.as_deref().map(blob_u16),
@@ -1013,8 +1058,97 @@ fn insert_pack(db: &Connection, site: i64, session: i64, t: i64, address: u8, up
         bal("balancing_rows", balancing.map(|b| i64::from(b != 0))),
         bal("balancing_n", balancing.map(|_| 1)),
         n,
+        v[0],
+        v[1],
+        v[2],
+        v[3],
+        v[4],
+        v[5],
+        v[6],
+        v[7],
+        v[8],
+        v[9],
+        v[10],
+        v[11],
+        v[12],
+        v[13],
+        v[14],
+        v[15],
+        v[16],
+        v[17],
+        v[18],
+        v[19],
+        v[20],
     ])?;
     Ok(changed > 0)
+}
+
+/// The step 5 columns of a pack row (see `pack_state_columns`).
+struct PackState {
+    res: Option<i64>,
+    sw: (Option<i64>, [Option<i64>; 4]),
+    st: (Option<i64>, [Option<i64>; 4]),
+    port: (Option<i64>, Option<i64>),
+    last: [Option<i64>; 4],
+    last_t: [Option<i64>; 4],
+}
+
+impl PackState {
+    /// From a row's telemetry (`tm`) and status: an export carries its counts (`switches`, `states`, `port_n`, `res`) and
+    /// they are taken as they are; a live answer is one row with its status's bits (none without a status: count 0); an
+    /// import without them (an older export) leaves them unknown. `merged`: the row stands for several answers.
+    fn of(tm: &Value, status: &Value, t: i64, merged: bool, import: bool) -> PackState {
+        let counts = |key: &str, names: [&str; 4], bits: [i64; 4], field: &str| -> (Option<i64>, [Option<i64>; 4]) {
+            match tm.get(key) {
+                Some(v) if v.is_object() => (v["n"].as_i64(), names.map(|k| v[k].as_i64())),
+                _ => match status.get(field).and_then(Value::as_i64) {
+                    Some(x) => (Some(1), bits.map(|b| Some(i64::from(x & b != 0)))),
+                    None if import => (None, [None; 4]),
+                    None => (Some(0), [None; 4]),
+                },
+            }
+        };
+        // an export carries the exact sum; an answer its own voltage
+        let port = match tm.get("port_sum") {
+            Some(v) => v.as_i64(),
+            None => scaled(&tm["port_voltage"], 100.0),
+        };
+        let port_n = match tm.get("port_n") {
+            Some(v) => v.as_i64(),
+            None if port.is_some() => Some(1),
+            None if import => None,
+            None => Some(0),
+        };
+        let last = [scaled(&tm["full_capacity_ah"], 100.0), scaled(&tm["soh"], 10.0), scaled(&tm["energy_charged_kwh"], 10.0), scaled(&tm["energy_discharged_kwh"], 10.0)];
+        // each last value's own time: an export carries them, an answer's is its own
+        let times = tm.get("last_t").and_then(Value::as_array);
+        let last_t: [Option<i64>; 4] = std::array::from_fn(|i| match times {
+            Some(a) => a.get(i).and_then(Value::as_i64).filter(|_| last[i].is_some()),
+            None => last[i].map(|_| t),
+        });
+        PackState {
+            // an import without it (an older export) leaves it unknown: the readers' contents rule decides
+            res: match tm.get("res") {
+                Some(v) => v.as_i64(),
+                None if import => None,
+                None => Some(i64::from(merged)),
+            },
+            sw: counts("switches", ["dis", "chg", "lim", "heat"], [0x01, 0x02, 0x04, 0x08], "switch_state"),
+            st: counts("states", ["dis", "chg", "standby", "off"], [0x01, 0x02, 0x10, 0x20], "system_status"),
+            port: (port, port_n),
+            last,
+            last_t,
+        }
+    }
+
+    /// res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last,
+    /// soh_last, e_chg_last, e_dis_last, full_t, soh_t, e_chg_t, e_dis_t
+    fn values(&self) -> [Option<i64>; 21] {
+        let (sw, st, l, lt) = (self.sw.1, self.st.1, self.last, self.last_t);
+        [
+            self.res, self.sw.0, sw[0], sw[1], sw[2], sw[3], self.st.0, st[0], st[1], st[2], st[3], self.port.0, self.port.1, l[0], l[1], l[2], l[3], lt[0], lt[1], lt[2], lt[3],
+        ]
+    }
 }
 
 fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Value, keep_existing: bool) -> rusqlite::Result<bool> {
@@ -1022,10 +1156,34 @@ fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Valu
     if !v.is_object() {
         return Ok(false);
     }
+    // step 5: an export carries its counts (`res`, `dvl_n`, `flags`); a live answer is one row (without the flags: count
+    // 0); an import without them (an older export) leaves them unknown
+    let res = match v.get("res") {
+        Some(x) => x.as_i64(),
+        None if keep_existing => None,
+        None => Some(0),
+    };
+    let dvl = match v.get("dvl_sum") {
+        Some(x) => x.as_i64(),
+        None => scaled(&v["discharge_voltage_limit"], 100.0),
+    };
+    let dvl_n = match v.get("dvl_n") {
+        Some(x) => x.as_i64(),
+        None if dvl.is_some() => Some(1),
+        None if keep_existing => None,
+        None => Some(0),
+    };
+    let flag = |k: &str| v[k].as_bool().map(i64::from);
+    let (sf_n, sf) = match v.get("flags") {
+        Some(f) if f.is_object() => (f["n"].as_i64(), [f["chg_ok"].as_i64(), f["dis_ok"].as_i64(), f["fault"].as_i64()]),
+        _ if v["charge_allowed"].is_boolean() => (Some(1), [flag("charge_allowed"), flag("discharge_allowed"), flag("pack_communication_fault")]),
+        _ if keep_existing => (None, [None; 3]),
+        _ => (Some(0), [None; 3]),
+    };
     let changed = db
         .prepare_cached(&format!(
-            "INSERT OR {} INTO system(t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, site)
-             VALUES(?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR {} INTO system(t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, site, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault)
+             VALUES(?1, ?2, ?19, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             if keep_existing { "IGNORE" } else { "REPLACE" }
         ))?
         .execute(params![
@@ -1040,6 +1198,14 @@ fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Valu
         scaled(&v["highest_cell_voltage"], 1000.0),
         scaled(&v["lowest_cell_voltage"], 1000.0),
         site,
+        res,
+        dvl,
+        dvl_n,
+        sf_n,
+        sf[0],
+        sf[1],
+        sf[2],
+        v["samples"].as_i64().filter(|n| *n >= 1).unwrap_or(1),
     ])?;
     Ok(changed > 0)
 }
@@ -1102,31 +1268,11 @@ fn valid_event_pack(v: &Value) -> bool {
     v["pack"].as_u64().is_some_and(|a| a <= MAX_PACK_ADDRESS)
 }
 
-/// An event of the site with this pack, key and start: its id and end.
-fn known_event(db: &Connection, site: &str, pack: i64, key: &str, start: i64) -> rusqlite::Result<Option<(i64, Option<i64>)>> {
-    db.prepare_cached("SELECT e.id, e.end FROM events e JOIN sessions s ON s.id = e.session WHERE s.site = ?1 AND e.pack = ?2 AND e.key = ?3 AND e.start = ?4")?
+/// A known event's id and the session that actually owns it.
+fn known_event(db: &Connection, site: &str, pack: i64, key: &str, start: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    db.prepare_cached("SELECT e.id, e.session FROM events e JOIN sessions s ON s.id = e.session WHERE s.site = ?1 AND e.pack = ?2 AND e.key = ?3 AND e.start = ?4")?
         .query_row(params![site, pack, key, start], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
-}
-
-/// One event line (pack, key, severity, start, end; the bundle's events.jsonl and the JSONL export's `event`) into
-/// `session`: a known one (site, pack, key, start) only gets a missing or later end. Returns whether it was added.
-fn import_event(db: &Connection, site: &str, session: i64, v: &Value) -> rusqlite::Result<bool> {
-    let (Some(pack), Some(key), Some(sev), Some(start)) = (v["pack"].as_i64(), v["key"].as_str(), v["severity"].as_str(), v["start"].as_i64()) else { return Ok(false) };
-    let end = v["end"].as_i64();
-    match known_event(db, site, pack, key, start)? {
-        // an event still open there or here: the end known now, or the later confirmed one
-        Some((id, have)) => {
-            if let Some(end) = end.filter(|e| have.is_none_or(|h| *e > h)) {
-                db.execute("UPDATE events SET end = ?2 WHERE id = ?1", params![id, end])?;
-            }
-            Ok(false)
-        }
-        None => {
-            db.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![session, pack, key, sev, start, end])?;
-            Ok(true)
-        }
-    }
 }
 
 /// A known event of an import gets the later end `t` (never an earlier one; `open_too`: also one without an end), and
@@ -1237,6 +1383,31 @@ struct PackAcc {
     temp_min: Acc,
     cells: Vec<Acc>,
     temps: Vec<Acc>,
+    /// step 5: the switch and state counts summed (unknown ones count neither way), the port voltage weighted by its
+    /// count, the last valid value of each `*_last` column by time
+    counts: [Option<i64>; 10],
+    port_sum: Option<i64>,
+    port_n: Option<i64>,
+    last: [Option<(i64, i64)>; 4],
+    /// the rows merged and the first one's resolution: a lone row keeps its own (one answer stays one)
+    rows: usize,
+    res: Option<i64>,
+}
+
+/// Add `v` to an optional sum: unknown stays unknown only while every part is.
+fn add_count(sum: &mut Option<i64>, v: Option<i64>) {
+    if let Some(v) = v {
+        *sum = Some(sum.unwrap_or(0) + v);
+    }
+}
+
+/// Keep the value of the latest time (a later row of the same time wins).
+fn keep_last(slot: &mut Option<(i64, i64)>, t: i64, v: Option<i64>) {
+    if let Some(v) = v {
+        if slot.is_none_or(|(at, _)| t >= at) {
+            *slot = Some((t, v));
+        }
+    }
 }
 
 /// One row per site, pack and minute.
@@ -1245,7 +1416,10 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
     {
         let mut st = tx.prepare(
             "SELECT site, pack, t, session, n, current, soc, voltage, remaining, cycles, ambient, mosfet, cell_max, cell_min,
-               temp_max, temp_min, cells, temps, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n FROM pack WHERE t >= ?1 AND t < ?2",
+               temp_max, temp_min, cells, temps, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n,
+               sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, res,
+               full_t, soh_t, e_chg_t, e_dis_t
+             FROM pack WHERE t >= ?1 AND t < ?2",
         )?;
         let mut rows = st.query([from, to])?;
         while let Some(r) = rows.next()? {
@@ -1268,8 +1442,28 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
                 temp_min: Acc::default(),
                 cells: vec![],
                 temps: vec![],
+                counts: [None; 10],
+                port_sum: None,
+                port_n: None,
+                last: [None; 4],
+                rows: 0,
+                res: r.get(41).unwrap_or(None),
             });
             g.n += w;
+            g.rows += 1;
+            if g.session != r.get::<_, i64>(3)? {
+                g.session = -(MIXED_BASE + key.2.div_euclid(MINUTE_MS));
+            }
+            for (i, sum) in g.counts.iter_mut().enumerate() {
+                add_count(sum, r.get(25 + i)?);
+            }
+            add_count(&mut g.port_sum, r.get(35)?);
+            add_count(&mut g.port_n, r.get(36)?);
+            for (i, slot) in g.last.iter_mut().enumerate() {
+                // by the value's own time (a row from before it was kept: the row's)
+                let at: Option<i64> = r.get(42 + i)?;
+                keep_last(slot, at.unwrap_or(t), r.get(37 + i)?);
+            }
             for (i, col) in [5, 6, 7, 8, 9, 10, 11].into_iter().enumerate() {
                 g.cols[i].add(r.get(col)?, w);
             }
@@ -1305,8 +1499,10 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM pack WHERE t >= ?1 AND t < ?2", [from, to])?;
     let mut ins = tx.prepare(
         "INSERT INTO pack(pack, t, session, n, current, soc, voltage, remaining, cycles, ambient, mosfet, cell_max, cell_min,
-           temp_max, temp_min, cells, temps, site, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n)
-           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+           temp_max, temp_min, cells, temps, site, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n,
+           res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, full_t, soh_t, e_chg_t, e_dis_t)
+           VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
+           ?42, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?43, ?44, ?45, ?46)",
     )?;
     for ((site, pack, t), g) in groups {
         let m = |i: usize| g.cols[i].mean();
@@ -1316,7 +1512,11 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
         ins.execute(params![
             pack, t, g.session, g.n, m(0), m(1), m(2), m(3), g.cycles.map(|c| c.1), m(5), m(6),
             g.cell_max.max, g.cell_min.min, g.temp_max.max, g.temp_min.min, blob_u16(&cells), blob_i16(&temps), site,
-            spread.0, spread.1, current.0, current.1, g.balancing, g.bal_rows, g.bal_n
+            spread.0, spread.1, current.0, current.1, g.balancing, g.bal_rows, g.bal_n,
+            g.counts[0], g.counts[1], g.counts[2], g.counts[3], g.counts[4], g.counts[5], g.counts[6], g.counts[7], g.counts[8], g.counts[9],
+            g.port_sum, g.port_n, g.last[0].map(|x| x.1), g.last[1].map(|x| x.1), g.last[2].map(|x| x.1), g.last[3].map(|x| x.1),
+            if g.rows == 1 { g.res } else { Some(1) },
+            g.last[0].map(|x| x.0), g.last[1].map(|x| x.0), g.last[2].map(|x| x.0), g.last[3].map(|x| x.0)
         ])?;
     }
     Ok(())
@@ -1324,26 +1524,44 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
 
 /// One row per site and minute.
 fn compact_system(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
-    let mut groups: BTreeMap<(i64, i64), (i64, i64, Vec<Acc>)> = BTreeMap::new();
+    /// session, n, the eight value columns; step 5: the DVL sum, its count, the flag counts, the rows merged and the
+    /// first one's resolution (a lone row keeps its own)
+    type SysAcc = (i64, i64, Vec<Acc>, Option<i64>, Option<i64>, [Option<i64>; 4], usize, Option<i64>);
+    let mut groups: BTreeMap<(i64, i64), SysAcc> = BTreeMap::new();
     {
-        let mut st = tx.prepare("SELECT site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE t >= ?1 AND t < ?2")?;
+        let mut st = tx.prepare(
+            "SELECT site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault, res FROM system WHERE t >= ?1 AND t < ?2",
+        )?;
         let mut rows = st.query([from, to])?;
         while let Some(r) = rows.next()? {
             let t: i64 = r.get(1)?;
             let w: i64 = r.get(3)?;
             let key = (r.get::<_, i64>(0)?, t.div_euclid(MINUTE_MS) * MINUTE_MS);
-            let g = groups.entry(key).or_insert_with(|| (r.get(2).unwrap_or(0), 0, vec![Acc::default(); 8]));
+            let g = groups.entry(key).or_insert_with(|| (r.get(2).unwrap_or(0), 0, vec![Acc::default(); 8], None, None, [None; 4], 0, r.get(18).unwrap_or(None)));
             g.1 += w;
+            g.6 += 1;
+            if g.0 != r.get::<_, i64>(2)? {
+                g.0 = -(MIXED_BASE + key.1.div_euclid(MINUTE_MS));
+            }
             for (i, acc) in g.2.iter_mut().enumerate() {
                 acc.add(r.get(4 + i)?, w);
+            }
+            add_count(&mut g.3, r.get(12)?);
+            add_count(&mut g.4, r.get(13)?);
+            for (i, sum) in g.5.iter_mut().enumerate() {
+                add_count(sum, r.get(14 + i)?);
             }
         }
     }
     tx.execute("DELETE FROM system WHERE t >= ?1 AND t < ?2", [from, to])?;
-    let mut ins = tx.prepare("INSERT INTO system(site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")?;
-    for ((site, t), (session, n, a)) in groups {
+    let mut ins = tx.prepare(
+        "INSERT INTO system(site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?19, ?13, ?14, ?15, ?16, ?17, ?18)",
+    )?;
+    for ((site, t), (session, n, a, dvl, dvl_n, sf, rows, res)) in groups {
+        let res = if rows == 1 { res } else { Some(1) };
         // limits: the lowest in the minute (the stricter one), extremes as extremes
-        ins.execute(params![site, t, session, n, a[0].mean(), a[1].mean(), a[2].mean(), a[3].min, a[4].min, a[5].min, a[6].max, a[7].min])?;
+        ins.execute(params![site, t, session, n, a[0].mean(), a[1].mean(), a[2].mean(), a[3].min, a[4].min, a[5].min, a[6].max, a[7].min, dvl, dvl_n, sf[0], sf[1], sf[2], sf[3], res])?;
     }
     Ok(())
 }
@@ -1483,6 +1701,16 @@ fn f(v: Option<i64>, scale: f64) -> Value {
     v.map_or(Value::Null, |v| json!(v as f64 / scale))
 }
 
+/// A count column (at `at`) and the four after it as `{n, <names>}`; null when the count is unknown.
+fn counts(r: &rusqlite::Row, at: usize, names: [&str; 4]) -> rusqlite::Result<Value> {
+    let Some(n) = r.get::<_, Option<i64>>(at)? else { return Ok(Value::Null) };
+    let mut v = json!({ "n": n });
+    for (i, k) in names.iter().enumerate() {
+        v[*k] = json!(r.get::<_, Option<i64>>(at + 1 + i)?);
+    }
+    Ok(v)
+}
+
 /// The CSV files of an export: the packs' file (`None` without packs) and the master's (`None` without its rows).
 /// Without packs the master's rows go into the chosen file itself; with both, the master's file is `<stem>_master.csv`
 /// next to it. The save dialog asked only about the chosen file, so a companion that already exists is never
@@ -1523,13 +1751,15 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
     let mut ps = db
         .prepare(&format!(
             "SELECT t, pack, current, soc, voltage, remaining, cycles, ambient, mosfet, cells, temps, n, spread_lo, spread_hi, i_lo, i_hi,
-               balancing, bal_rows, bal_n, cell_max, cell_min FROM pack
+               balancing, bal_rows, bal_n, cell_max, cell_min, res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off,
+               port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, temp_max, temp_min, full_t, soh_t, e_chg_t, e_dis_t, session FROM pack
              WHERE {in_site} AND pack IN ({pack_list}) AND t >= ?2 AND t <= ?3 ORDER BY t, pack"
         ))
         .map_err(e2s)?;
     let mut ss = db
         .prepare(&format!(
-            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE {in_site} AND ?4 AND t >= ?2 AND t <= ?3 ORDER BY t"
+            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault, n, session FROM system
+             WHERE {in_site} AND ?4 AND t >= ?2 AND t <= ?3 ORDER BY t"
         ))
         .map_err(e2s)?;
 
@@ -1551,8 +1781,19 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             "balancing": r.get::<_, Option<i64>>(16)?, "balancing_rows": r.get::<_, Option<i64>>(17)?, "balancing_n": r.get::<_, Option<i64>>(18)?,
             // the extremes as stored: a minute row's are the minute's, not those of its averaged cells
             "cell_max": f(r.get(19)?, 1000.0), "cell_min": f(r.get(20)?, 1000.0),
+            // step 5 as stored (null: unknown), so an import keeps a minute row's counts and last values
+            "res": r.get::<_, Option<i64>>(21)?,
+            "switches": counts(r, 22, ["dis", "chg", "lim", "heat"])?, "states": counts(r, 27, ["dis", "chg", "standby", "off"])?,
+            "port_sum": r.get::<_, Option<i64>>(32)?, "port_n": r.get::<_, Option<i64>>(33)?,
+            "last_t": [r.get::<_, Option<i64>>(40)?, r.get::<_, Option<i64>>(41)?, r.get::<_, Option<i64>>(42)?, r.get::<_, Option<i64>>(43)?],
+            "full_capacity_ah": f(r.get(34)?, 100.0), "soh": f(r.get(35)?, 10.0), "energy_charged_kwh": f(r.get(36)?, 10.0), "energy_discharged_kwh": f(r.get(37)?, 10.0),
+            // the extremes as stored: a minute row's coldest and warmest sensor, not those of its averaged sensors
+            "temp_max": f(r.get(38)?, 10.0), "temp_min": f(r.get(39)?, 10.0),
         });
-        Ok((t, json!({ "t": t, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
+        // A legacy file shares a transfer key with its events. Only its values carry the
+        // unknown-origin mark, which prevents bank comparisons across recordings.
+        let session: i64 = r.get(44)?;
+        Ok((t, json!({ "t": t, "session": session.unsigned_abs(), "session_unknown": session <= 0, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
     };
     let sys_json = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
         let t: i64 = r.get(0)?;
@@ -1560,8 +1801,16 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             "current": f(r.get(1)?, 1000.0), "soc": f(r.get(2)?, 10.0), "voltage": f(r.get(3)?, 100.0),
             "charge_current_limit": f(r.get(4)?, 1000.0), "discharge_current_limit": f(r.get(5)?, 1000.0),
             "charge_voltage_limit": f(r.get(6)?, 100.0), "highest_cell_voltage": f(r.get(7)?, 1000.0), "lowest_cell_voltage": f(r.get(8)?, 1000.0),
+            // the answers a row stands for, so an imported minute row weighs as it did
+            "samples": r.get::<_, i64>(16)?,
+            "res": r.get::<_, Option<i64>>(9)?, "dvl_sum": r.get::<_, Option<i64>>(10)?, "dvl_n": r.get::<_, Option<i64>>(11)?,
+            "flags": match r.get::<_, Option<i64>>(12)? {
+                Some(n) => json!({ "n": n, "chg_ok": r.get::<_, Option<i64>>(13)?, "dis_ok": r.get::<_, Option<i64>>(14)?, "fault": r.get::<_, Option<i64>>(15)? }),
+                None => Value::Null,
+            },
         });
-        Ok((t, json!({ "t": t, "system": { "values": v, "error": null } })))
+        let session: i64 = r.get(17)?;
+        Ok((t, json!({ "t": t, "session": session.unsigned_abs(), "session_unknown": session <= 0, "system": { "values": v, "error": null } })))
     };
 
     match format {
@@ -1593,7 +1842,7 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             // events.jsonl), so an import brings them back
             let mut es = db
                 .prepare(&format!(
-                    "SELECT e.pack, e.key, e.severity, e.start, e.end FROM events e JOIN sessions s ON s.id = e.session
+                    "SELECT e.pack, e.key, e.severity, e.start, e.end, e.session, s.first, s.last FROM events e JOIN sessions s ON s.id = e.session
                      WHERE s.site = ?1 AND e.pack IN ({pack_list}) AND e.start <= ?3 AND (e.end IS NULL OR e.end >= ?2) ORDER BY e.start, e.id"
                 ))
                 .map_err(e2s)?;
@@ -1601,7 +1850,9 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             while let Some(r) = er.next().map_err(e2s)? {
                 let start: i64 = r.get(3).map_err(e2s)?;
                 let ev = json!({ "pack": r.get::<_, i64>(0).map_err(e2s)?, "key": r.get::<_, String>(1).map_err(e2s)?, "severity": r.get::<_, String>(2).map_err(e2s)?,
-                    "start": start, "end": r.get::<_, Option<i64>>(4).map_err(e2s)? });
+                    "start": start, "end": r.get::<_, Option<i64>>(4).map_err(e2s)?,
+                    // its session (the rows' key) and that session's recorded span, so an open event keeps its duration
+                    "session": r.get::<_, i64>(5).map_err(e2s)?, "session_first": r.get::<_, Option<i64>>(6).map_err(e2s)?, "session_last": r.get::<_, Option<i64>>(7).map_err(e2s)? });
                 writeln!(w, "{}", json!({ "t": start, "event": ev })).map_err(io)?;
             }
             w.flush().map_err(io)?;
@@ -1718,18 +1969,88 @@ pub fn export_events(db: &Connection, site: &str, out: &Path) -> Result<u64, Str
     let io = |e: std::io::Error| format!("{}: {e}", out.display());
     let mut w = std::io::BufWriter::new(std::fs::File::create(out).map_err(io)?);
     let mut stmt = db
-        .prepare("SELECT e.pack, e.key, e.severity, e.start, e.end FROM events e JOIN sessions s ON s.id = e.session WHERE s.site = ?1 ORDER BY e.start, e.id")
+        .prepare("SELECT e.pack, e.key, e.severity, e.start, e.end, e.session, s.first, s.last FROM events e JOIN sessions s ON s.id = e.session WHERE s.site = ?1 ORDER BY e.start, e.id")
         .map_err(e2s)?;
     let mut rows = stmt.query([site]).map_err(e2s)?;
     let mut n = 0;
     while let Some(r) = rows.next().map_err(e2s)? {
         let v = json!({ "pack": r.get::<_, i64>(0).map_err(e2s)?, "key": r.get::<_, String>(1).map_err(e2s)?, "severity": r.get::<_, String>(2).map_err(e2s)?,
-            "start": r.get::<_, i64>(3).map_err(e2s)?, "end": r.get::<_, Option<i64>>(4).map_err(e2s)? });
+            "start": r.get::<_, i64>(3).map_err(e2s)?, "end": r.get::<_, Option<i64>>(4).map_err(e2s)?,
+            "session": r.get::<_, i64>(5).map_err(e2s)?, "session_first": r.get::<_, Option<i64>>(6).map_err(e2s)?, "session_last": r.get::<_, Option<i64>>(7).map_err(e2s)? });
         writeln!(w, "{v}").map_err(io)?;
         n += 1;
     }
     w.flush().map_err(io)?;
     Ok(n)
+}
+
+/// Rows of no single recording: an older export's (this import alone) and a minute compacted across sessions. Stored as
+/// negative session values, each import and each such minute its own, so nothing joins them to another recording and
+/// `cell_limits` never takes them for one moment of the bank.
+const MIXED_BASE: i64 = 1 << 40;
+
+/// Export key to local session. Spans are indexed separately by actual owner, since a
+/// repeated alarm can belong to a session that was already here before this import.
+struct ImportSessions {
+    wrapper: i64,
+    site: String,
+    source: String,
+    bus: String,
+    map: HashMap<u64, i64>,
+    spans: HashMap<i64, (i64, i64)>,
+}
+
+impl ImportSessions {
+    fn mapped(&mut self, tx: &rusqlite::Transaction, key: Option<i64>) -> Result<i64, String> {
+        let Some(key) = key else { return Ok(self.wrapper) };
+        // Earlier exports put the unknown-origin mark in the sign of the value row's key.
+        let entry = self.map.entry(key.unsigned_abs());
+        Ok(match entry {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                tx.execute("INSERT INTO sessions(site, bus, source) VALUES(?1, ?2, ?3)", params![self.site, self.bus, self.source]).map_err(e2s)?;
+                *e.insert(tx.last_insert_rowid())
+            }
+        })
+    }
+
+    fn row(&mut self, tx: &rusqlite::Transaction, v: &Value) -> Result<i64, String> {
+        let key = v["session"].as_i64();
+        let id = self.mapped(tx, key)?;
+        Ok(if key.is_none_or(|k| k <= 0) || v["session_unknown"] == true { -id } else { id })
+    }
+
+    fn note(&mut self, owner: i64, first: i64, last: i64) {
+        let span = self.spans.entry(owner).or_insert((first, last));
+        span.0 = span.0.min(first);
+        span.1 = span.1.max(last);
+    }
+
+    /// Validate and deduplicate before creating a mapping. A duplicate with a later
+    /// horizon extends its original session even when the alarm is still open.
+    fn event(&mut self, tx: &rusqlite::Transaction, v: &Value, packs: &mut HashSet<u8>) -> Result<bool, String> {
+        let (Some(pack), Some(key), Some(sev), Some(start)) = (v["pack"].as_i64(), v["key"].as_str(), v["severity"].as_str(), v["start"].as_i64()) else { return Ok(false) };
+        let end = v["end"].as_i64();
+        let (owner, added) = match known_event(tx, &self.site, pack, key, start).map_err(e2s)? {
+            Some((id, owner)) => {
+                if let Some(t) = end {
+                    extend_known(tx, id, t, true).map_err(e2s)?;
+                }
+                (owner, false)
+            }
+            None => {
+                let owner = self.mapped(tx, v["session"].as_i64())?;
+                tx.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![owner, pack, key, sev, start, end]).map_err(e2s)?;
+                (owner, true)
+            }
+        };
+        // Status-only sessions may have a last status but no first telemetry.
+        let first = v["session_first"].as_i64().unwrap_or(start).min(start);
+        let last = v["session_last"].as_i64().unwrap_or(start).max(end.unwrap_or(start)).max(start);
+        self.note(owner, first, last);
+        packs.insert(pack as u8);
+        Ok(added)
+    }
 }
 
 fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&Path>, site: &str) -> Result<ImportStats, String> {
@@ -1740,11 +2061,15 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
     let mut stats = ImportStats::default();
     let mut open = OpenEvents::new();
     let mut seen_packs = HashSet::new();
+    let event_mark: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).map_err(e2s)?;
     let mut last_t = 0;
     // per pack the time of its last line with a status (the end of what the file says about its alarms)
     let mut last_status: HashMap<u8, i64> = HashMap::new();
     // events added from status lines, `event` lines and the events file: a session with any of them is kept
     let mut events_added = 0;
+    // the export's sessions (its own keys) each get one of their own here, with their spans kept as rows and events
+    // arrive (never read back from the recording); rows without a key (an older export) belong to this import alone
+    let mut sessions = ImportSessions { wrapper: session, site: site.to_string(), source: name.clone(), bus: String::new(), map: HashMap::new(), spans: HashMap::new() };
     let lines: Box<dyn Iterator<Item = std::io::Result<String>>> = match file {
         Some(f) => Box::new(std::io::BufReader::new(std::fs::File::open(f).map_err(|e| format!("{}: {e}", f.display()))?).lines()),
         None => Box::new(std::iter::empty()),
@@ -1765,6 +2090,7 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
         };
         let wrote = if let Some(bus) = v["start"]["bus"].as_str() {
             tx.execute("UPDATE sessions SET bus = ?2 WHERE id = ?1", params![session, bus]).map_err(e2s)?;
+            sessions.bus = bus.to_string();
             false
         } else if v["pack"].is_object() {
             // a pack address the protocol has (0..=15), else the line is skipped, never taken for pack 0
@@ -1776,20 +2102,27 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
                 last_status.entry(a).and_modify(|x| *x = (*x).max(t)).or_insert(t);
             }
             events_added += track_events(tx, &mut open, session, t, a, &v["pack"], Some(site)).map_err(e2s)?;
-            let w = insert_pack(tx, site_key, session, t, a, &v["pack"], true).map_err(e2s)?;
+            let s = sessions.row(tx, &v)?;
+            let w = insert_pack(tx, site_key, s, t, a, &v["pack"], true).map_err(e2s)?;
             if w {
+                sessions.note(s.abs(), t, t);
                 seen_packs.insert(a);
             }
             w
         } else if v["system"].is_object() {
-            insert_system(tx, site_key, session, t, &v["system"], true).map_err(e2s)?
+            let s = sessions.row(tx, &v)?;
+            let w = insert_system(tx, site_key, s, t, &v["system"], true).map_err(e2s)?;
+            if w {
+                sessions.note(s.abs(), t, t);
+            }
+            w
         } else if v["event"].is_object() {
             // the same address check as for pack lines
             if !valid_event_pack(&v["event"]) {
                 stats.skipped += 1;
                 continue;
             }
-            events_added += u64::from(import_event(tx, site, session, &v["event"]).map_err(e2s)?);
+            events_added += u64::from(sessions.event(tx, &v["event"], &mut seen_packs)?);
             false
         } else {
             stats.skipped += 1;
@@ -1812,21 +2145,27 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
                 stats.skipped += 1;
                 continue;
             }
-            events_added += u64::from(import_event(tx, site, session, &v).map_err(e2s)?);
+            events_added += u64::from(sessions.event(tx, &v, &mut seen_packs)?);
         }
     }
-    // the span and the packs also from the events added here: a file of status lines only is still listed
-    let (ev_first, ev_last): (Option<i64>, Option<i64>) =
-        tx.query_row("SELECT MIN(start), MAX(COALESCE(end, start)) FROM events WHERE session = ?1", [session], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e2s)?;
-    let first = [stats.from, ev_first].into_iter().flatten().min();
-    let last = [stats.to, ev_last].into_iter().flatten().max();
-    tx.execute("UPDATE sessions SET first = ?2, last = ?3 WHERE id = ?1", params![session, first, last]).map_err(e2s)?;
+    // Status lines can create events without any value rows. Inspect only this transaction's
+    // new events, once, after close_events has set the final end times.
+    let mut st = tx.prepare("SELECT pack, start, COALESCE(end, start) FROM events WHERE id > ?1 AND session = ?2").map_err(e2s)?;
+    let mut rows = st.query(params![event_mark, session]).map_err(e2s)?;
+    while let Some(r) = rows.next().map_err(e2s)? {
+        seen_packs.insert(r.get(0).map_err(e2s)?);
+        sessions.note(session, r.get(1).map_err(e2s)?, r.get(2).map_err(e2s)?);
+    }
+    for id in sessions.map.values().copied().chain([session]) {
+        if !sessions.spans.contains_key(&id) {
+            tx.execute("DELETE FROM sessions WHERE id = ?1", [id]).map_err(e2s)?;
+        }
+    }
+    for (id, (first, last)) in sessions.spans {
+        tx.execute("UPDATE sessions SET first = MIN(COALESCE(first, ?2), ?2), last = MAX(COALESCE(last, ?3), ?3) WHERE id = ?1", params![id, first, last]).map_err(e2s)?;
+    }
     for a in seen_packs {
         tx.execute("INSERT OR IGNORE INTO site_packs(site, pack) VALUES(?1, ?2)", params![site, a]).map_err(e2s)?;
-    }
-    tx.execute("INSERT OR IGNORE INTO site_packs(site, pack) SELECT ?1, pack FROM events WHERE session = ?2", params![site, session]).map_err(e2s)?;
-    if stats.rows == 0 && events_added == 0 {
-        tx.execute("DELETE FROM sessions WHERE id = ?1", [session]).map_err(e2s)?;
     }
     stats.events = events_added;
     Ok(stats)
@@ -2657,7 +2996,7 @@ mod tests {
         // and its writes (without a site) fail instead of landing under a wrong key
         assert!(Connection::open(&path).unwrap().execute("INSERT INTO pack(pack, t, session, n) VALUES(1, 1, 1, 1)", []).is_err());
         // the copy holds the file as it was
-        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-1".to_string(), "history.sqlite.bak-2".to_string(), "history.sqlite.bak-3".to_string(), "history.sqlite.bak-4".to_string()]);
+        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-1".to_string(), "history.sqlite.bak-2".to_string(), "history.sqlite.bak-3".to_string(), "history.sqlite.bak-4".to_string(), "history.sqlite.bak-5".to_string()]);
         let bak = Connection::open(path.with_file_name("history.sqlite.bak-1")).unwrap();
         let n: i64 = bak.query_row("SELECT COUNT(*) FROM pack", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 4);
@@ -2920,6 +3259,532 @@ mod tests {
         assert_eq!(tl.devices, vec!["Balancer A".to_string()]);
         assert_eq!((tl.first_assigned, tl.measured), (Some(1_020_000), false));
         assert_eq!(tl.slices.iter().map(|s| s.active + s.inactive + s.unassigned).sum::<i64>(), 100_000);
+    }
+
+    /// The layout after step 4 (as released), for files from before step 5.
+    const SCHEMA_V4: &str = "
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE sessions(id INTEGER PRIMARY KEY, site TEXT NOT NULL, bus TEXT NOT NULL, source TEXT NOT NULL, first INTEGER, last INTEGER);
+    CREATE TABLE site_packs(site TEXT NOT NULL, pack INTEGER NOT NULL, PRIMARY KEY(site, pack)) WITHOUT ROWID;
+    CREATE TABLE sites(id INTEGER PRIMARY KEY, site TEXT NOT NULL UNIQUE);
+    CREATE TABLE pack(site INTEGER NOT NULL, pack INTEGER NOT NULL, t INTEGER NOT NULL, session INTEGER NOT NULL, n INTEGER NOT NULL,
+      current INTEGER, soc INTEGER, voltage INTEGER, remaining INTEGER, cycles INTEGER,
+      cell_max INTEGER, cell_min INTEGER, temp_max INTEGER, temp_min INTEGER, ambient INTEGER, mosfet INTEGER,
+      cells BLOB, temps BLOB, spread_lo INTEGER, spread_hi INTEGER, i_lo INTEGER, i_hi INTEGER,
+      balancing INTEGER, bal_rows INTEGER, bal_n INTEGER, PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
+    CREATE INDEX pack_t ON pack(t);
+    CREATE TABLE system(site INTEGER NOT NULL, t INTEGER NOT NULL, session INTEGER NOT NULL, n INTEGER NOT NULL,
+      current INTEGER, soc INTEGER, voltage INTEGER, ccl INTEGER, dcl INTEGER, cvl INTEGER,
+      cell_max INTEGER, cell_min INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
+    CREATE INDEX system_t ON system(t);
+    CREATE TABLE events(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, pack INTEGER NOT NULL, key TEXT NOT NULL,
+      severity TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER);
+    CREATE INDEX events_start ON events(start);
+    PRAGMA user_version = 1;
+    INSERT INTO meta(key, value) VALUES('migration', '4');
+    ";
+
+    /// A file after step 4 with recent rows (not compacted on open): two pack rows, one master row.
+    fn v4_db(name: &str) -> (PathBuf, i64) {
+        let dir = std::env::temp_dir().join(format!("openbms-history-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA_V4).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let b = now_ms() / MINUTE_MS * MINUTE_MS - 3_600_000;
+        db.execute_batch(&format!(
+            "INSERT INTO sites VALUES(1, 'inst-a');
+             INSERT INTO sessions VALUES(1, 'inst-a', 'can', 'live', {b}, {b} + 20000);
+             INSERT INTO site_packs VALUES('inst-a', 3);
+             INSERT INTO pack(site, pack, t, session, n, current, soc) VALUES(1, 3, {b} + 1000, 1, 1, 1000, 500), (1, 3, {b} + 20000, 1, 1, 2000, 501);
+             INSERT INTO system(site, t, session, n, current, dcl) VALUES(1, {b} + 1500, 1, 1, 3000, 90000);"
+        ))
+        .unwrap();
+        (path, b)
+    }
+
+    const PACK_NEW: [&str; 17] = ["res", "sw_n", "sw_dis", "sw_chg", "sw_lim", "sw_heat", "st_n", "st_dis", "st_chg", "st_standby", "st_off", "port_sum", "port_n", "full_last", "soh_last", "e_chg_last", "e_dis_last"];
+    const SYSTEM_NEW: [&str; 7] = ["res", "dvl_sum", "dvl_n", "sf_n", "sf_chg_ok", "sf_dis_ok", "sf_fault"];
+
+    /// The step 5 columns of every pack row (by time), in `PACK_NEW` order.
+    fn state_rows(path: &Path, site: &str) -> Vec<(i64, Vec<Option<i64>>)> {
+        reader(path)
+            .unwrap()
+            .prepare(&format!("SELECT t, {} FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) ORDER BY t", PACK_NEW.join(", ")))
+            .unwrap()
+            .query_map([site], |r| Ok((r.get(0)?, (1..=PACK_NEW.len()).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>()?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The step 5 columns of every system row (by time), in `SYSTEM_NEW` order.
+    fn system_state_rows(path: &Path, site: &str) -> Vec<(i64, Vec<Option<i64>>)> {
+        reader(path)
+            .unwrap()
+            .prepare(&format!("SELECT t, {} FROM system WHERE site = (SELECT id FROM sites WHERE site = ?1) ORDER BY t", SYSTEM_NEW.join(", ")))
+            .unwrap()
+            .query_map([site], |r| Ok((r.get(0)?, (1..=SYSTEM_NEW.len()).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>()?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A pack answer with switches, operating state and the telemetry's port voltage, full capacity, SOH and energy.
+    fn state_update(switches: Option<u8>, state: u8, port: f64, full: f64, soh: f64, energy: Option<(f64, f64)>) -> Value {
+        let mut u = pack_update(6, -5.0, &[3.30, 3.31], &[]);
+        match switches {
+            Some(s) => {
+                u["status"]["switch_state"] = json!(s);
+                u["status"]["system_status"] = json!(state);
+            }
+            None => u["status"] = Value::Null,
+        }
+        let tm = &mut u["telemetry"];
+        tm["port_voltage"] = json!(port);
+        tm["full_capacity_ah"] = json!(full);
+        tm["soh"] = json!(soh);
+        tm["energy_charged_kwh"] = json!(energy.map(|e| e.0));
+        tm["energy_discharged_kwh"] = json!(energy.map(|e| e.1));
+        u
+    }
+
+    fn system_state(dvl: Option<f64>, flags: Option<(bool, bool, bool)>) -> Value {
+        let mut u = system_update(-5.0);
+        if let Some(d) = dvl {
+            u["values"]["discharge_voltage_limit"] = json!(d);
+        }
+        if let Some((c, d, f)) = flags {
+            u["values"]["charge_allowed"] = json!(c);
+            u["values"]["discharge_allowed"] = json!(d);
+            u["values"]["pack_communication_fault"] = json!(f);
+        }
+        u
+    }
+
+    /// Compaction sums the counts (an old row's unknown ones count neither way), weights the port voltage and DVL by
+    /// their counts, keeps the last valid value by time (not a mean), marks the row a minute row and gives the same again
+    /// when a late answer joins an already compacted minute; a merge into a used key and an export/import keep it all.
+    #[test]
+    fn compaction_sums_the_state_counts_and_keeps_the_last_values() {
+        let (path, mut h) = temp_db("state-compaction");
+        h.set_settings(Settings { enabled: true, keep_full_days: 1, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        let base = 10 * DAY_MS;
+        // one minute: discharge+charge on / charging; charge only / standby; no status; charge+heater / charging
+        h.pack(base + 1_000, 6, &state_update(Some(0b0011), 0x02, 53.00, 280.0, 99.0, Some((10.0, 9.0))));
+        h.pack(base + 11_000, 6, &state_update(Some(0b0010), 0x10, 53.10, 279.0, 98.5, Some((10.5, 9.0))));
+        h.pack(base + 21_000, 6, &state_update(None, 0, 53.40, 278.0, 98.0, None));
+        h.pack(base + 31_000, 6, &state_update(Some(0b1010), 0x02, 53.20, 0.0, 98.0, None));
+        // a row of an earlier version in the same minute: none of its state is known
+        Connection::open(&path).unwrap().execute("INSERT INTO pack(site, pack, t, session, n, current) SELECT site, 6, ?1, session, 1, 0 FROM pack LIMIT 1", [base + 41_000]).unwrap();
+        h.system(base + 2_000, &system_state(Some(44.8), Some((true, true, false))));
+        h.system(base + 12_000, &system_state(Some(45.0), Some((false, true, true))));
+        h.system(base + 22_000, &system_state(None, None));
+        h.maintain(base + 3 * DAY_MS);
+        // port: (5300 + 5310 + 5340 + 5320) / 4; full: the last answer's 0 Ah is a value, the energies the last non-null
+        let want = vec![(base, vec![Some(1), Some(3), Some(1), Some(3), Some(0), Some(1), Some(3), Some(0), Some(2), Some(1), Some(0), Some(21270), Some(4), Some(0), Some(980), Some(105), Some(90)])];
+        assert_eq!(state_rows(&path, "gw"), want);
+        let sys = vec![(base, vec![Some(1), Some(8980), Some(2), Some(2), Some(1), Some(2), Some(1)])];
+        assert_eq!(system_state_rows(&path, "gw"), sys);
+        // compacting again changes nothing; a late answer of that minute joins the counts and the weighted mean
+        h.maintain(base + 3 * DAY_MS);
+        assert_eq!(state_rows(&path, "gw"), want);
+        // a lone answer compacted on its own stays one answer (its time on the minute), as the readers took it before
+        h.pack(base + 9 * MINUTE_MS + 1, 7, &state_update(Some(0), 0x10, 53.0, 280.0, 99.0, None));
+        h.maintain(base + 3 * DAY_MS);
+        let lone = state_rows(&path, "gw").into_iter().find(|r| r.0 == base + 9 * MINUTE_MS).unwrap();
+        assert_eq!(lone.1[..2], [Some(0), Some(1)]);
+        Connection::open(&path).unwrap().execute("DELETE FROM pack WHERE pack = 7", []).unwrap();
+        h.pack(base + 59_000, 6, &state_update(Some(0b0001), 0x01, 54.00, 281.0, 97.0, Some((11.0, 9.5))));
+        h.maintain(base + 3 * DAY_MS);
+        let late = vec![(base, vec![Some(1), Some(4), Some(2), Some(3), Some(0), Some(1), Some(4), Some(1), Some(2), Some(1), Some(0), Some(26670), Some(5), Some(28100), Some(970), Some(110), Some(95)])];
+        assert_eq!(state_rows(&path, "gw"), late);
+        // a merge into a used key keeps them
+        h.connected("inst-b", "can");
+        h.pack(base + 3 * MINUTE_MS + 1, 6, &state_update(Some(0), 0x20, 52.0, 280.0, 99.0, None));
+        h.merge_site("gw", "inst-b").unwrap();
+        let merged = state_rows(&path, "inst-b");
+        assert_eq!(merged[0], late[0]);
+        assert_eq!(merged[1].1[10], Some(1), "off");
+        assert_eq!(system_state_rows(&path, "inst-b"), sys);
+        // export and import: the same rows
+        let out = path.parent().unwrap().join("state-compacted.jsonl");
+        export(&reader(&path).unwrap(), "inst-b", 0, i64::MAX, &[6], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-c").unwrap();
+        assert_eq!(state_rows(&path, "inst-c"), merged);
+        assert_eq!(system_state_rows(&path, "inst-c"), sys);
+    }
+
+    /// Rows keep which of them were recorded in one session: an export names each row's session and the import gives
+    /// each its own; rows without (an older export) and a minute of two sessions are of no single recording (negative),
+    /// so nothing takes them for one moment of the bank (review C5, F).
+    #[test]
+    fn sessions_stay_apart_through_export_import_and_compaction() {
+        let (path, mut h) = temp_db("sessions");
+        h.set_settings(Settings { enabled: true, keep_full_days: 1, ..Settings::default() }).unwrap();
+        let base = 10 * DAY_MS;
+        h.connected("gw", "can");
+        h.pack(base + 1_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        h.pack(base + 2 * MINUTE_MS + 1_000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+        // a reconnect within the minute: pack 2 answers in both sessions
+        h.connected("gw", "pack");
+        h.pack(base + 2 * MINUTE_MS + 30_000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+        h.pack(base + 5 * MINUTE_MS + 1_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        let sessions = |site: &str| -> Vec<(u8, i64, i64)> {
+            reader(&path)
+                .unwrap()
+                .prepare("SELECT pack, t, session FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) ORDER BY t")
+                .unwrap()
+                .query_map([site], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let live = sessions("gw");
+        assert_ne!(live[0].2, live[3].2);
+        let out = path.parent().unwrap().join("sessions.jsonl");
+        export(&reader(&path).unwrap(), "gw", 0, i64::MAX, &[1, 2], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-copy").unwrap();
+        let copy = sessions("inst-copy");
+        let same = |a: &[(u8, i64, i64)]| (a[0].2 == a[1].2, a[1].2 == a[2].2, a[0].2 == a[3].2);
+        assert_eq!(same(&copy), same(&live), "the same sessions apart as in the source");
+        assert!(copy.iter().all(|r| r.2 != 0));
+        // the minute of the reconnect compacted: no known session
+        h.maintain(base + 3 * DAY_MS);
+        let compacted = sessions("gw");
+        assert!(compacted.iter().find(|r| r.0 == 2).is_some_and(|r| r.2 < 0), "no single recording");
+        assert!(compacted.iter().filter(|r| r.0 == 1).all(|r| r.2 > 0));
+        // an older export names no session
+        let old = path.parent().unwrap().join("old-sessions.jsonl");
+        std::fs::write(&old, format!("{}\n", json!({ "t": 7_001, "pack": pack_update(3, 1.0, &[3.3], &[]) }))).unwrap();
+        h.import(&old, "inst-old").unwrap();
+        assert!(sessions("inst-old").iter().all(|r| r.2 < 0));
+    }
+
+    /// An event goes through JSONL and the installation ZIP's events file with its session and that session's recorded
+    /// span: an alarm open at the end keeps the duration its recording had, and another session never extends it
+    /// (review E).
+    #[test]
+    fn events_keep_their_session_and_its_span_through_both_formats() {
+        let (path, mut h) = temp_db("event-sessions");
+        h.set_settings(Settings { enabled: true, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        for k in 0..8i64 {
+            h.pack(k * 10_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        }
+        h.connected("gw", "pack");
+        h.pack(1_000_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        let db = Connection::open(&path).unwrap();
+        let first: i64 = db.query_row("SELECT MIN(id) FROM sessions", [], |r| r.get(0)).unwrap();
+        db.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES(?1, 1, 'alarm.ev1.b0', 'warning', 10000, NULL)", [first]).unwrap();
+        let dir = path.parent().unwrap();
+        let (jsonl, ev) = (dir.join("ev.jsonl"), dir.join("ev-events.jsonl"));
+        export(&reader(&path).unwrap(), "gw", 0, i64::MAX, &[1], true, Format::Jsonl, &jsonl).unwrap();
+        export_events(&reader(&path).unwrap(), "gw", &ev).unwrap();
+        let span_of_alarm = |site: &str| -> (i64, i64, i64) {
+            reader(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT s.last, (SELECT COUNT(*) FROM pack p WHERE p.session = s.id), (SELECT COUNT(*) FROM events x WHERE x.session = s.id) FROM events e JOIN sessions s ON s.id = e.session WHERE s.site = ?1",
+                    [site],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(span_of_alarm("gw"), (70_000, 8, 1));
+        h.import(&jsonl, "inst-jsonl").unwrap();
+        assert_eq!(span_of_alarm("inst-jsonl"), (70_000, 8, 1), "the alarm in the session of its readings, its span as recorded");
+        h.import_bundle(Some(&jsonl), Some(&ev), "inst-zip", "exp-ev").unwrap();
+        assert_eq!(span_of_alarm("inst-zip"), (70_000, 8, 1));
+    }
+
+    /// Rows of an older export (no session named) are no recording of their own, but each file stays apart: two files
+    /// are never one continuous recording, nor two minutes compacted across reconnects (review F).
+    #[test]
+    fn each_older_export_and_each_mixed_minute_stays_apart() {
+        let (path, mut h) = temp_db("legacy-apart");
+        let dir = path.parent().unwrap();
+        for (name, ts) in [("old-1.jsonl", [0i64, 10_000]), ("old-2.jsonl", [20_000, 30_000])] {
+            let f = dir.join(name);
+            std::fs::write(&f, ts.iter().map(|t| format!("{}\n", json!({ "t": t, "pack": pack_update(1, 36.0, &[3.3], &[]) }))).collect::<String>()).unwrap();
+            h.import(&f, "inst-a").unwrap();
+        }
+        let sessions: Vec<i64> = reader(&path).unwrap().prepare("SELECT session FROM pack ORDER BY t").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(sessions.iter().all(|s| *s < 0), "no recording of its own: {sessions:?}");
+        assert_eq!((sessions[0] == sessions[1], sessions[2] == sessions[3], sessions[1] == sessions[2]), (true, true, false), "each file apart");
+        // two minutes compacted across reconnects: neither one recording nor the same as the other
+        h.set_settings(Settings { enabled: true, keep_full_days: 1, ..Settings::default() }).unwrap();
+        let base = 10 * DAY_MS;
+        for m in 0..2i64 {
+            h.connected("gw", "can");
+            h.pack(base + m * MINUTE_MS + 1_000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+            h.connected("gw", "pack");
+            h.pack(base + m * MINUTE_MS + 30_000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+        }
+        h.maintain(base + 3 * DAY_MS);
+        let mixed: Vec<i64> = reader(&path).unwrap().prepare("SELECT session FROM pack WHERE pack = 2 ORDER BY t").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(mixed.iter().all(|s| *s < 0) && mixed[0] != mixed[1] && !sessions.contains(&mixed[0]), "{mixed:?}");
+    }
+
+    /// An import keeps its sessions' spans as it writes: the work does not grow with the rest of the recording (review H).
+    #[test]
+    fn an_import_does_not_scan_the_whole_recording_per_session() {
+        let steps = |rows: i64| -> u64 {
+            let (path, mut h) = temp_db(&format!("import-scan-{rows}"));
+            {
+                let db = Connection::open(&path).unwrap();
+                let tx = db.unchecked_transaction().unwrap();
+                tx.execute("INSERT INTO sites(id, site) VALUES(9, 'other')", []).unwrap();
+                for t in 0..rows {
+                    tx.execute("INSERT INTO events(session, pack, start, key, severity) VALUES(77, 1, ?1, 'cell_high', 'alarm')", [t]).unwrap();
+                    tx.execute("INSERT INTO pack(site, pack, t, session, n) VALUES(9, 1, ?1, 77, 1)", [t]).unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            let f = path.parent().unwrap().join("scan.jsonl");
+            let lines: String = (0..20i64).map(|k| format!("{}\n", json!({ "t": 5_000_000 + k, "session": k, "pack": pack_update(1, 1.0, &[3.3], &[]) }))).collect();
+            std::fs::write(&f, lines).unwrap();
+            let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let c2 = counter.clone();
+            h.db.as_ref().unwrap().progress_handler(100, Some(move || { c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed); false })).unwrap();
+            h.import(&f, "inst-a").unwrap();
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let (small, big) = (steps(10), steps(50_000));
+        assert!(big < small * 3 + 50, "{small} vs {big}");
+    }
+
+    #[test]
+    fn status_only_event_horizon() {
+        let (path, mut h) = temp_db("status-horizon");
+        let file = path.parent().unwrap().join("event.jsonl");
+        let ev = json!({"session":1,"pack":3,"key":"cell_high","severity":"alarm","start":10000,"session_first":null,"session_last":70000});
+        std::fs::write(&file, json!({"t":10000,"event":ev}).to_string()).unwrap();
+        h.import(&file, "a").unwrap();
+        std::fs::write(&file, ev.to_string()).unwrap();
+        h.import_bundle(None, Some(&file), "b", "status").unwrap();
+        let db = reader(&path).unwrap();
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions WHERE first=10000 AND last=70000", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn duplicate_event_extends_its_owner_only() {
+        let (path, mut h) = temp_db("duplicate-horizon");
+        let file = path.parent().unwrap().join("events.jsonl");
+        for (last, end) in [(30000, None), (30000, None), (70000, None), (80000, Some(80000))] {
+            let ev = json!({"session":1,"pack":3,"key":"cell_high","severity":"alarm","start":10000,"end":end,"session_first":10000,"session_last":last});
+            let bad = json!({"t":10000,"event":{"session":2,"pack":3}});
+            std::fs::write(&file, format!("{}\n{bad}\n",json!({"t":10000,"event":ev}))).unwrap();
+            h.import(&file, "a").unwrap();
+            let db = reader(&path).unwrap();
+            let result: (i64, i64) = db.query_row("SELECT (SELECT COUNT(*) FROM sessions),s.last FROM events e JOIN sessions s ON s.id=e.session", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(result, (1, last));
+        }
+    }
+
+    #[test]
+    fn legacy_values_and_events_share_a_transfer_key() {
+        let (path, mut h) = temp_db("legacy-key");
+        let file = path.parent().unwrap().join("old.jsonl");
+        let row = json!({"t":10000,"pack":pack_update(1, 1.0, &[3.3], &["cell_high"])});
+        std::fs::write(&file, row.to_string()).unwrap();
+        h.import(&file, "a").unwrap();
+        let out = path.parent().unwrap().join("new.jsonl");
+        let db = reader(&path).unwrap();
+        export(&db, "a", 0, i64::MAX, &[1], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "b").unwrap();
+        let stats: (i64, bool) = db.query_row("SELECT (SELECT COUNT(*) FROM sessions WHERE site='b'),p.session=-e.session FROM pack p JOIN sites s ON p.site=s.id JOIN sessions x ON x.site=s.site JOIN events e ON e.session=x.id WHERE s.site='b'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(stats, (1,true));
+    }
+
+    /// Reaggregation never moves a last value backwards (each keeps its own time, also through an export) and keeps the
+    /// port voltage and DVL as exact sums, so two passes give what one gives (review C11).
+    #[test]
+    fn recompaction_keeps_the_last_values_times_and_exact_sums() {
+        let (path, mut h) = temp_db("last-times");
+        h.set_settings(Settings { enabled: true, keep_full_days: 1, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        let base = 10 * DAY_MS;
+        h.pack(base + 10_000, 6, &state_update(Some(0), 0x10, 53.00, 280.0, 99.0, Some((10.0, 9.0))));
+        h.pack(base + 50_000, 6, &state_update(Some(0), 0x10, 53.01, 281.0, 98.0, Some((11.0, 9.5))));
+        h.system(base + 10_000, &system_state(Some(53.00), None));
+        h.system(base + 50_000, &system_state(Some(53.01), None));
+        h.maintain(base + 3 * DAY_MS);
+        // an answer from between them arrives late (an import of another copy): it must not win
+        h.pack(base + 20_000, 6, &state_update(Some(0), 0x10, 53.00, 279.0, 97.0, Some((10.5, 9.2))));
+        h.system(base + 20_000, &system_state(Some(53.00), None));
+        h.maintain(base + 3 * DAY_MS);
+        let db = reader(&path).unwrap();
+        let p: (i64, i64, i64, i64, i64, i64, i64) = db
+            .query_row("SELECT port_sum, port_n, full_last, full_t, soh_last, e_chg_last, e_chg_t FROM pack WHERE pack = 6", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+            .unwrap();
+        assert_eq!(p, (15_901, 3, 28_100, base + 50_000, 980, 110, base + 50_000));
+        let y: (i64, i64) = db.query_row("SELECT dvl_sum, dvl_n FROM system", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(y, (15_901, 3));
+        // through an export and back the same
+        let out = path.parent().unwrap().join("last-times.jsonl");
+        export(&db, "gw", 0, i64::MAX, &[6], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-copy").unwrap();
+        assert_eq!(state_rows(&path, "inst-copy"), state_rows(&path, "gw"));
+        assert_eq!(system_state_rows(&path, "inst-copy"), system_state_rows(&path, "gw"));
+    }
+
+    /// A compacted minute goes through an export and back as it was: the master's sample count (it weighs the row in
+    /// a later compaction) and the minute's coldest and warmest sensor, not those of its averaged sensors (review C7,
+    /// C12).
+    #[test]
+    fn an_export_keeps_the_masters_samples_and_the_temperature_extremes() {
+        let (path, mut h) = temp_db("extremes-export");
+        h.set_settings(Settings { enabled: true, keep_full_days: 1, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        let base = 10 * DAY_MS;
+        for (i, temp) in [-2.0, 22.0].into_iter().enumerate() {
+            let mut u = pack_update(2, 1.0, &[3.30, 3.31], &[]);
+            u["telemetry"]["cell_temperatures"] = json!([temp]);
+            h.pack(base + i as i64 * 10_000, 2, &u);
+        }
+        for i in 0..3 {
+            h.system(base + 1_000 + i * 10_000, &system_update(3.0 * i as f64));
+        }
+        h.maintain(base + 3 * DAY_MS);
+        let row = |path: &Path, site: &str| -> (i64, Option<i64>, Option<i64>, i64, Option<i64>) {
+            reader(path)
+                .unwrap()
+                .query_row(
+                    "SELECT p.n, p.temp_min, p.temp_max, y.n, y.current FROM pack p JOIN system y ON y.site = p.site WHERE p.site = (SELECT id FROM sites WHERE site = ?1)",
+                    [site],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap()
+        };
+        let before = row(&path, "gw");
+        assert_eq!(before, (2, Some(-20), Some(220), 3, Some(3000)));
+        let out = path.parent().unwrap().join("extremes.jsonl");
+        export(&reader(&path).unwrap(), "gw", 0, i64::MAX, &[2], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-copy").unwrap();
+        assert_eq!(row(&path, "inst-copy"), before);
+        // one more answer of that minute: the imported row weighs three samples
+        h.connected("inst-copy", "can");
+        h.system(base + 50_000, &system_update(7.0));
+        h.maintain(base + 3 * DAY_MS);
+        let r = row(&path, "inst-copy");
+        assert_eq!((r.3, r.4), (4, Some(4000)));
+    }
+
+    /// Both ingestion paths write the step 5 columns: a live answer is one raw row with its switches, states and values
+    /// (no status: counts 0, bits NULL); an imported minute row of an older export (one sample on the minute) is a
+    /// minute row whose counts are unknown; the master's flags and DVL likewise, an exported row's counts kept.
+    #[test]
+    fn the_writers_fill_the_state_columns() {
+        let (path, mut h) = temp_db("state-writers");
+        h.set_settings(Settings { enabled: true, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        h.pack(1_001, 6, &state_update(Some(0b0101), 0x11, 53.217, 280.5, 99.5, Some((1234.5, 1200.0))));
+        h.pack(2_001, 6, &state_update(None, 0, 53.2, 280.0, 99.0, None));
+        h.system(1_500, &system_state(Some(44.8), Some((true, false, true))));
+        h.system(2_500, &system_state(None, None));
+        assert_eq!(state_rows(&path, "gw"), vec![
+            (1_001, vec![Some(0), Some(1), Some(1), Some(0), Some(1), Some(0), Some(1), Some(1), Some(0), Some(1), Some(0), Some(5322), Some(1), Some(28050), Some(995), Some(12345), Some(12000)]),
+            (2_001, vec![Some(0), Some(0), None, None, None, None, Some(0), None, None, None, None, Some(5320), Some(1), Some(28000), Some(990), None, None]),
+        ]);
+        assert_eq!(system_state_rows(&path, "gw"), vec![
+            (1_500, vec![Some(0), Some(4480), Some(1), Some(1), Some(1), Some(0), Some(1)]),
+            (2_500, vec![Some(0), None, Some(0), Some(0), None, None, None]),
+        ]);
+        // an older export: a minute row with one sample on the minute, a raw row; no counts in either
+        let dir = path.parent().unwrap();
+        let old = dir.join("old-state.jsonl");
+        let mut minute = pack_update(6, 1.0, &[3.30, 3.32], &[]);
+        minute["status"] = Value::Null;
+        let mut raw = minute.clone();
+        raw["telemetry"]["samples"] = json!(1);
+        let lines = [json!({ "t": 5 * MINUTE_MS, "pack": minute }), json!({ "t": 6 * MINUTE_MS + 1, "pack": raw }), json!({ "t": 7 * MINUTE_MS, "system": system_update(2.0) })];
+        std::fs::write(&old, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        h.import(&old, "inst-old").unwrap();
+        // nothing of step 5 is known of an older export's rows, their resolution neither: the readers' contents rule
+        // decides, as for the source's own rows from before the update (review M1 / C10)
+        let unknown = vec![None; PACK_NEW.len()];
+        assert_eq!(state_rows(&path, "inst-old"), vec![(5 * MINUTE_MS, unknown.clone()), (6 * MINUTE_MS + 1, unknown)]);
+        assert_eq!(system_state_rows(&path, "inst-old"), vec![(7 * MINUTE_MS, vec![None; SYSTEM_NEW.len()])]);
+        // the export just before step 5: a single answer on the full minute (one sample, equal ranges) stays raw
+        let mut single = pack_update(6, 1.0, &[3.30, 3.32], &[]);
+        single["status"] = Value::Null;
+        for (k, v) in [("samples", json!(1)), ("spread_lo_mv", json!(20)), ("spread_hi_mv", json!(20)), ("current_lo", json!(1.0)), ("current_hi", json!(1.0)), ("balancing_n", json!(1))] {
+            single["telemetry"][k] = v;
+        }
+        let one = dir.join("old-single.jsonl");
+        std::fs::write(&one, format!("{}
+", json!({ "t": 8 * MINUTE_MS, "pack": single }))).unwrap();
+        h.import(&one, "inst-one").unwrap();
+        let raw: bool = reader(&path).unwrap().query_row(&format!("SELECT {} FROM pack WHERE site = (SELECT id FROM sites WHERE site = 'inst-one')", openbms_read::query::cell_analysis::RAW_SQL), [], |r| r.get(0)).unwrap();
+        assert!(raw, "one answer by its contents");
+        // an export carries the counts and the import keeps them as they are
+        let out = dir.join("state.jsonl");
+        export(&reader(&path).unwrap(), "gw", 0, 10_000, &[6], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-copy").unwrap();
+        assert_eq!(state_rows(&path, "inst-copy"), state_rows(&path, "gw"));
+        assert_eq!(system_state_rows(&path, "inst-copy"), system_state_rows(&path, "gw"));
+    }
+
+    /// Step 5 adds the state columns to `pack` and `system` (the fresh layout has the same), keeps every row with the new
+    /// columns NULL, copies the file first, counts in `meta.migration` with `user_version` 1, runs once and is safe to
+    /// repeat.
+    #[test]
+    fn step_5_adds_the_state_columns_and_keeps_every_row() {
+        let (path, b) = v4_db("step5");
+        let mut h = History::default();
+        h.open(&path).unwrap();
+        let (fresh, hf) = temp_db("step5-fresh");
+        drop(hf);
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-5".to_string()]);
+        let db = reader(&path).unwrap();
+        let rows: Vec<(i64, i64, Option<i64>, Option<i64>)> =
+            db.prepare("SELECT t, current, res, sw_n FROM pack ORDER BY t").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows, vec![(b + 1000, 1000, None, None), (b + 20000, 2000, None, None)]);
+        let sys: (i64, Option<i64>, Option<i64>) = db.query_row("SELECT dcl, res, sf_n FROM system", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(sys, (90000, None, None));
+        let done: String = db.query_row("SELECT value FROM meta WHERE key = 'migration'", [], |r| r.get(0)).unwrap();
+        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!((done, version), ("5".to_string(), 1));
+        // the copy is the file as it was
+        let bak = Connection::open(path.with_file_name("history.sqlite.bak-5")).unwrap();
+        assert!(bak.prepare("SELECT res FROM pack").is_err());
+        // a second open at version 5: nothing to do, no copy; the step itself repeated changes nothing
+        drop(h);
+        let mut h = History::default();
+        h.open(&path).unwrap();
+        assert_eq!(crate::migrate::backups(&path).len(), 1);
+        let c = Connection::open(&path).unwrap();
+        MIGRATIONS[4](&c).unwrap();
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        for col in PACK_NEW {
+            assert!(c.prepare(&format!("SELECT {col} FROM pack")).is_ok(), "{col}");
+        }
+        for col in SYSTEM_NEW {
+            assert!(c.prepare(&format!("SELECT {col} FROM system")).is_ok(), "{col}");
+        }
+    }
+
+    /// A step 5 that fails half-way leaves the file as it was (one transaction) and is tried again on the next open.
+    #[test]
+    fn a_failing_step_5_changes_nothing() {
+        let (path, _) = v4_db("step5-fail");
+        // `system` taken by a view: its columns cannot be added after the pack columns were
+        Connection::open(&path).unwrap().execute_batch("ALTER TABLE system RENAME TO system_kept; CREATE VIEW system AS SELECT * FROM system_kept;").unwrap();
+        assert!(History::prepare(&path).is_err());
+        let c = Connection::open(&path).unwrap();
+        assert!(c.prepare("SELECT res FROM pack").is_err(), "rolled back");
+        let done: String = c.query_row("SELECT value FROM meta WHERE key = 'migration'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done, "4");
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM pack", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        // repaired, the next open runs it
+        c.execute_batch("DROP VIEW system; ALTER TABLE system_kept RENAME TO system;").unwrap();
+        drop(c);
+        assert!(History::prepare(&path).is_ok());
     }
 
     #[test]

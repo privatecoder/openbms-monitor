@@ -348,6 +348,8 @@ pub fn apply(store: &Shared<Option<Store>>, history: &Shared<History>, imports: 
     let mut state = store_do(store, |s| s.import_maint(&data, export_id, &sha, into, &plan, now))?;
     // The store is committed. A later recording or log failure leaves a resumable installation.
     policy.positions_changed(cache);
+    // the connected installation's live groups and pairs follow the committed settings, whatever fails later
+    crate::maint::live_layout_with(store, cache);
     let (mut rows, mut events) = (0, 0);
     if !state.recording {
         let values = m.files.contains_key(RECORDING).then(|| dir.join(RECORDING));
@@ -464,6 +466,26 @@ mod tests {
         assert!(store_do(&b.store, |s| s.installation(&id)).is_ok());
         assert!(!crate::ai_access::current(&b.dir).scope.allows(&id));
         assert_eq!(cache.copy().label, None);
+    }
+
+    /// The settings an import brings are committed before its recording and logs: the connected installation's live
+    /// layout follows them at once, also when a later step fails and the import is left to resume (review C13).
+    #[test]
+    fn a_committed_import_refreshes_the_live_layout_before_a_later_failure() {
+        let a = env("layout-source");
+        let id = seeded(&a);
+        store_do(&a.store, |s| s.set_groups(&id, Some(r#"[{"name":"Tower","packs":[0]}]"#))).unwrap();
+        let zip = a.dir.join("out.zip");
+        export(&a.store, None, &a.logs, &id, &zip, false, 1000).unwrap();
+        let b = env("layout-target");
+        let p = inspect(&b.store, &b.imports, &zip).unwrap();
+        let lock = crate::ai_access::hold_dir(&b.dir).unwrap();
+        let cache = crate::ai_live::Cache::default();
+        cache.begin(1, Some(id.clone()), Some(1));
+        let blocked = b.dir.join("file-not-log-dir");
+        std::fs::write(&blocked, b"").unwrap();
+        assert!(super::apply(&b.store, &b.history, &b.imports, &blocked, &p.export_id, &ImportInto::New { copy: false }, (&lock, &cache)).is_err());
+        assert_eq!(cache.copy().layout.map(|l| l.groups), Some(vec![vec![0]]));
     }
 
     #[test]
@@ -756,5 +778,49 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, vec![(1000, Some(0b100_0100), Some(1), Some(1)), (2000, Some(0), Some(0), Some(1)), (3000, None, None, None)]);
+    }
+
+    /// The step 5 columns of every pack and master row: resolution, counts, port voltage, last values, DVL and flags.
+    fn state_columns(path: &std::path::Path) -> Vec<Vec<Option<i64>>> {
+        let db = history::reader(path).unwrap();
+        let mut out: Vec<Vec<Option<i64>>> = db
+            .prepare("SELECT t, res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, full_t, soh_t, e_chg_t, e_dis_t FROM pack ORDER BY t")
+            .unwrap()
+            .query_map([], |r| (0..22).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        out.extend(
+            db.prepare("SELECT t, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault FROM system ORDER BY t")
+                .unwrap()
+                .query_map([], |r| (0..8).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+        );
+        out
+    }
+
+    #[test]
+    fn the_state_columns_go_through_the_zip() {
+        let a = env("sza");
+        let id = seeded(&a);
+        {
+            let mut h = a.history.lock().unwrap();
+            h.set_settings(history::Settings { enabled: true, ..Default::default() }).unwrap();
+            h.connected(&id, "can");
+            h.pack(1000, 0, &serde_json::json!({ "address": 0, "telemetry": { "cell_voltages": [3.30], "current": 2.0, "port_voltage": 53.1, "full_capacity_ah": 280.0, "soh": 99.0,
+                "energy_charged_kwh": 12.3, "energy_discharged_kwh": null }, "status": { "alarms": [], "switch_state": 3, "system_status": 2 } }));
+            h.pack(2000, 0, &serde_json::json!({ "address": 0, "telemetry": { "cell_voltages": [3.30], "current": 2.0 }, "status": null }));
+            h.system(1500, &serde_json::json!({ "values": { "current": 2.0, "discharge_voltage_limit": 44.8, "charge_allowed": true, "discharge_allowed": false, "pack_communication_fault": false } }));
+        }
+        let before = state_columns(&a.dir.join("history.sqlite"));
+        assert_eq!(before[0][1..4], [Some(0), Some(1), Some(1)]);
+        let zip = a.dir.join("out.zip");
+        assert!(export(&a.store, Some(&a.dir.join("history.sqlite")), &a.logs, &id, &zip, true, 5000).unwrap().recording);
+        let b = env("szb");
+        let p = inspect(&b.store, &b.imports, &zip).unwrap();
+        apply(&b.store, &b.history, &b.imports, &b.logs, &p.export_id, &ImportInto::New { copy: false }).unwrap();
+        assert_eq!(state_columns(&b.dir.join("history.sqlite")), before);
     }
 }

@@ -1,4 +1,4 @@
-import { effectiveCurrent, type SystemValues, type Telemetry } from "./api";
+import { effectiveCurrent, packState, type PackState, type SystemValues, type Telemetry } from "./api";
 
 /** Where the dashboard's bank totals come from: the master's system values (itself and the slaves it polls, or only
  *  its own pack while halted), the sum of the packs with a fresh answer (`fresh` of `of` listed), or nothing yet. */
@@ -50,4 +50,22 @@ export function coversBank(live: { address: number; telemetry: Telemetry }[], li
   if (!(s.total_capacity_ah > 0)) return false;
   const sum = live.reduce((x, p) => x + p.telemetry.full_capacity_ah, 0);
   return Math.abs(sum - s.total_capacity_ah) <= s.total_capacity_ah * 0.03;
+}
+
+/** A group's totals (the heading of a group of packs): SOC from the summed capacities, current and power summed, the
+ *  spread of all its cells (mV); NaN or null without a fresh pack. */
+export function groupTotals(live: Telemetry[]): { soc: number; current: number; power: number; spread: number | null } {
+  const full = live.reduce((x, tm) => x + tm.full_capacity_ah, 0);
+  const cells = live.flatMap((tm) => tm.cell_voltages);
+  return {
+    soc: full ? (live.reduce((x, tm) => x + tm.remaining_capacity_ah, 0) / full) * 100 : NaN,
+    current: live.reduce((x, tm) => x + effectiveCurrent(tm), 0),
+    power: live.reduce((x, tm) => x + effectiveCurrent(tm) * tm.pack_voltage, 0),
+    spread: cells.length ? (Math.max(...cells) - Math.min(...cells)) * 1000 : null,
+  };
+}
+
+/** The bank's state: the master's when its values are fresh, else from the summed current of the fresh packs. */
+export function bankState(s: SystemValues | null, current: number, anyFresh: boolean): PackState {
+  return s ? packState(s.state) : current >= 1 ? "charging" : current <= -0.8 ? "discharging" : anyFresh ? "standby" : "unknown";
 }

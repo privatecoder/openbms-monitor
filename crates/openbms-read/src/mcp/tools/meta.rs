@@ -24,7 +24,7 @@ pub fn help_topic(_: &Ctx, args: &Value) -> Res<Out> {
 pub fn cell_datasheet(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = opt_str(args, "id")?;
     let query = opt_str(args, "query")?.map(str::to_lowercase);
-    let user = cells::user(ctx.root.as_ref());
+    let user = cells::user(ctx.root.as_ref())?;
     let referenced: Option<Vec<String>> = if ctx.policy.scope.restricted() {
         let m = ctx.maint()?;
         let mut ids = vec![];

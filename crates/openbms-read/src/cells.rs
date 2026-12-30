@@ -15,11 +15,15 @@ pub fn bundled_ids() -> Vec<String> {
     bundled().iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect()
 }
 
-/// The user's models in file order (their position gives `User model <n>`).
-pub fn user(root: Option<&DataRoot>) -> Vec<Value> {
-    root.and_then(|r| r.read_small(crate::schema::USER_CELLS_FILE, MAX_USER_BYTES))
-        .and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
-        .unwrap_or_default()
+/// The user's models in file order (their position gives `User model <n>`), as the app's database takes them
+/// (`cells/store.ts`): the whole file only when the app would load it (`cells_schema::db_ok`, its `dbErrors`), otherwise
+/// none, as the app then works with the bundled models alone. One read serves models and labels alike.
+pub fn user(root: Option<&DataRoot>) -> crate::error::Res<Vec<Value>> {
+    let Some(v) = root.and_then(|r| r.read_limited(crate::schema::USER_CELLS_FILE, MAX_USER_BYTES)).transpose()?.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Ok(vec![]) };
+    if !crate::cells_schema::db_ok(&v) {
+        return Ok(vec![]);
+    }
+    Ok(v.as_array().cloned().unwrap_or_default())
 }
 
 /// A place's stored cell type as shown: the bundled id, `User model <n>`, or `unknown`.

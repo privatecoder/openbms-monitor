@@ -723,6 +723,7 @@ pub(crate) fn take_over(state: &AppState, installation: Option<&str>) -> u64 {
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
     crate::maint::live_pending(state);
+    crate::maint::live_layout(state);
     // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
     state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
@@ -843,6 +844,7 @@ fn new_boot(state: &AppState, installation: Option<&str>) -> u64 {
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
     crate::maint::live_pending(state);
+    crate::maint::live_layout(state);
     // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
     state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
@@ -867,7 +869,7 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             }
             crate::ai_live_label(state, *gen);
             let new_pack = state.ai_live.packs_of(*gen).is_some_and(|p| !p.0.contains(&ui.address));
-            state.ai_live.pack(*gen, None, "mqtt", ui.address, ui.telemetry.as_ref(), ui.status.as_ref(), ui.sent_at, std::time::Instant::now());
+            state.ai_live.pack(*gen, None, "mqtt", ui.address, ui.telemetry.as_ref(), ui.status.as_ref(), ui.read_at, ui.sent_at, std::time::Instant::now());
             // a feed has no polling set: a pack seen for the first time joins the verdict's packs
             if new_pack {
                 crate::ai_live_refresh(state, *gen);

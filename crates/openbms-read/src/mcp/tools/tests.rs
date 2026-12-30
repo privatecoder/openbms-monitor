@@ -276,7 +276,7 @@ fn forged_cursors_are_field_errors_never_panics() {
     let cases: Vec<Case> = vec![
         (inst::firmware_logs, "firmware_logs", json!({ "installation": "inst-a" }), vec![], vec![]),
         (inst::parameter_snapshots, "parameter_snapshots", json!({ "installation": "inst-a" }), vec!["address"], vec![1, -4]),
-        (analysis::health_report, "health_report", range.clone(), vec!["from", "to", "packs", "pairs"], vec![-1, 0, 0, 0]),
+        (analysis::health_report, "health_report", range.clone(), vec!["from", "to", "packs", "pairs", "temp_slots"], vec![-1, 0, 0, 0]),
         (rec::daily_summary, "daily_summary", range.clone(), vec!["from", "to", "packs"], vec![base, base + 1000, 7, 99, 0]),
         (rec::events, "events", range.clone(), vec!["from", "to", "packs", "severity"], vec![1]),
     ];
@@ -343,7 +343,7 @@ fn day_cursors_keep_the_request_and_refuse_other_pins() {
     let pinned_to = from + 300 * 86_400_000;
     let day = crate::query::health::local_days(from, pinned_to)[1];
     let mut a = args.clone();
-    a["cursor"] = json!(seal("health_report", &args, &["from", "to", "packs", "pairs"], vec![from, pinned_to, day, 0, 0]));
+    a["cursor"] = json!(seal("health_report", &args, &["from", "to", "packs", "pairs", "temp_slots"], vec![from, pinned_to, day, 0, 0]));
     assert!(analysis::health_report(&c, &a).is_ok());
     // daily: pins that disagree with the explicit arguments, are out of order or overflow
     let args = json!({ "installation": "inst-a", "from": t(base - 86_400_000), "to": t(base), "packs": [0, 1] });
@@ -994,4 +994,411 @@ pub(crate) mod firmware_state {
         assert_eq!(v["places"][15]["earlier_boards"].as_array().unwrap().len(), 4);
         crate::mcp::size::assert_fits("firmware_state", &v);
     }
+}
+
+/// The report's extras: rest and balancing row counts per day, the quarter-hour maxima on request (bound into the
+/// cursor), and the UI's verdict per pack (trend, flags, comparisons that could not be made) over the whole selected
+/// cohort on the first page only.
+#[test]
+fn the_health_report_gives_counts_slots_and_the_cohorts_verdict() {
+    let dir = crate::fixture::temp_dir("tools-health-extras");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let c = ctx(&dir, 30);
+    let args = json!({ "installation": "inst-a", "from": t(base - 2 * 86_400_000), "to": t(base + 7_200_000) });
+    let v = analysis::health_report(&c, &args).unwrap().value;
+    let day = v["packs"][1]["days"].as_array().unwrap().iter().find(|d| d["rows"].as_u64() > Some(100)).unwrap().clone();
+    assert!(day["rest_rows"].is_u64() && day["bal_n"].as_u64() > Some(0) && day["bal_rows"] == day["bal_n"], "{day}");
+    assert!(day.get("temp_slots").is_none(), "only on request");
+    // the cohort's verdict: both packs, as packRows gives it for the whole period
+    let a = v["assessment"].as_array().unwrap();
+    assert_eq!(a.iter().map(|x| x["pack"].clone()).collect::<Vec<_>>(), vec![json!(0), json!(1)]);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let all = crate::query::health::local_days(base - 2 * 86_400_000, base + 7_200_000 + 1);
+    let r = crate::query::health::report_packs(&h, "inst-a", &all, &[], Some(&[0, 1])).unwrap();
+    let want = crate::derive::report::pack_rows(&r.packs);
+    assert_eq!(a[1]["unrated"], json!(want[1].unrated));
+    assert_eq!(a[0]["temp_max_c"], json!(want[0].temp_max));
+    // the slots on request, bound into the cursor: a continuation without them is refused
+    let mut s = args.clone();
+    s["temp_slots"] = json!(true);
+    s["packs"] = json!([0]);
+    let v = analysis::health_report(&c, &s).unwrap().value;
+    let slots = v["packs"][0]["days"].as_array().unwrap().iter().find(|d| d["rows"].as_u64() > Some(100)).unwrap()["temp_slots"].clone();
+    assert!(slots.as_array().is_some_and(|x| x.len() >= 92 && x.iter().any(|y| y.as_f64() == Some(21.5))), "{slots}");
+    let mut long = s.clone();
+    long["from"] = json!(t(base - 200 * 86_400_000));
+    Connection::open(dir.join("history.sqlite")).unwrap().execute("UPDATE sessions SET first = ?1 WHERE id = 1", [base - 201 * 86_400_000]).unwrap();
+    let first = analysis::health_report(&c, &long).unwrap().value;
+    crate::mcp::size::assert_fits("health_report", &first);
+    let cur = first["cursor"].as_str().unwrap().to_string();
+    let mut next = long.clone();
+    next["cursor"] = json!(cur);
+    let page2 = analysis::health_report(&c, &next).unwrap().value;
+    assert_eq!(page2["assessment"], Value::Null, "the verdict on the first page only");
+    next["temp_slots"] = json!(false);
+    assert_eq!(analysis::health_report(&c, &next).err().map(|e| e.field), Some(Some("cursor")));
+}
+
+/// The step 5 columns reach the tools: shares of the switches and states (null where nothing was counted), the port
+/// voltage, last values, the master's DVL and flags; rows from before have none; the stored resolution decides.
+#[test]
+fn the_state_columns_are_exposed() {
+    let dir = crate::fixture::temp_dir("tools-state-columns");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    // pack 0's last two hours: 4 status rows, charge MOSFET on in 3, discharge in 1; charging 2, standby 2; port 53.10 V
+    h.execute(
+        "UPDATE pack SET res = 0, sw_n = 4, sw_dis = 1, sw_chg = 3, sw_lim = 0, sw_heat = 0, st_n = 4, st_dis = 0, st_chg = 2, st_standby = 2, st_off = 0,
+           port_sum = 5310, port_n = 1, full_last = 28050, soh_last = 995, e_chg_last = 12345, e_dis_last = NULL WHERE pack = 0 AND t >= ?1",
+        [base],
+    )
+    .unwrap();
+    h.execute("UPDATE system SET res = 0, dvl_sum = 4480, dvl_n = 1, sf_n = 1, sf_chg_ok = 1, sf_dis_ok = 0, sf_fault = 0 WHERE t >= ?1", [base]).unwrap();
+    let c = ctx(&dir, 10);
+    let lv = rec::latest_values(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let p0 = &lv["packs"][0];
+    assert_eq!((p0["mos_charge_on_pct"].clone(), p0["mos_discharge_on_pct"].clone(), p0["state_charging_pct"].clone(), p0["state_standby_pct"].clone()), (json!(75.0), json!(25.0), json!(50.0), json!(50.0)));
+    assert_eq!((p0["port_voltage_v"].clone(), p0["full_ah_last"].clone(), p0["soh_pct_last"].clone(), p0["energy_charged_kwh_last"].clone(), p0["energy_discharged_kwh_last"].clone()),
+        (json!(53.1), json!(280.5), json!(99.5), json!(1234.5), Value::Null));
+    assert_eq!(lv["packs"][1]["mos_charge_on_pct"], Value::Null, "rows from before have none");
+    assert_eq!((lv["system"]["dvl_v"].clone(), lv["system"]["charge_allowed_pct"].clone(), lv["system"]["discharge_allowed_pct"].clone()), (json!(44.8), json!(100.0), json!(0.0)));
+    let range = json!({ "installation": "inst-a", "from": t(base), "to": t(base + 600_000) });
+    let mut a = range.clone();
+    a["pack"] = json!(0);
+    let rows = rec::history_rows(&c, &a).unwrap().value;
+    assert_eq!((rows["rows"][0]["mos_charge_on_pct"].clone(), rows["rows"][0]["switch_rows"].clone(), rows["rows"][0]["resolution"].clone()), (json!(75.0), json!(4), json!("raw")));
+    let sys = rec::system_rows(&c, &range).unwrap().value;
+    assert_eq!((sys["rows"][0]["dvl_v"].clone(), sys["rows"][0]["comm_fault_pct"].clone(), sys["rows"][0]["resolution"].clone()), (json!(44.8), json!(0.0), json!("raw")));
+    let mut s = range.clone();
+    s["packs"] = json!([0]);
+    s["metrics"] = json!(["mos_charge_on_pct", "state_standby_pct", "port_voltage_v", "full_ah_last", "soh_pct_last", "energy_charged_kwh_last", "limiter_on_pct", "heater_on_pct",
+        "mos_discharge_on_pct", "state_charging_pct", "state_discharging_pct", "state_off_pct", "energy_discharged_kwh_last"]);
+    s["system_metrics"] = json!(["dvl_v", "charge_allowed_pct", "discharge_allowed_pct", "comm_fault_pct"]);
+    s["max_points"] = json!(10);
+    let v = rec::history_series(&c, &s).unwrap().value;
+    let m = &v["packs"]["0"];
+    assert!(m["mos_charge_on_pct"].as_array().unwrap().iter().any(|x| x == &json!(75.0)), "{m}");
+    assert!(m["full_ah_last"].as_array().unwrap().iter().any(|x| x == &json!(280.5)));
+    assert!(v["system"]["dvl_v"].as_array().unwrap().iter().any(|x| x == &json!(44.8)));
+    assert!(v["system"]["charge_allowed_pct"].as_array().unwrap().iter().any(|x| x == &json!(100.0)));
+    let d = rec::daily_summary(&c, &json!({ "installation": "inst-a", "from": t(base - 86_400_000), "to": t(base + 7_200_000), "packs": [0] })).unwrap().value;
+    let day = d["days"].as_array().unwrap().iter().rev().find(|x| !x["full_ah_end"].is_null()).unwrap().clone();
+    assert_eq!((day["full_ah_end"].clone(), day["soh_end_pct"].clone()), (json!(280.5), json!(99.5)));
+    assert!(day["full_ah_end_t_ms"].as_i64().is_some_and(|x| x >= base));
+}
+
+/// A place with a current board is part of the bank whether it is recorded or assigned a cell type or not: a
+/// recording filtered to some packs never gets the whole bank's headroom beside the master's limits (review C4).
+#[test]
+fn cell_limits_count_every_current_board_for_the_bank() {
+    let dir = crate::fixture::temp_dir("tools-cell-cohort");
+    crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("DELETE FROM place WHERE installation = 'inst-a' AND address = 1", []).unwrap();
+    m.execute("DELETE FROM boards WHERE installation = 'inst-a' AND address = 2", []).unwrap();
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    h.execute_batch("DELETE FROM pack WHERE pack = 1; DELETE FROM site_packs WHERE pack = 1;").unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"].as_array().unwrap().iter().map(|p| p["pack"].clone()).collect::<Vec<_>>(), vec![json!(0), json!(1)], "pack 1's current board counts");
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("no_cell_type")));
+    // the master counts three packs (itself and two slaves): two places are not its bank
+    m.execute("INSERT INTO maint_expected VALUES('inst-a', 1, 2, 1)", []).unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["reason"], json!("not_the_bank"));
+}
+
+/// The inputs are the current board's only: a row recorded while another board was seen at the place since this one
+/// first appeared is unclear, and a block only when its serial names this board alone (an alias another board of the
+/// place also has is not enough) (review C3).
+#[test]
+fn cell_limits_attribute_rows_and_blocks_to_the_current_board_only() {
+    let dir = crate::fixture::temp_dir("tools-cell-board");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][0]["row"]["board"], "current");
+    // another board was at place 0 until after its latest row (board 1 came back since, without a row of its own)
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES(9, 'inst-a', 0, 'OTHER0000009', 2, ?1, 0)", [base + 7_300_000]).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][0]["row"]["board"], "unclear");
+    // place 1: an earlier board whose serial is also an alias of the current one; its newer block is not the current's
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES(10, 'inst-a', 1, 'OLDA', 1, 1, 0)", []).unwrap();
+    m.execute("INSERT INTO serial_alias(board, serial, at) VALUES(2, 'OLDA', 1)", []).unwrap();
+    m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 1, 'OLDA', ?1, 'read', ?2)", params![base + 9_000, crate::fixture::param_block(1, [0; 8])]).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"]["t_ms"], json!(base + 3_000), "the older block of this board alone");
+    m.execute("DELETE FROM param_snapshots WHERE installation = 'inst-a' AND address = 1 AND bms_serial = 'SYN4'", []).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"], Value::Null, "only an ambiguous block: none");
+}
+
+/// The current board's block is found behind any number of newer ambiguous ones (no cut list) (review B).
+#[test]
+fn cell_limits_find_the_boards_block_behind_many_ambiguous_ones() {
+    let dir = crate::fixture::temp_dir("tools-cell-many");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES(10, 'inst-a', 1, 'OLDA', 1, 1, 0)", []).unwrap();
+    m.execute("INSERT INTO serial_alias(board, serial, at) VALUES(2, 'OLDA', 1)", []).unwrap();
+    let tx = m.unchecked_transaction().unwrap();
+    for k in 0..1_200i64 {
+        tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 1, 'OLDA', ?1, 'read', ?2)", params![base + 10_000 + k, crate::fixture::param_block(1, [0; 8])]).unwrap();
+    }
+    tx.commit().unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"]["t_ms"], json!(base + 3_000));
+}
+
+/// A row is the current board's from the start of its current stay (kept apart from reconfirmations): another board's
+/// readings before that board came back are not taken for it, a reconfirmed board keeps its older rows, and where the
+/// start is unknown and another board was ever at the place the row is unclear (review B).
+#[test]
+fn cell_limits_take_rows_from_the_current_stay_only() {
+    let dir = crate::fixture::temp_dir("tools-cell-stay");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    let row_board = || analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value["packs"][0]["row"]["board"].clone();
+    let last_row = base + 719 * 10_000;
+    // B was read once early, recorded later; A came back after B's last row without a row of its own
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at, occupied_since) VALUES(9, 'inst-a', 0, 'OTHER0000009', ?1, ?1, 0, ?1)", [base - 1000]).unwrap();
+    m.execute("UPDATE boards SET occupied_since = ?1, current_at = ?1 WHERE id = 1", [last_row + 5_000]).unwrap();
+    assert_eq!(row_board(), "unclear", "B's reading is not A's");
+    // a routine reconfirmation of A since: its stay began before the row
+    m.execute("UPDATE boards SET occupied_since = ?1, current_at = ?2 WHERE id = 1", params![base - 500, last_row + 9_000]).unwrap();
+    assert_eq!(row_board(), "current");
+    // the start not known (a board from before the update) with another board at the place: unclear
+    m.execute("UPDATE boards SET occupied_since = NULL WHERE id = 1", []).unwrap();
+    assert_eq!(row_board(), "unclear");
+    m.execute("DELETE FROM boards WHERE id = 9", []).unwrap();
+    assert_eq!(row_board(), "current", "the only board ever at the place");
+}
+
+/// A saved model with a bundled one's id replaces it, as in the app's database (`cells/store.ts`); a user file the app
+/// would refuse as a whole (a duplicate id, a band from above its end) is ignored as there (review C2).
+#[test]
+fn cell_limits_take_the_users_override_of_a_bundled_model() {
+    let dir = crate::fixture::temp_dir("tools-cell-override");
+    crate::fixture::rich(&dir, POLICY);
+    let mut bundled = crate::cells::bundled().into_iter().find(|x| x["id"] == "eve-lf280k-rev-b-2021").unwrap();
+    bundled["current"]["max_continuous_discharge_a"] = json!(100);
+    let user = |cells: Value| std::fs::write(dir.join("cells.user.json"), cells.to_string()).unwrap();
+    let c = ctx(&dir, 10);
+    let discharge = || analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value["packs"][0]["allowed_discharge_a"].clone();
+    assert_eq!(discharge(), json!(280.0));
+    user(json!([bundled]));
+    assert_eq!(discharge(), json!(100.0), "the override counts");
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value;
+    assert_eq!(v["packs"][0]["cell_type"], "eve-lf280k-rev-b-2021", "the public id stays its label");
+    user(json!([bundled, bundled]));
+    assert_eq!(discharge(), json!(280.0), "a file the app refuses counts for nothing");
+    let mut band = bundled.clone();
+    band["charge_derating"] = json!({ "basis": "C", "points": [{ "temp_min_c": 40, "temp_max_c": 10, "value": 0.5 }] });
+    user(json!([band]));
+    assert_eq!(discharge(), json!(280.0));
+    // the app's schema refuses the whole file: a missing required field, or a valid override beside a broken entry
+    let mut missing = bundled.clone();
+    missing.as_object_mut().unwrap().remove("manufacturer");
+    user(json!([missing]));
+    assert_eq!(discharge(), json!(280.0), "a required field missing");
+    let mut sibling = bundled.clone();
+    sibling["id"] = json!("own-model");
+    sibling["capacity"]["nominal_ah"] = json!("100");
+    user(json!([bundled, sibling]));
+    assert_eq!(discharge(), json!(280.0), "a broken sibling refuses the override too");
+    let private = crate::cells::user(crate::db::DataRoot::at(&crate::fixture::temp_dir("tools-cell-override-private")).as_ref());
+    assert!(private.unwrap().is_empty());
+    let mut own = bundled.clone();
+    own["id"] = json!("user-private-model");
+    user(json!([bundled, own, sibling]));
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][1]["cell_type"], "unknown", "the label from the same refused file: no user model");
+    user(json!([bundled, own]));
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][1]["cell_type"], "User model 2");
+    user(json!([]));
+    assert_eq!(discharge(), json!(280.0), "removed: the bundled one again");
+}
+
+/// A row of no known session (an older export, a minute across a reconnect) is never taken for one moment of the bank
+/// (review C5).
+#[test]
+fn cell_limits_take_no_row_of_unknown_session_for_the_bank() {
+    let dir = crate::fixture::temp_dir("tools-cell-session0");
+    crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("UPDATE place SET cell_type = '{\"cell\":\"eve-lf280k-rev-b-2021\",\"parallel\":2}' WHERE installation = 'inst-a' AND address = 1", []).unwrap();
+    m.execute("DELETE FROM boards WHERE installation = 'inst-a' AND address = 2", []).unwrap();
+    let c = ctx(&dir, 10);
+    assert_eq!(analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value["reason"], Value::Null);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    // both latest rows of the same older-export import (no single recording, stored negative)
+    h.execute("UPDATE pack SET session = -5 WHERE pack = 1 AND t = (SELECT MAX(t) FROM pack WHERE pack = 1)", []).unwrap();
+    h.execute("UPDATE pack SET session = -5 WHERE pack = 0 AND t = (SELECT MAX(t) FROM pack WHERE pack = 0)", []).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("mixed_sessions")));
+}
+
+/// A last value counts at its own time, not its row's: a minute row's value from after the end is not the day's or
+/// the bucket's, one from after the start is (its row begins before it), and the latest by that time wins over a row
+/// stored later (review G).
+#[test]
+fn last_values_count_at_their_own_time() {
+    let dir = crate::fixture::temp_dir("tools-last-times");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let m0 = base - 3 * 3_600_000;
+    // a minute row (its value from +50 s) and a late single answer of +20 s in the same minute
+    h.execute_batch(&format!(
+        "INSERT INTO pack(site, pack, t, session, n, current, res, full_last, full_t, soh_last, soh_t) VALUES(1, 5, {m0}, 1, 4, 0, 1, 28100, {m0} + 50000, 970, {m0} + 50000);
+         INSERT INTO pack(site, pack, t, session, n, current, res, full_last, full_t, soh_last, soh_t) VALUES(1, 5, {m0} + 20000, 1, 1, 0, 0, 27900, {m0} + 20000, 990, {m0} + 20000);
+         INSERT OR IGNORE INTO site_packs VALUES('inst-a', 5);"
+    ))
+    .unwrap();
+    let c = ctx(&dir, 10);
+    let day = |from: i64, to: i64| {
+        let v = rec::daily_summary(&c, &json!({ "installation": "inst-a", "from": t(from), "to": t(to), "packs": [5] })).unwrap().value;
+        let d = v["days"].as_array().unwrap().iter().find(|d| !d["full_ah_end"].is_null()).cloned().unwrap_or(Value::Null);
+        (d["full_ah_end"].clone(), d["full_ah_end_t_ms"].clone())
+    };
+    assert_eq!(day(m0 - 3_600_000, m0 + 3_600_000), (json!(281.0), json!(m0 + 50_000)), "the latest by its own time");
+    assert_eq!(day(m0 - 3_600_000, m0 + 30_000), (json!(279.0), json!(m0 + 20_000)), "a value after the end is not the day's");
+    assert_eq!(day(m0 + 30_000, m0 + 3_600_000), (json!(281.0), json!(m0 + 50_000)), "its row began before the start");
+    let series = |from: i64, to: i64| {
+        let v = rec::history_series(&c, &json!({ "installation": "inst-a", "from": t(from), "to": t(to), "packs": [5], "metrics": ["full_ah_last"], "max_points": 2 })).unwrap().value;
+        v["packs"]["5"]["full_ah_last"].as_array().unwrap_or_else(|| panic!("{v}")).iter().filter(|x| !x.is_null()).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(series(m0 - 600_000, m0 + 60_000), vec![json!(281.0)], "the latest by its own time in its bucket");
+    assert_eq!(series(m0, m0 + 60_000), vec![json!(279.0), json!(281.0)], "each in the bucket of its own time");
+    assert_eq!(series(m0 + 30_000, m0 + 60_000), vec![json!(281.0)]);
+    assert_eq!(series(m0, m0 + 30_000), vec![json!(279.0)]);
+}
+
+/// The step 5 series end at the requested end: a row after `to` (in the grid's unused tail) never enters a bucket.
+#[test]
+fn state_series_stop_at_the_requested_end() {
+    let dir = crate::fixture::temp_dir("tools-state-end");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let b = 1_000_000_000_000i64;
+    h.execute_batch(&format!(
+        "INSERT INTO sessions(id, site, bus, source, first, last) VALUES(7, 'inst-a', 'can', '', {b}, {b} + 12000);
+         INSERT INTO pack(site, pack, t, session, n, current, res, sw_n, sw_chg, full_last) VALUES
+           (1, 5, {b}, 7, 1, 0, 0, 1, 0, 100), (1, 5, {b} + 8000, 7, 1, 0, 0, 1, 0, 200), (1, 5, {b} + 12000, 7, 1, 0, 0, 1, 1, 999);
+         INSERT INTO system(site, t, session, n, current, res, sf_n, sf_chg_ok) VALUES(1, {b}, 7, 1, 0, 0, 1, 0), (1, {b} + 12000, 7, 1, 0, 0, 1, 1);"
+    ))
+    .unwrap();
+    let c = ctx(&dir, 10);
+    let args = json!({ "installation": "inst-a", "from": t(b), "to": t(b + 10_000), "packs": [5], "metrics": ["mos_charge_on_pct", "full_ah_last"], "system_metrics": ["charge_allowed_pct"] });
+    let v = rec::history_series(&c, &args).unwrap().value;
+    let m = &v["packs"]["5"];
+    assert!(m["mos_charge_on_pct"].as_array().unwrap().iter().all(|x| x != &json!(100.0) && x != &json!(50.0)), "{m}");
+    assert!(m["full_ah_last"].as_array().unwrap().iter().all(|x| x != &json!(9.99)), "{m}");
+    assert!(v["system"]["charge_allowed_pct"].as_array().unwrap().iter().all(|x| x != &json!(100.0) && x != &json!(50.0)), "{}", v["system"]);
+}
+
+/// The cell limits of each place: the newest read or written block of the current board (a refusal and another
+/// board's newer block left out), the latest row's temperature extremes and SOC with their own times, the datasheet
+/// port's results; the bank's headroom only when every pack has inputs of its current board from one session.
+#[test]
+fn cell_limits_take_current_board_inputs_and_sum_only_comparable_packs() {
+    let dir = crate::fixture::temp_dir("tools-cell-limits");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 0, 'OTHERBOARD99', ?1, 'read', ?2)", params![base + 9_000, crate::fixture::param_block(0, [0; 8])]).unwrap();
+    // a bank of the two recorded packs (the fixture's third board answers nowhere here)
+    m.execute("DELETE FROM boards WHERE installation = 'inst-a' AND address = 2", []).unwrap();
+    let c = ctx(&dir, 10);
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    let p0 = &v["packs"][0];
+    assert_eq!((p0["pack"].clone(), p0["cell_type"].clone(), p0["parallel"].clone()), (json!(0), json!("eve-lf280k-rev-b-2021"), json!(1.0)));
+    assert_eq!((p0["snapshot"]["t_ms"].clone(), p0["snapshot"]["kind"].clone()), (json!(base + 2_000), json!("read")), "the newest read of the current board");
+    let row_t = p0["row"]["t_ms"].as_i64().unwrap();
+    assert!(row_t > base + 2_000, "the row has its own time");
+    assert_eq!((p0["row"]["temp_min_c"].clone(), p0["row"]["temp_max_c"].clone(), p0["row"]["board"].clone()), (json!(-1.2), json!(21.5), json!("current")));
+    // below the charge range: no charging; the discharge range holds
+    assert_eq!((p0["allowed_charge_a"].clone(), p0["allowed_discharge_a"].clone()), (json!(0.0), json!(280.0)));
+    let cell = crate::derive::cells::cell_of(crate::cells::bundled().iter().find(|x| x["id"] == "eve-lf280k-rev-b-2021").unwrap());
+    let block = openbms_proto::Parameters::parse(&crate::fixture::param_block(0, [1, 0, 0, 0, 0, 0, 0, 0])).unwrap();
+    let values: Vec<f64> = block.parameters.iter().map(|x| x.value).collect();
+    let want: Vec<Value> = crate::derive::cells::param_findings(&cell, 1.0, &values).iter().map(|(i, l)| json!([i, l])).collect();
+    let got: Vec<Value> = p0["parameters"]["findings"].as_array().unwrap().iter().map(|f| json!([f["index"], f["level"]])).collect();
+    assert!(!want.is_empty());
+    assert_eq!(got, want);
+    assert_eq!(v["packs"][1]["cell_type"], "User model 1");
+    assert_eq!(v["packs"][1]["allowed_charge_a"], Value::Null, "the user model gives no basis");
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("missing_inputs")));
+    assert_eq!(v["coverage"], json!({ "packs": 2, "with_cell_type": 2, "with_snapshot": 2, "with_row": 2 }));
+    // the overview keeps the type's label and gives the cells in parallel beside it
+    let o = inst::installation_overview(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((o["places"][1]["cell_type"].clone(), o["places"][1]["parallel"].clone()), (json!("User model 1"), json!(2.0)));
+    // both on the bundled model: the bank's sum, and the master's limits of the same session beside it
+    m.execute("UPDATE place SET cell_type = '{\"cell\":\"eve-lf280k-rev-b-2021\",\"parallel\":2}' WHERE installation = 'inst-a' AND address = 1", []).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["headroom"], json!({ "allowed_charge_a": 0.0, "allowed_discharge_a": 840.0, "master": { "ccl_a": 100.0, "dcl_a": 150.0, "t_ms": base + 719 * 10_000 + 500 } }));
+    // one pack's newest row from another session: not one moment of the bank
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    h.execute("INSERT INTO sessions(id, site, bus, source, first, last) VALUES(3, 'inst-a', 'rs485', '', ?1, ?1)", [base + 7_300_000]).unwrap();
+    h.execute("INSERT INTO pack(site, pack, t, session, n, soc, temp_max, temp_min) VALUES(1, 1, ?1, 3, 1, 500, 250, 240)", [base + 7_300_000]).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("mixed_sessions")));
+    // 16 places, each with a block whose every checked parameter leaves the datasheet: the answer fits
+    for a in 0..16u8 {
+        m.execute("INSERT OR REPLACE INTO place VALUES('inst-a', ?1, '{\"cell\":\"eve-mb56-v1-1-rev-d-628ah\",\"parallel\":3}')", [a]).unwrap();
+        m.execute("INSERT OR IGNORE INTO boards(id, installation, address, bms_serial, first_seen, last_seen) VALUES(?1, 'inst-a', ?2, ?3, 1, 1)", params![100 + a as i64, a, format!("WORST{a:07}")]).unwrap();
+        let mut block = crate::fixture::param_block(a, [0; 8]);
+        for i in 0..60 {
+            block[2 + 2 * i..4 + 2 * i].copy_from_slice(&u16::MAX.to_be_bytes());
+        }
+        let serial: String = m.query_row("SELECT bms_serial FROM boards WHERE installation = 'inst-a' AND address = ?1 ORDER BY id LIMIT 1", [a], |r| r.get(0)).unwrap();
+        m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', ?1, ?2, ?3, 'written', ?4)", params![a, serial, base + 20_000, block]).unwrap();
+    }
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"].as_array().unwrap().len(), 16);
+    assert!(v["packs"][15]["parameters"]["findings"].as_array().unwrap().len() >= 7, "{}", v["packs"][15]);
+    crate::mcp::size::assert_fits("cell_limits", &v);
+    // one pack asked: its limits, no bank figure
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!((v["packs"].as_array().unwrap().len(), v["reason"].clone()), (1, json!("one_pack")));
+    assert_eq!(v["packs"][0]["row"]["temp_max_c"], json!(25.0));
+}
+
+#[test]
+fn invalid_uri_sibling_refuses_override() {
+    let dir = crate::fixture::temp_dir("tools-cell-uri");
+    crate::fixture::rich(&dir, POLICY);
+    let mut model = crate::cells::bundled().into_iter().find(|x| x["id"] == "eve-lf280k-rev-b-2021").unwrap();
+    model["current"]["max_continuous_discharge_a"] = json!(100);
+    let mut sibling = model.clone();
+    sibling["id"] = json!("sibling");
+    sibling["datasheet"]["url"] = json!("https://example.org/a#b#c");
+    std::fs::write(dir.join("cells.user.json"), json!([model, sibling]).to_string()).unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({"installation":"inst-a", "pack":0})).unwrap().value;
+    assert_eq!(v["packs"][0]["allowed_discharge_a"], 280.0);
+}
+
+#[test]
+fn large_cell_file_is_distinct_from_invalid() {
+    let dir = crate::fixture::temp_dir("tools-cell-large");
+    crate::fixture::rich(&dir, POLICY);
+    std::fs::write(dir.join("cells.user.json"), format!("[]{}", " ".repeat(4 * 1024 * 1024))).unwrap();
+    let result = analysis::cell_limits(&ctx(&dir, 10), &json!({"installation":"inst-a"}));
+    assert_eq!(result.err().map(|e| e.code), Some(Code::RangeTooLarge));
+}
+
+#[test]
+fn limits_include_every_alias() {
+    let dir = crate::fixture::temp_dir("tools-all-aliases");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let tx = m.unchecked_transaction().unwrap();
+    for k in 0..550 {
+        let serial = format!("SYN-{k:04}");
+        tx.execute("INSERT INTO serial_alias(board, serial, at) VALUES(2, ?1, ?2)", params![serial, k]).unwrap();
+        tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 1, ?1, ?2, 'read', ?3)", params![serial, base + 10_000 + k, crate::fixture::param_block(1, [0; 8])]).unwrap();
+    }
+    tx.commit().unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({"installation":"inst-a", "pack":1})).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"]["t_ms"], base + 10_549);
 }

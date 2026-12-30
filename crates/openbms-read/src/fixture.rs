@@ -17,11 +17,16 @@ CREATE TABLE pack(site INTEGER NOT NULL, pack INTEGER NOT NULL, t INTEGER NOT NU
   cell_max INTEGER, cell_min INTEGER, temp_max INTEGER, temp_min INTEGER, ambient INTEGER, mosfet INTEGER,
   cells BLOB, temps BLOB,
   spread_lo INTEGER, spread_hi INTEGER, i_lo INTEGER, i_hi INTEGER,
-  balancing INTEGER, bal_rows INTEGER, bal_n INTEGER, PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
+  balancing INTEGER, bal_rows INTEGER, bal_n INTEGER,
+  res INTEGER, sw_n INTEGER, sw_dis INTEGER, sw_chg INTEGER, sw_lim INTEGER, sw_heat INTEGER,
+  st_n INTEGER, st_dis INTEGER, st_chg INTEGER, st_standby INTEGER, st_off INTEGER, port_sum INTEGER, port_n INTEGER,
+  full_last INTEGER, soh_last INTEGER, e_chg_last INTEGER, e_dis_last INTEGER, full_t INTEGER, soh_t INTEGER, e_chg_t INTEGER, e_dis_t INTEGER,
+  PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
 CREATE INDEX pack_t ON pack(t);
 CREATE TABLE system(site INTEGER NOT NULL, t INTEGER NOT NULL, session INTEGER NOT NULL, n INTEGER NOT NULL,
   current INTEGER, soc INTEGER, voltage INTEGER, ccl INTEGER, dcl INTEGER, cvl INTEGER,
-  cell_max INTEGER, cell_min INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
+  cell_max INTEGER, cell_min INTEGER,
+  res INTEGER, dvl_sum INTEGER, dvl_n INTEGER, sf_n INTEGER, sf_chg_ok INTEGER, sf_dis_ok INTEGER, sf_fault INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
 CREATE INDEX system_t ON system(t);
 CREATE TABLE events(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, pack INTEGER NOT NULL, key TEXT NOT NULL,
   severity TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER);
@@ -39,7 +44,7 @@ CREATE TABLE installation_endpoints(endpoint TEXT PRIMARY KEY, installation TEXT
 CREATE TABLE installation_links(installation TEXT NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY(installation, endpoint));
 CREATE TABLE master_serial(installation TEXT PRIMARY KEY, serial TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE boards(id INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, bms_serial TEXT NOT NULL,
-  battery_serial TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, current_at INTEGER, serial_canonical INTEGER, gone INTEGER);
+  battery_serial TEXT, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, current_at INTEGER, serial_canonical INTEGER, gone INTEGER, occupied_since INTEGER);
 CREATE TABLE serial_alias(id INTEGER PRIMARY KEY, board INTEGER NOT NULL, serial TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE place(installation TEXT NOT NULL, address INTEGER NOT NULL, cell_type TEXT NOT NULL, PRIMARY KEY(installation, address)) WITHOUT ROWID;
 CREATE TABLE layout(installation TEXT PRIMARY KEY, groups TEXT, pairs TEXT);
@@ -303,7 +308,11 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
     drop(h);
 
     std::fs::write(dir.join("mqtt.json"), "{\"inst-a\":{\"password\":\"dummy-secret-pw\"}}").unwrap();
-    std::fs::write(dir.join("cells.user.json"), "[{\"id\":\"user-private-model\",\"manufacturer\":\"Private Maker\",\"capacity\":{\"nominal_ah\":100},\"notes\":\"Private note\"}]").unwrap();
+    // a model the app would load (its schema), private text in every text field
+    let user = serde_json::json!([{ "schema_version": 1, "id": "user-private-model", "entry_version": 1, "updated": "2026-01-01", "manufacturer": "Private Maker",
+        "model": "Private Maker model", "chemistry": "LFP", "datasheet": { "title": "Private note title", "source_type": "manufacturer_pdf", "url": "https://example.com/private-note.pdf" },
+        "capacity": { "nominal_ah": 100 }, "notes": "Private note" }]);
+    std::fs::write(dir.join("cells.user.json"), user.to_string()).unwrap();
     std::fs::write(dir.join("ai-access.json"), policy).unwrap();
     base
 }

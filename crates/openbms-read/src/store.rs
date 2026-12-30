@@ -10,14 +10,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 /// Every SQL text of this module, for the column allow-list test.
 pub const QUERIES: &[&str] = &[
-    Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACE_BEFORE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
+    Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACE_BEFORE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_LIMITS_BLOCK, Q_DECISIVE,
     Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG, Q_MASTER_READ, Q_PATCH_PROOF, Q_HARD_STOP, Q_EXPECTED, Q_FIRMWARE_SEEN, Q_SNAPSHOT_PATCH, Q_PENDING,
     Q_DIAGNOSIS, Q_LATEST_LOGS, Q_OUTCOME, Q_NOTIFICATIONS, Q_PACKS, Q_WIRING, Q_BOARD_ID, Q_MASTER_SERIAL, Q_LAST_CONNECT,
 ];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
 const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone, current_at, serial_canonical,
-    (SELECT COUNT(*) FROM serial_alias s WHERE s.board = boards.id) FROM boards WHERE installation = ?1
+    (SELECT COUNT(*) FROM serial_alias s WHERE s.board = boards.id), occupied_since FROM boards WHERE installation = ?1
   ORDER BY address, current_at IS NULL, current_at DESC, id DESC LIMIT ?2";
 /// The one board of a place a String 2 names (its own or an alias): how many there are, and the lowest id.
 const Q_BOARD_ID: &str = "SELECT COUNT(DISTINCT b.id), MIN(b.id) FROM boards b WHERE b.installation = ?1 AND b.address = ?2
@@ -62,6 +62,16 @@ const Q_SNAPSHOT_PLACES: &str = "SELECT DISTINCT address FROM param_snapshots WH
 /// The newest read or written block of a board (its String 2 or an alias), whatever else the place holds.
 const Q_SHOWN_OF: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) ORDER BY at DESC, id DESC LIMIT 1";
+/// Exclude ambiguous serials before taking the newest block. Neither the number of aliases
+/// nor the number of more recent blocks with ambiguous owners limits this lookup.
+const Q_LIMITS_BLOCK: &str = "SELECT p.id, p.address, p.bms_serial, p.at, p.kind, p.block FROM param_snapshots p
+  WHERE p.installation = ?1 AND p.address = ?2 AND p.kind IN ('read','written') AND length(p.block) <= ?5
+  AND (p.bms_serial = ?3 OR p.bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4))
+  AND NOT EXISTS (SELECT 1 FROM boards b WHERE b.installation = ?1 AND b.address = ?2 AND b.id != ?4
+    AND (b.bms_serial = p.bms_serial OR EXISTS (SELECT 1 FROM serial_alias a WHERE a.board = b.id AND a.serial = p.bms_serial)))
+  ORDER BY p.at DESC, p.id DESC LIMIT 1";
+/// A parameter block is 169 bytes; a larger stored one is never decoded.
+const MAX_BLOCK: i64 = 1024;
 const Q_SHOWN_ANY: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   AND kind IN ('read', 'written') ORDER BY at DESC, id DESC LIMIT 1";
 /// The newest write or refusal of the same board before a block: what decides the unconfirmed-switch rule.
@@ -142,6 +152,8 @@ pub struct Board {
     /// its String 2 was recorded from canonical raw bytes; None: before that was known
     pub canonical: Option<bool>,
     pub aliases: i64,
+    /// when its current stay at the place began (not moved by a reconfirmation); None: not known (before it was kept)
+    pub occupied_since: Option<i64>,
 }
 
 /// The boards of an installation, per place newest first; the first of a place is current unless marked gone.
@@ -161,6 +173,7 @@ pub fn boards(c: &Connection, inst: &str) -> Res<Vec<Board>> {
                 current_at: r.get(7)?,
                 canonical: r.get::<_, Option<i64>>(8)?.map(|c| c != 0),
                 aliases: r.get(9)?,
+                occupied_since: r.get(10)?,
             })
         })
         .or_fail()?
@@ -264,16 +277,32 @@ pub fn last_write(c: &Connection, inst: &str, address: u8, current: Option<&Boar
 /// The cell model id of each place: the app stores an assignment (`{"cell": <id>, "parallel": n}`, `packCheck.ts`);
 /// an unreadable one is left out.
 pub fn cell_types(c: &Connection, inst: &str) -> Res<Vec<(u8, String)>> {
+    Ok(cell_assignments(c, inst)?.into_iter().map(|(a, id, _)| (a, id)).collect())
+}
+
+/// Each place's assignment: model id and cells in parallel (`packCheck.ts` `parseAssignments`: a number ≥ 1).
+pub fn cell_assignments(c: &Connection, inst: &str) -> Res<Vec<(u8, String, f64)>> {
     let mut st = c.prepare_cached(Q_CELL_TYPES).or_fail()?;
     // an oversized assignment is left out like an unreadable one
     let rows: Vec<(u8, String)> = st.query_map(params![inst, MAX_CELL_TYPE], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
-    Ok(rows.into_iter().filter_map(|(a, t)| cell_of(&t).map(|id| (a, id))).collect())
+    Ok(rows.into_iter().filter_map(|(a, t)| assignment_of(&t).map(|(id, n)| (a, id, n))).collect())
 }
 
+#[cfg(test)]
 fn cell_of(stored: &str) -> Option<String> {
+    assignment_of(stored).map(|x| x.0)
+}
+
+fn assignment_of(stored: &str) -> Option<(String, f64)> {
     let v: serde_json::Value = serde_json::from_str(stored).ok()?;
-    let ok = v["parallel"].as_u64().is_some_and(|p| p >= 1);
-    v["cell"].as_str().filter(|_| ok).filter(|id| !id.is_empty() && id.len() <= 200).map(str::to_string)
+    let parallel = v["parallel"].as_f64().filter(|p| p.is_finite() && *p >= 1.0)?;
+    v["cell"].as_str().filter(|id| !id.is_empty() && id.len() <= 200).map(|id| (id.to_string(), parallel))
+}
+
+/// The block `cell_limits` takes for a place: the newest read or written one of its current board (its String 2 or an
+/// alias), bounded in SQL.
+pub fn limits_block(c: &Connection, inst: &str, board: &Board) -> Res<Option<Snap>> {
+    c.query_row(Q_LIMITS_BLOCK, params![inst, board.address, board.bms_serial, board.id, MAX_BLOCK], snap_row).optional().or_fail()
 }
 
 /// Groups (pack membership only, names dropped) and pairs, read leniently like `groups.ts` / `pairs.ts`.
@@ -292,6 +321,11 @@ pub fn layout(c: &Connection, inst: &str) -> Res<(Vec<Vec<u8>>, Vec<Pair>)> {
     if groups.len() + pairs.len() > 2 * crate::mcp::out::MAX_BYTES {
         return Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 85));
     }
+    Ok(parse_layout(groups, pairs))
+}
+
+/// The stored groups and pairs texts as `layout` reads them (also the app's copy for the live cache).
+pub fn parse_layout(groups: &[u8], pairs: &[u8]) -> (Vec<Vec<u8>>, Vec<Pair>) {
     let parse = |t: &[u8]| serde_json::from_slice::<serde_json::Value>(t).unwrap_or_default();
     let groups = parse(groups)
         .as_array()
@@ -310,7 +344,7 @@ pub fn layout(c: &Connection, inst: &str) -> Res<(Vec<Vec<u8>>, Vec<Pair>)> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok((groups, pairs))
+    (groups, pairs)
 }
 
 /// The stored devices setting (JSON; its names and ids are replaced before anything is returned).
@@ -901,7 +935,7 @@ mod tests {
     /// master serial, MQTT, file names) must never appear; JSON settings only for their strict parsers.
     const ALLOWED: &[(&str, &[&str])] = &[
         ("installations", &["id", "created", "archived", "last_connect"]),
-        ("boards", &["id", "installation", "address", "bms_serial", "battery_serial", "first_seen", "last_seen", "gone", "current_at", "serial_canonical"]),
+        ("boards", &["id", "installation", "address", "bms_serial", "battery_serial", "first_seen", "last_seen", "gone", "current_at", "serial_canonical", "occupied_since"]),
         // compared inside SQL only (`Q_MASTER_SERIAL`): the serial itself is never selected
         ("master_serial", &["installation", "serial", "at"]),
         ("serial_alias", &["serial", "board", "id"]),
@@ -1209,7 +1243,7 @@ mod tests {
         let i = all.iter().position(|x| x.id == newest.id).unwrap();
         assert!(switches_unconfirmed(&all[i], &all[i + 1..]), "the full-history rule");
         assert!(unconfirmed(&db, "i", &newest).unwrap(), "the query rule agrees beyond 5 000 rows");
-        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, current: true, current_at: None, canonical: None, aliases: 0 };
+        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, current: true, current_at: None, canonical: None, aliases: 0, occupied_since: None };
         let shown = latest_per_place(&db, "i", &[board]).unwrap();
         assert_eq!((shown[0].0.id, shown[0].1), (newest.id, true), "the current board's newest, not the other board's");
     }

@@ -44,7 +44,8 @@ pub const MANIFEST: &[View] = &[
     View {
         name: "v_pack",
         from: "main.pack",
-        base: &[("main", "pack", &["site", "pack", "t", "n", "current", "soc", "voltage", "remaining", "cycles", "cell_max", "cell_min", "temp_max", "temp_min", "ambient", "mosfet", "spread_lo", "spread_hi", "i_lo", "i_hi", "balancing", "bal_rows", "bal_n", "cells", "temps"])],
+        base: &[("main", "pack", &["site", "pack", "t", "n", "current", "soc", "voltage", "remaining", "cycles", "cell_max", "cell_min", "temp_max", "temp_min", "ambient", "mosfet", "spread_lo", "spread_hi", "i_lo", "i_hi", "balancing", "bal_rows", "bal_n", "cells", "temps",
+            "res", "sw_n", "sw_dis", "sw_chg", "sw_lim", "sw_heat", "st_n", "st_dis", "st_chg", "st_standby", "st_off", "port_sum", "port_n", "full_last", "soh_last", "e_chg_last", "e_dis_last", "full_t", "soh_t", "e_chg_t", "e_dis_t"])],
         cols: &[
             c("site", "CAST(site AS INTEGER)", "site key (bound as :site)"),
             c("pack", "CAST(pack AS INTEGER)", "address 0..15"),
@@ -68,7 +69,30 @@ pub const MANIFEST: &[View] = &[
             c("balancing", "CAST(balancing AS INTEGER)", "bit n = cell n+1 (minute rows: OR)"),
             c("bal_rows", "CAST(bal_rows AS INTEGER)", "rows with a bit set"),
             c("bal_n", "CAST(bal_n AS INTEGER)", "rows with a status"),
-            c("raw", "CAST((n = 1 AND IFNULL(bal_n, 0) <= 1 AND spread_lo IS spread_hi AND i_lo IS i_hi) AS INTEGER)", "1 = single answer"),
+            c("raw", "CAST(COALESCE(res = 0, (n = 1 AND IFNULL(bal_n, 0) <= 1 AND spread_lo IS spread_hi AND i_lo IS i_hi)) AS INTEGER)", "1 = single answer (the stored resolution where set, else by the row's contents)"),
+            // history step 5: NULL for rows from before it
+            c("res", "CAST(res AS INTEGER)", "0 single answer, 1 minute row, NULL unknown"),
+            c("sw_n", "CAST(sw_n AS INTEGER)", "rows with a status"),
+            c("sw_dis", "CAST(sw_dis AS INTEGER)", "of them with the discharge MOSFET on"),
+            c("sw_chg", "CAST(sw_chg AS INTEGER)", "of them with the charge MOSFET on"),
+            c("sw_lim", "CAST(sw_lim AS INTEGER)", "of them with the current limiter on"),
+            c("sw_heat", "CAST(sw_heat AS INTEGER)", "of them with the heater on"),
+            c("st_n", "CAST(st_n AS INTEGER)", "rows with an operating state"),
+            c("st_dis", "CAST(st_dis AS INTEGER)", "of them discharging"),
+            c("st_chg", "CAST(st_chg AS INTEGER)", "of them charging"),
+            c("st_standby", "CAST(st_standby AS INTEGER)", "of them standby"),
+            c("st_off", "CAST(st_off AS INTEGER)", "of them off"),
+            c("port_sum_10mv", "CAST(port_sum AS INTEGER)", "10 mV, sum of the output voltages of port_n answers"),
+            c("port_10mv", "CAST(ROUND(CAST(port_sum AS REAL) / NULLIF(port_n, 0)) AS INTEGER)", "10 mV, mean output voltage"),
+            c("port_n", "CAST(port_n AS INTEGER)", "answers with an output voltage"),
+            c("full_last_10mah", "CAST(full_last AS INTEGER)", "10 mAh, last full capacity in the row"),
+            c("soh_last_permille", "CAST(soh_last AS INTEGER)", "‰ (0.1 %), last SOH in the row"),
+            c("e_chg_last_100wh", "CAST(e_chg_last AS INTEGER)", "0.1 kWh, last charged energy counter in the row"),
+            c("e_dis_last_100wh", "CAST(e_dis_last AS INTEGER)", "0.1 kWh, last discharged energy counter in the row"),
+            c("full_t", "CAST(full_t AS INTEGER)", "Unix ms of full_last"),
+            c("soh_t", "CAST(soh_t AS INTEGER)", "Unix ms of soh_last"),
+            c("e_chg_t", "CAST(e_chg_t AS INTEGER)", "Unix ms of e_chg_last"),
+            c("e_dis_t", "CAST(e_dis_t AS INTEGER)", "Unix ms of e_dis_last"),
             c("cells", "CASE WHEN typeof(cells) = 'blob' THEN cells END", "blob: use cell_mv(cells, i), cell_count(cells)"),
             c("temps", "CASE WHEN typeof(temps) = 'blob' THEN temps END", "blob: use temp_dc(temps, i)"),
         ],
@@ -76,7 +100,7 @@ pub const MANIFEST: &[View] = &[
     View {
         name: "v_system",
         from: "main.system",
-        base: &[("main", "system", &["site", "t", "n", "current", "soc", "voltage", "ccl", "dcl", "cvl", "cell_max", "cell_min"])],
+        base: &[("main", "system", &["site", "t", "n", "current", "soc", "voltage", "ccl", "dcl", "cvl", "cell_max", "cell_min", "res", "dvl_sum", "dvl_n", "sf_n", "sf_chg_ok", "sf_dis_ok", "sf_fault"])],
         cols: &[
             c("site", "CAST(site AS INTEGER)", "site key (bound as :site)"),
             c("t", "CAST(t AS INTEGER)", "Unix ms"),
@@ -89,6 +113,15 @@ pub const MANIFEST: &[View] = &[
             c("cvl_10mv", "CAST(cvl AS INTEGER)", "10 mV"),
             c("cell_max_mv", "CAST(cell_max AS INTEGER)", "mV"),
             c("cell_min_mv", "CAST(cell_min AS INTEGER)", "mV"),
+            // history step 5: NULL for rows from before it
+            c("res", "CAST(res AS INTEGER)", "0 single answer, 1 minute row, NULL unknown"),
+            c("dvl_sum_10mv", "CAST(dvl_sum AS INTEGER)", "10 mV, sum of the discharge voltage limits of dvl_n answers"),
+            c("dvl_10mv", "CAST(ROUND(CAST(dvl_sum AS REAL) / NULLIF(dvl_n, 0)) AS INTEGER)", "10 mV, mean discharge voltage limit"),
+            c("dvl_n", "CAST(dvl_n AS INTEGER)", "answers with a DVL"),
+            c("sf_n", "CAST(sf_n AS INTEGER)", "rows with the master's flags"),
+            c("sf_chg_ok", "CAST(sf_chg_ok AS INTEGER)", "of them with charging allowed"),
+            c("sf_dis_ok", "CAST(sf_dis_ok AS INTEGER)", "of them with discharging allowed"),
+            c("sf_fault", "CAST(sf_fault AS INTEGER)", "of them with a pack communication fault"),
         ],
     },
     View {
@@ -271,7 +304,7 @@ pub fn run(c: &Connection, nonce: &str, sql: &str, site: i64, params: &[f64], ma
     if sql.len() > 4096 || !starts_with_select(sql) {
         return Err(rejected(110));
     }
-    for (limit, v) in [(Limit::SQLITE_LIMIT_SQL_LENGTH, 4096), (Limit::SQLITE_LIMIT_COLUMN, 32), (Limit::SQLITE_LIMIT_EXPR_DEPTH, 50), (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 4),
+    for (limit, v) in [(Limit::SQLITE_LIMIT_SQL_LENGTH, 4096), (Limit::SQLITE_LIMIT_COLUMN, 64), (Limit::SQLITE_LIMIT_EXPR_DEPTH, 50), (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 4),
         (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 17), (Limit::SQLITE_LIMIT_FUNCTION_ARG, 4), (Limit::SQLITE_LIMIT_LENGTH, 1_000_000), (Limit::SQLITE_LIMIT_ATTACHED, 0)] {
         c.set_limit(limit, v).or_fail()?;
     }
@@ -420,6 +453,20 @@ mod tests {
         assert_eq!(v["rows"], json!([[1, 3], [0, -1]]), "unknown keys and severities are -1");
         let v = q(&r, "SELECT count(*) FROM v_sessions s JOIN v_pack p ON p.site = s.site WHERE s.site = :site AND p.pack = ?").unwrap();
         assert_eq!(v["rows"], json!([[2]]), "a join, an alias and a parameter");
+    }
+
+    /// The history step 5 columns are in the views, numbers only; the stored resolution decides `raw` where it is set.
+    #[test]
+    fn the_state_columns_are_in_the_views() {
+        let r = fixture("sql-state");
+        let c = rusqlite::Connection::open(r.path().join("history.sqlite")).unwrap();
+        c.execute_batch("UPDATE pack SET res = 1, sw_n = 2, sw_chg = 1, st_n = 2, st_off = 1, port_sum = 10620, port_n = 2, full_last = 28050, soh_last = 995, e_chg_last = 12345 WHERE t = 1000;
+             INSERT INTO system(site, t, session, n, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault) VALUES(1, 1000, 1, 1, 0, 4480, 1, 1, 1, 0, 0);").unwrap();
+        let v = q(&r, "SELECT raw, res, sw_n, sw_chg, st_off, port_10mv, port_n, full_last_10mah, soh_last_permille, e_chg_last_100wh FROM v_pack WHERE site = :site ORDER BY t").unwrap();
+        assert_eq!(v["rows"][0], json!([0, 1, 2, 1, 1, 5310, 2, 28050, 995, 12345]));
+        assert_eq!(v["rows"][1][0], json!(1), "a row from before: by its contents");
+        let v = q(&r, "SELECT res, dvl_10mv, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault FROM v_system WHERE site = :site").unwrap();
+        assert_eq!(v["rows"], json!([[0, 4480, 1, 1, 1, 0, 0]]));
     }
 
     #[test]

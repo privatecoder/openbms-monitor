@@ -225,6 +225,32 @@ pub struct Generation {
     pub timing: Option<LinkTiming>,
     /// per address what the bank decided about the board answering there (`BoardLive`)
     pub boards: BTreeMap<u8, BoardLive>,
+    /// the groups and pairs of this link's installation as the store holds them now (`Layout`)
+    pub layout: Option<Layout>,
+    /// the live pair check's memory (`PairLive`)
+    pub pairs: PairLive,
+}
+
+/// The live pair check's memory (`livePairs.ts`): the time-stamped answers of each pack within the window, the source's
+/// clock and the last result (its hysteresis). Fed by every pack answer; gone with the link.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PairLive {
+    pub samples: BTreeMap<u8, Vec<crate::derive::pairs::Sample>>,
+    /// the source's newest read time (ms) and when it arrived here
+    pub clock: Option<(i64, Instant)>,
+    pub last: Vec<crate::derive::pairs::Check>,
+    /// when `last` was computed, on the source's clock
+    pub last_at: Option<i64>,
+}
+
+/// An installation's groups (pack membership only, names never) and pairs, copied at the link's begin and on every
+/// layout write for it; shown only for that installation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    pub installation: String,
+    pub groups: Vec<Vec<u8>>,
+    /// (plus, minus)
+    pub pairs: Vec<(u8, u8)>,
 }
 
 /// What this link's bank check decided about the board at an address, without its serial: "known" (a board of this
@@ -427,7 +453,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new(), layout: None, pairs: PairLive::default() }
     }
 }
 
@@ -605,6 +631,97 @@ pub enum Slot {
 }
 
 impl Generation {
+    /// One pack answer with telemetry for the pair check (`livePairs.ts` `addAnswer`, then `checkPairs` as the dashboard
+    /// runs it): `read_at` the telemetry's read time (ms), `sent_at` a feed's send time (its clock), `now` the arrival.
+    pub fn pair_answer(&mut self, address: u8, telemetry: &Telemetry, read_at: i64, sent_at: Option<i64>, now: Instant) {
+        use crate::derive::pairs::{self, Sample};
+        // the source's "now": a feed's send time, else the read time
+        let clock = sent_at.unwrap_or(read_at);
+        if self.pairs.clock.is_none_or(|(c, _)| clock >= c) {
+            self.pairs.clock = Some((clock, now));
+        }
+        // Replay the old window before pruning it or adding a sample that was absent at those expiries.
+        self.advance_pairs(now);
+        let list = self.pairs.samples.entry(address).or_default();
+        list.retain(|x| read_at - x.t <= pairs::WINDOW_MS);
+        list.push(Sample { t: read_at, i: telemetry.effective_current(), u: telemetry.port_voltage });
+        if list.len() > pairs::MAX_SAMPLES {
+            list.remove(0);
+        }
+        self.advance_pairs(now);
+    }
+
+    /// Commit the window under the current membership. Call before and after a membership edit
+    /// so newly added pairs start at the edit time and retained pairs keep their hysteresis.
+    pub fn advance_pairs(&mut self, now: Instant) {
+        self.pairs.last = self.pair_checks(now);
+        self.pairs.last_at = self.window_now(now);
+    }
+
+    /// The check over the answers in the window as of `now`, with the last result as its hysteresis stepped through
+    /// every change of the window since it was computed (an answer leaving it), as the dashboard re-checks whenever the
+    /// means change; on a copy, so a read never changes the cache.
+    fn pair_checks(&self, now: Instant) -> Vec<crate::derive::pairs::Check> {
+        use crate::derive::pairs;
+        let Some(wnow) = self.window_now(now) else { return vec![] };
+        let valid = self.valid_pairs();
+        let soc = |a: u8| self.packs.get(&a).filter(|p| p.telemetry.fresh(now, p.interval)).and_then(|p| p.telemetry.value.as_ref()).map(|t| t.soc);
+        let mut steps: Vec<i64> = valid
+            .iter()
+            .flat_map(|(p, m)| [p, m])
+            .flat_map(|a| self.pairs.samples.get(a).into_iter().flatten())
+            .map(|x| x.t + pairs::WINDOW_MS + 1)
+            .filter(|e| self.pairs.last_at.is_some_and(|l| *e > l) && *e < wnow)
+            .collect();
+        steps.sort_unstable();
+        steps.dedup();
+        steps.push(wnow);
+        let mut last = self.pairs.last.clone();
+        for at in steps {
+            let means = self.pair_means_at(at);
+            last = pairs::check_pairs(&valid, |a| means.get(&a).map(|m| m.0), &last, soc, |a| means.get(&a).map(|m| m.1));
+        }
+        last
+    }
+
+    /// "Now" on the source's clock (`windowNow`): its newest read time plus the local time since it arrived.
+    fn window_now(&self, now: Instant) -> Option<i64> {
+        let (read, at) = self.pairs.clock?;
+        Some(read + i64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(i64::MAX / 2))
+    }
+
+    /// A pack whose answers no longer belong to this pair check (it left the polling set, its board changed): its
+    /// answers and every result of a pair with it go.
+    pub fn forget_pair_member(&mut self, address: u8) {
+        self.pairs.samples.remove(&address);
+        self.pairs.last.retain(|c| c.plus != address && c.minus != address);
+    }
+
+    /// The layout's pairs of packs this link lists (`validPairs`).
+    fn valid_pairs(&self) -> Vec<(u8, u8)> {
+        layout_of(self).map_or(vec![], |l| crate::derive::pairs::valid_pairs(&l.pairs, &listed(self)))
+    }
+
+    /// Per pack of a valid pair its mean current and output voltage over the pair's paired answers in the window, as of
+    /// `now` on the source's clock (`windowNow`).
+    fn pair_means(&self, now: Instant) -> BTreeMap<u8, (f64, f64, usize)> {
+        self.window_now(now).map_or_else(BTreeMap::new, |w| self.pair_means_at(w))
+    }
+
+    /// The same at `wnow` on the source's clock.
+    fn pair_means_at(&self, wnow: i64) -> BTreeMap<u8, (f64, f64, usize)> {
+        use crate::derive::pairs;
+        let none = vec![];
+        let mut out = BTreeMap::new();
+        for (p, m) in self.valid_pairs() {
+            if let Some(x) = pairs::paired_means(self.pairs.samples.get(&p).unwrap_or(&none), self.pairs.samples.get(&m).unwrap_or(&none), wnow, pairs::WINDOW_MS) {
+                out.insert(p, (x.a, x.ua, x.n));
+                out.insert(m, (x.b, x.ub, x.n));
+            }
+        }
+        out
+    }
+
     /// Whether an observation under `t` may still be applied: same link, same polling set (if it had one), same board.
     pub fn accepts(&self, t: &Ticket) -> bool {
         t.link == self.link && t.poll.is_none_or(|p| p == self.poll) && self.meta.get(&t.address).map_or(0, |m| m.board.rev) == t.board_rev
@@ -739,6 +856,11 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     if !policy.scope.restricted() {
         return;
     }
+    // the bank's totals without what this share may not see (built by the app beside the full ones)
+    if let Some(r) = v.as_object_mut().and_then(|o| o.remove(RESTRICTED_SUMMARY)) {
+        v["all_fresh_for_comparison"] = r["all_fresh"].clone();
+        v["bank_summary"] = r;
+    }
     // a section answer of an address the verdict does not cover answers like one never read
     if let Some(s) = v.get("section").and_then(Value::as_str).and_then(crate::diag::Section::parse) {
         if v["covered"] != true {
@@ -778,6 +900,14 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
                 *r = json!(format!("unlisted-{}", n + 1));
             }
         }
+    }
+}
+
+/// What leaves the server: the restricted form of the bank summary is kept until publication (a share restricted between
+/// admission and publication takes it), then dropped.
+pub fn published(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        o.remove(RESTRICTED_SUMMARY);
     }
 }
 
@@ -831,14 +961,9 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["connected"] = json!(!g.roster.is_empty() || !g.packs.is_empty() || g.system.attempted.is_some());
     head["roster"] = json!(g.roster);
     let mut packs = vec![];
-    // without a roster (a feed), every pack seen counts
-    let mut all_fresh = !g.roster.is_empty() || !g.packs.is_empty();
     for a in g.roster.iter().chain(g.packs.keys().filter(|k| !g.roster.contains(k))) {
         let p = g.packs.get(a).cloned().unwrap_or_default();
         let (tf, sf) = (p.telemetry.fresh(now, p.interval), p.status.fresh(now, p.interval));
-        if (g.roster.is_empty() || g.roster.contains(a)) && !tf {
-            all_fresh = false;
-        }
         let answered = p.telemetry.received.is_some();
         let mut v = json!({ "address": a, "state": if answered { "answered" } else { "waiting" }, "answered_once": answered,
             "telemetry_fresh": tf, "telemetry_age_s": p.telemetry.age_s(now), "status_fresh": sf, "status_age_s": p.status.age_s(now),
@@ -871,12 +996,23 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["firmware"] = firmware(g, now);
     head["master"] = master(g, now);
     head["feed"] = feed(g, now);
+    // the bank's totals as this share may see them: a restricted one without the master's evidence where its address is
+    // not covered and without the feed's packs the bank check does not cover; a full reply carries the restricted form
+    // too, so narrowing it at publication gives what the app would have built (`narrow`)
+    let restricted_view = SummaryView { master: covered(g, 0), announced: false };
+    let restricted = policy.scope.restricted();
+    head["bank_summary"] = bank_summary(g, now, if restricted { restricted_view } else { SummaryView { master: true, announced: true } });
     narrow(&mut head, policy);
+    if !restricted {
+        head[RESTRICTED_SUMMARY] = bank_summary(g, now, restricted_view);
+    }
     head["recording"] = recording(g);
     head["pending_bootloader"] = pending(g);
     head["notifications"] = notify(g);
     head["link_timing"] = timing(g);
-    head["all_fresh_for_comparison"] = json!(all_fresh);
+    // from the same packs as the bank summary (a feed's announced ones too; under a restricted share its own form's)
+    head["all_fresh_for_comparison"] = head["bank_summary"]["all_fresh"].clone();
+    head["pairs"] = live_pairs(g, now);
     head["system"] = match &g.system.value {
         Some(s) => {
             let fresh = g.system.ok && g.system.received.is_some_and(|r| now.saturating_duration_since(r) <= STALE_FALLBACK);
@@ -885,6 +1021,140 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         None => Value::Null,
     };
     head
+}
+
+/// The packs a comparison counts: the polling set, then the packs seen outside it (a feed has no set).
+fn listed(g: &Generation) -> Vec<u8> {
+    g.roster.iter().copied().chain(g.packs.keys().copied().filter(|k| !g.roster.contains(k))).collect()
+}
+
+/// The master's system values while fresh (`freshness.ts` `freshSystem`).
+fn fresh_system(g: &Generation, now: Instant) -> Option<&SystemValues> {
+    g.system.value.as_ref().filter(|_| g.system.ok && g.system.received.is_some_and(|r| now.saturating_duration_since(r) <= STALE_FALLBACK))
+}
+
+/// The fresh telemetry by address, of the listed packs.
+fn fresh_packs(g: &Generation, now: Instant) -> Vec<(u8, &Telemetry)> {
+    listed(g).into_iter().filter_map(|a| g.packs.get(&a).filter(|p| p.telemetry.fresh(now, p.interval)).and_then(|p| p.telemetry.value.as_ref()).map(|t| (a, t))).collect()
+}
+
+/// The layout of this link's installation, if the link carries it.
+fn layout_of(g: &Generation) -> Option<&Layout> {
+    g.layout.as_ref().filter(|l| g.installation.as_deref() == Some(l.installation.as_str()))
+}
+
+fn finite(x: f64, digits: i32) -> Value {
+    out::f(x.is_finite().then_some(x), digits)
+}
+
+/// The bank summary of a restricted share, carried beside the full one until publication (`narrow`).
+const RESTRICTED_SUMMARY: &str = "bank_summary_restricted";
+
+/// What a bank summary may use: the master's evidence (its marker and slave count), and the packs only a feed's
+/// metadata names (no values, so the bank check does not cover them).
+#[derive(Clone, Copy)]
+struct SummaryView {
+    master: bool,
+    announced: bool,
+}
+
+/// The dashboard's bank totals (`bankTotals.ts`): from the master's fresh values or the sum of the fresh packs, which
+/// packs are fresh, old or silent, what the master's values cover (its profile), whether the fresh packs are its bank
+/// (by its exact roster, else the 3 % capacity heuristic) and the totals per group of the layout.
+fn bank_summary(g: &Generation, now: Instant, view: SummaryView) -> Value {
+    use crate::derive::bank;
+    let mut list = listed(g);
+    // a feed's metadata names every pack of the bank (`store.ts`), also one that sent no values yet
+    let announced: Vec<u8> = match (&g.feed, view.announced) {
+        (Some(f), true) => f.packs.iter().map(|p| p.address).filter(|a| !list.contains(a)).collect(),
+        _ => vec![],
+    };
+    list.extend(&announced);
+    let fresh = fresh_packs(g, now);
+    let s = fresh_system(g, now);
+    let live: Vec<&Telemetry> = fresh.iter().map(|(_, t)| *t).collect();
+    let t = bank::bank_totals(&live, list.len(), s);
+    let (mut stale, mut missing) = (vec![], vec![]);
+    for a in list.iter().filter(|a| !fresh.iter().any(|(b, _)| b == *a)) {
+        if g.packs.get(a).is_some_and(|p| p.telemetry.received.is_some()) {
+            stale.push(*a);
+        } else {
+            missing.push(*a);
+        }
+    }
+    let profile = g.master.marker.as_ref().filter(|_| view.master).and_then(|m| m.value.as_ref().ok()).map(|m| (m.slaves, m.marker));
+    let source = match t.source {
+        bank::Source::Master => json!({ "kind": "master" }),
+        bank::Source::Sum { fresh, of } => json!({ "kind": "sum", "fresh": fresh, "of": of }),
+        bank::Source::None => json!({ "kind": "none" }),
+    };
+    let coverage = match t.source {
+        bank::Source::Master => bank::master_scope(profile, &list).map_or(Value::Null, |c| json!({ "kind": c.kind, "count": c.count, "of": c.of })),
+        _ => Value::Null,
+    };
+    let expected = profile.and_then(|(slaves, _)| slaves).map(|n| usize::from(n) + 1);
+    let comparable = match s {
+        Some(s) => json!({ "covers": bank::covers_bank(&fresh, &list, s, expected), "method": if expected.is_some() { "roster" } else { "capacity_3pct" } }),
+        None => json!({ "covers": null, "method": null }),
+    };
+    let groups: Vec<Value> = match layout_of(g).filter(|l| !l.groups.is_empty()) {
+        None => vec![],
+        Some(l) => {
+            // `groups.ts` `arrange`: present packs, each in its first group; the rest in one more
+            let mut used: Vec<u8> = vec![];
+            let mut out: Vec<(String, Vec<u8>)> = vec![];
+            for (i, members) in l.groups.iter().enumerate() {
+                let packs: Vec<u8> = members.iter().copied().filter(|a| list.contains(a)).fold(vec![], |mut v, a| {
+                    if !used.contains(&a) {
+                        used.push(a);
+                        v.push(a);
+                    }
+                    v
+                });
+                if !packs.is_empty() {
+                    out.push((crate::sanitize::group_label(i + 1), packs));
+                }
+            }
+            let rest: Vec<u8> = list.iter().copied().filter(|a| !used.contains(a)).collect();
+            if !rest.is_empty() {
+                out.push(("unassigned".into(), rest));
+            }
+            out.into_iter()
+                .map(|(label, packs)| {
+                    let live: Vec<&Telemetry> = fresh.iter().filter(|(a, _)| packs.contains(a)).map(|(_, t)| *t).collect();
+                    let gt = bank::group_totals(&live);
+                    json!({ "label": label, "packs": packs, "fresh": live.len(), "soc_pct": finite(gt.soc, 1), "current_a": finite(gt.current, 2),
+                        "power_kw": finite(gt.power / 1000.0, 2), "spread_mv": gt.spread_mv.map(|x| out::f(Some(x), 0)) })
+                })
+                .collect()
+        }
+    };
+    // every pack of the comparison answered fresh (the snapshot's `all_fresh_for_comparison`)
+    let all_fresh = !list.is_empty() && stale.is_empty() && missing.is_empty();
+    json!({ "source": source, "fresh": fresh.iter().map(|(a, _)| a).collect::<Vec<_>>(), "stale": stale, "missing": missing, "announced": announced, "all_fresh": all_fresh,
+        "voltage_v": finite(t.voltage, 2), "current_a": finite(t.current, 2), "power_kw": finite((t.voltage * t.current).abs() / 1000.0, 2), "soc_pct": finite(t.soc, 1),
+        "full_ah": finite(t.full_ah, 1), "remaining_ah": finite(t.remain_ah, 1), "state": bank::bank_state(s, t.current, !fresh.is_empty()),
+        "master_coverage": coverage, "comparable": comparable, "groups": groups })
+}
+
+/// The dashboard's live pair check (`pairs.ts`): the last result of each pair of the layout whose packs still have paired
+/// answers in the window (a result whose answers left it is not shown).
+fn live_pairs(g: &Generation, now: Instant) -> Value {
+    // every figure from the answers in the window now (the stored last result only as the hysteresis), so an answer
+    // leaving the window or a pair just added shows at once
+    let means = g.pair_means(now);
+    let out: Vec<Value> = g
+        .pair_checks(now)
+        .iter()
+        .filter(|c| means.contains_key(&c.plus))
+        .map(|c| {
+            json!({ "plus": c.plus, "minus": c.minus, "samples": means.get(&c.plus).map(|m| m.2), "total_a": out::f(Some(c.total), 2), "share_pct": out::f(Some(c.share * 100.0), 1),
+                "judged": c.judged, "opposite": c.opposite, "weak": c.weak, "low_total": c.low_total,
+                "equalizing": c.equalizing.map(|(pack, soc)| json!({ "pack": pack, "soc_pct": [out::f(Some(soc[0]), 1), out::f(Some(soc[1]), 1)] })),
+                "gap_mv": c.gap.map(|x| out::mv_f(Some(x * 1000.0))), "gap_high": c.gap_high })
+        })
+        .collect();
+    json!(out)
 }
 
 /// What was observed of each address's firmware on this link (D4): the OEM version, the CAN protocol by catalog code
@@ -1280,6 +1550,242 @@ pub(crate) mod tests {
         assert_eq!(packs[1]["state"], "waiting");
         assert_eq!(s["all_fresh_for_comparison"], false, "pack 2 never answered");
         assert_eq!(s["installation_label"], "Installation 1");
+    }
+
+    /// The bank's totals over the fresh packs: partial coverage is said (fresh of listed, the silent and the old ones
+    /// named), the groups follow the layout the link carries, and the master's values qualify their coverage.
+    #[test]
+    fn the_bank_summary_sums_the_fresh_packs_and_names_the_rest() {
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![0, 1, 2, 3];
+        for (a, i, at) in [(0u8, -10.0, now), (1, -6.0, now), (2, 4.0, now - Duration::from_secs(120))] {
+            let mut p = PackState::default();
+            let mut t = telemetry(i);
+            t.address = a;
+            p.telemetry.attempt(at, Some(t));
+            g.packs.insert(a, p);
+        }
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![vec![9], vec![1, 2], vec![0]], pairs: vec![] });
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let b = &s["bank_summary"];
+        assert_eq!(b["source"], json!({ "kind": "sum", "fresh": 2, "of": 4 }));
+        assert_eq!((b["fresh"].clone(), b["stale"].clone(), b["missing"].clone()), (json!([0, 1]), json!([2]), json!([3])));
+        assert_eq!((b["current_a"].clone(), b["voltage_v"].clone(), b["soc_pct"].clone()), (json!(-16.0), json!(53.2), json!(50.0)));
+        assert_eq!(b["state"], "discharging");
+        assert_eq!(b["master_coverage"], Value::Null);
+        assert_eq!(b["comparable"], json!({ "covers": null, "method": null }));
+        // stored groups by their own number; an empty group is left out, the packs of none in one more
+        let groups = b["groups"].as_array().unwrap();
+        assert_eq!(groups.iter().map(|g| (g["label"].clone(), g["packs"].clone(), g["fresh"].clone())).collect::<Vec<_>>(),
+            vec![(json!("Group 2"), json!([1, 2]), json!(1)), (json!("Group 3"), json!([0]), json!(1)), (json!("unassigned"), json!([3]), json!(0))]);
+        assert_eq!(groups[0]["current_a"], json!(-6.0));
+        // the master's fresh values: its own totals, its coverage by profile, the comparison by its exact roster
+        g.system.attempt(now, Some(crate::mcp::size::worst_system()));
+        g.master.marker = Some(Obs::new(MarkerFacts { marker: Some("off"), slaves: Some(3), polling: None }, Ticket { link: 7, poll: None, address: 0, board_rev: 0, seq: 1 }, ObsSource::MarkerRead, now, 0));
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let b = &s["bank_summary"];
+        assert_eq!(b["source"], json!({ "kind": "master" }));
+        assert_eq!(b["master_coverage"], json!({ "kind": "whole", "count": 4, "of": 4 }));
+        assert_eq!(b["comparable"], json!({ "covers": false, "method": "roster" }));
+        // a halted master describes only itself
+        g.master.marker = Some(Obs::new(MarkerFacts { marker: Some("on"), slaves: Some(3), polling: None }, Ticket { link: 7, poll: None, address: 0, board_rev: 0, seq: 2 }, ObsSource::MarkerRead, now, 0));
+        assert_eq!(snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"]["master_coverage"], json!({ "kind": "master", "count": 1, "of": 1 }));
+        // a layout of another installation is not this link's
+        g.layout = Some(Layout { installation: "b".into(), groups: vec![vec![0, 1, 2, 3]], pairs: vec![] });
+        assert_eq!(snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"]["groups"], json!([]));
+    }
+
+    /// Every field of a pair comes from the answers in the window now: when an answer leaves it, the figures follow
+    /// without a new arrival, and a pair added to the layout gets its figures from the answers already there (review
+    /// C8).
+    #[test]
+    fn the_pair_figures_are_the_windows_now() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![] });
+        for (k, minus) in [0.0, 40.0, 40.0, 40.0].into_iter().enumerate() {
+            let ms = k as i64 * 10_000;
+            for (a, i) in [(1u8, -40.0), (2, -minus)] {
+                let mut t = telemetry(i);
+                t.address = a;
+                let at = t0 + Duration::from_millis(ms as u64);
+                g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+                g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+            }
+        }
+        // added after the answers: figures at once
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2)] });
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(30_000));
+        assert_eq!((s["pairs"][0]["samples"].clone(), s["pairs"][0]["total_a"].clone()), (json!(4), json!(-70.0)));
+        // the first answers left the window: three samples, and the figures are theirs
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(61_000));
+        assert_eq!((s["pairs"][0]["samples"].clone(), s["pairs"][0]["total_a"].clone(), s["pairs"][0]["share_pct"].clone()), (json!(3), json!(-80.0), json!(100.0)));
+    }
+
+    /// The hysteresis steps where the window changes, also without an arrival or a read: the weak note set when an
+    /// answer left the window at 60 s is kept at 71 s (72.5 % < 75 %), whether something read at 61 s or not (review C).
+    #[test]
+    fn the_pair_hysteresis_steps_at_each_expiry() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2)] });
+        for (k, minus) in [40.0, 16.0, 29.0, 29.0, 29.0].into_iter().enumerate() {
+            let ms = k as i64 * 10_000;
+            for (a, i) in [(1u8, -40.0), (2, -minus)] {
+                let mut t = telemetry(i);
+                t.address = a;
+                let at = t0 + Duration::from_millis(ms as u64);
+                g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+                g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+            }
+        }
+        let p = Policy { enabled: true, ..Policy::default() };
+        assert_eq!(snapshot(&g, &p, t0 + Duration::from_millis(40_000))["pairs"][0]["weak"], Value::Null);
+        assert_eq!(snapshot(&g, &p, t0 + Duration::from_millis(61_000))["pairs"][0]["weak"], json!(2));
+        let s = snapshot(&g, &p, t0 + Duration::from_millis(71_000));
+        assert_eq!((s["pairs"][0]["share_pct"].clone(), s["pairs"][0]["weak"].clone()), (json!(72.5), json!(2)));
+    }
+
+    #[test]
+    fn arrival_after_two_expiries() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2)] });
+        for (k, minus) in [40.0, 16.0, 29.0, 29.0, 29.0].into_iter().enumerate() {
+            let ms = k as i64 * 10_000;
+            for (a, i) in [(1u8, -40.0), (2, -minus)] {
+                let mut t = telemetry(i);
+                t.address = a;
+                let at = t0 + Duration::from_millis(ms as u64);
+                g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+                g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+            }
+        }
+        g.pair_answer(1, &telemetry(-40.0), 1_071_000, None, t0 + Duration::from_secs(71));
+        assert_eq!(g.pairs.last[0].weak, Some(2));
+    }
+
+    /// Under a restricted share the bank summary says nothing a hidden master's marker or slave count would give away:
+    /// built so by the app, and the same after narrowing a full reply at publication (review C1).
+    #[test]
+    fn a_hidden_master_leaves_no_trace_in_the_bank_summary() {
+        let now = Instant::now();
+        let restricted = Policy { enabled: true, scope: Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        let gen = |marker: Option<&'static str>, slaves: Option<u8>| {
+            let mut g = gen_with(Some("a"), Bank::Unverifiable);
+            g.roster = vec![1];
+            let mut p = PackState::default();
+            p.telemetry.attempt(now, Some(telemetry(-3.0)));
+            g.packs.insert(1, p);
+            g.system.attempt(now, Some(crate::mcp::size::worst_system()));
+            g.master.marker = Some(Obs::new(MarkerFacts { marker, slaves, polling: None }, Ticket { link: 7, poll: None, address: 0, board_rev: 0, seq: 1 }, ObsSource::MarkerRead, now, 0));
+            g
+        };
+        let (on, off) = (gen(Some("on"), Some(0)), gen(Some("off"), Some(2)));
+        let a = snapshot(&on, &restricted, now)["bank_summary"].clone();
+        let b = snapshot(&off, &restricted, now)["bank_summary"].clone();
+        assert_eq!(a["master_coverage"], Value::Null);
+        assert_eq!(a, b, "the hidden marker changes nothing");
+        // a full reply narrowed at publication gives the same
+        let mut full = snapshot(&off, &Policy { enabled: true, ..Policy::default() }, now);
+        assert_eq!(full["bank_summary"]["master_coverage"]["kind"], "whole");
+        narrow(&mut full, &restricted);
+        assert_eq!(full["bank_summary"], b);
+        assert!(full.get("bank_summary_restricted").is_none());
+        let mut unrestricted = snapshot(&off, &Policy { enabled: true, ..Policy::default() }, now);
+        narrow(&mut unrestricted, &Policy { enabled: true, ..Policy::default() });
+        assert!(unrestricted.get("bank_summary_restricted").is_some(), "kept for a publication under a narrower share");
+        published(&mut unrestricted);
+        assert!(unrestricted.get("bank_summary_restricted").is_none(), "never published");
+    }
+
+    /// A pack the feed's metadata names but which sent no values counts as missing, as on the dashboard; under a
+    /// restricted share (the bank check does not cover it) it is not part of the summary (review C9).
+    #[test]
+    fn a_feed_pack_without_values_is_missing_from_the_bank() {
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![];
+        g.source_kind = Some("mqtt");
+        let mut p = PackState::default();
+        p.telemetry.attempt(now, Some(telemetry(-3.0)));
+        g.packs.insert(0, p);
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![vec![2]], pairs: vec![] });
+        g.feed = Some(FeedLive { state: "live", packs: [0u8, 2].iter().map(|a| FeedPack { address: *a, ..Default::default() }).collect(), ..Default::default() });
+        let full = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        assert_eq!(full["all_fresh_for_comparison"], false, "the announced pack sent nothing (review D)");
+        let b = full["bank_summary"].clone();
+        assert_eq!((b["source"].clone(), b["missing"].clone(), b["announced"].clone()), (json!({ "kind": "sum", "fresh": 1, "of": 2 }), json!([2]), json!([2])));
+        assert_eq!(b["groups"][0]["packs"], json!([2]));
+        let restricted = Policy { enabled: true, scope: Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        let rs = snapshot(&g, &restricted, now);
+        assert_eq!(rs["all_fresh_for_comparison"], true);
+        let r = rs["bank_summary"].clone();
+        assert_eq!((r["source"].clone(), r["missing"].clone()), (json!({ "kind": "sum", "fresh": 1, "of": 1 }), json!([])));
+        // a full reply narrowed at publication gives the same
+        let mut narrowed = full.clone();
+        narrow(&mut narrowed, &restricted);
+        assert_eq!((narrowed["all_fresh_for_comparison"].clone(), narrowed["bank_summary"].clone()), (json!(true), r));
+    }
+
+    /// The live pair check: time-paired answers only (a delayed answer of the partner is left out), the hysteresis of the
+    /// last result carried, a pair taken out of the layout gone, and a pack gone silent leaves its pair once its answers
+    /// left the window.
+    #[test]
+    fn the_live_pairs_pair_answers_in_time_and_keep_their_hysteresis() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2, 3, 4];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2), (3, 4)] });
+        let answer = |g: &mut Generation, a: u8, i: f64, u: f64, ms: i64| {
+            let mut t = telemetry(i);
+            t.address = a;
+            t.port_voltage = u;
+            let at = t0 + Duration::from_millis(ms as u64);
+            g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+            g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+        };
+        // pair 1/2 under load with pack 2 weak; pair 3/4 even; pack 4 answers 5 s late at first (not paired)
+        for k in 0..4i64 {
+            let ms = k * 5_000;
+            answer(&mut g, 1, -40.0, 53.30, ms);
+            answer(&mut g, 2, -25.0, 53.10, ms + 500);
+            answer(&mut g, 3, -30.0, 53.20, ms + 1_000);
+            answer(&mut g, 4, -30.0, 53.21, ms + if k == 0 { 6_000 } else { 1_500 });
+        }
+        let now = t0 + Duration::from_millis(15_000 + 1_500);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let pairs = s["pairs"].as_array().unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!((pairs[0]["plus"].clone(), pairs[0]["weak"].clone(), pairs[0]["judged"].clone(), pairs[0]["samples"].clone()), (json!(1), json!(2), json!(true), json!(4)));
+        assert_eq!(pairs[0]["gap_mv"], json!(200));
+        assert_eq!(pairs[0]["gap_high"], json!(true));
+        assert_eq!(pairs[1]["samples"], json!(3), "the late answer of pack 4 paired with none");
+        // hysteresis: a share of 0.72 keeps the weak note (cleared only above 0.75), a fresh pair would not get it
+        for k in 4..16i64 {
+            let ms = k * 5_000;
+            answer(&mut g, 1, -40.0, 53.30, ms);
+            answer(&mut g, 2, -28.8, 53.25, ms + 500);
+            answer(&mut g, 3, -30.0, 53.20, ms + 1_000);
+            answer(&mut g, 4, -30.0, 53.21, ms + 1_500);
+        }
+        let now = t0 + Duration::from_millis(75_000 + 1_500);
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        assert_eq!(s["pairs"][0]["weak"], json!(2));
+        assert_eq!(s["pairs"][0]["share_pct"], json!(72.0));
+        // the layout loses pair 1/2: it is gone at once; pack 4 goes silent: its pair leaves once its answers are old
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(3, 4)] });
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(80_000));
+        assert_eq!(s["pairs"].as_array().unwrap().iter().map(|p| p["plus"].clone()).collect::<Vec<_>>(), vec![json!(3)]);
+        for k in 16..30i64 {
+            answer(&mut g, 3, -30.0, 53.20, k * 5_000 + 1_000);
+        }
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(146_000));
+        assert_eq!(s["pairs"], json!([]));
     }
 
     /// The UI's vectors: gaps of 10 s then 2 s give 7.6 s, so stale after 15.2 s.

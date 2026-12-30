@@ -25,7 +25,7 @@ fn layout_json(m: &crate::db::ReadTxn, inst: &str) -> Res<(Value, Value)> {
 pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
     let archived = opt_bool(args, "include_archived", false)?;
     let bundled = cells::bundled_ids();
-    let user = cells::user(ctx.root.as_ref());
+    let user = cells::user(ctx.root.as_ref())?;
     // the store first, closed before the recording opens
     let mut items = vec![];
     {
@@ -140,12 +140,12 @@ fn referenced(ctx: &Ctx, db: &rusqlite::Connection, owner: &str, token: &str) ->
 pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = str_arg(args, "installation")?;
     let bundled = cells::bundled_ids();
-    let user = cells::user(ctx.root.as_ref());
+    let user = cells::user(ctx.root.as_ref())?;
     let (inst, places, counts, notifications, connection, extra) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
-        let types = store::cell_types(&m.conn, &inst.id)?;
+        let types = store::cell_assignments(&m.conn, &inst.id)?;
         // a devices setting beyond its bound names no device here (`device_history` answers range_too_large for it)
         let devices = match store::devices(&m.conn, &inst.id) {
             Ok(v) => crate::stored::devices(&v),
@@ -172,9 +172,10 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
             let log = store::last_log(&m.conn, &inst.id, a)?.map(|l| {
                 json!({ "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS), "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS), "t": out::t(l.at) })
             });
-            let cell_type = types.iter().find(|t| t.0 == a).map(|t| cells::type_label(&t.1, &bundled, &user));
+            let assigned = types.iter().find(|t| t.0 == a);
+            let cell_type = assigned.map(|t| cells::type_label(&t.1, &bundled, &user));
             let device = devices.now(a).map(|n| json!({ "device": super::context::device_ref(n), "label": sanitize::device_label(n) }));
-            let place = json!({ "address": a, "boards": bs, "cell_type": cell_type, "device": device, "newest_parameter_snapshot": snap, "last_firmware_log": log });
+            let place = json!({ "address": a, "boards": bs, "cell_type": cell_type, "parallel": assigned.map(|t| t.2), "device": device, "newest_parameter_snapshot": snap, "last_firmware_log": log });
             if !budget.take(&place) {
                 return Err(Fail::new(Code::RangeTooLarge, 84));
             }

@@ -608,8 +608,13 @@ mod tests {
         c.execute("UPDATE pack SET bal_n = 6 WHERE pack = 2 AND t = ?1", [13 * MINUTE_MS]).unwrap();
         let sql = format!("SELECT {}, {} FROM pack WHERE pack = 2 ORDER BY t", crate::query::balancer::ROW_COLS, crate::query::cell_analysis::RAW_SQL);
         let mut st = db.prepare(&sql).unwrap();
-        let got: Vec<(bool, bool)> = st.query_map([], |r| Ok((crate::query::cell_analysis::raw(&crate::query::balancer::read_row(r)?), r.get(13)?))).unwrap().map(Result::unwrap).collect();
+        let got: Vec<(bool, bool)> = st.query_map([], |r| Ok((crate::query::cell_analysis::raw(&crate::query::balancer::read_row(r)?), r.get(14)?))).unwrap().map(Result::unwrap).collect();
         assert_eq!(got, vec![(false, false), (false, false), (false, false), (false, false), (true, true)]);
+        // a stored resolution decides where there is one (step 5), the contents only for rows from before
+        c.execute("UPDATE pack SET res = 1 WHERE pack = 2 AND t = ?1", [14 * MINUTE_MS]).unwrap();
+        c.execute("UPDATE pack SET res = 0 WHERE pack = 2 AND t = ?1", [11 * MINUTE_MS]).unwrap();
+        let got: Vec<(bool, bool)> = st.query_map([], |r| Ok((crate::query::cell_analysis::raw(&crate::query::balancer::read_row(r)?), r.get(14)?))).unwrap().map(Result::unwrap).collect();
+        assert_eq!(got, vec![(false, false), (true, true), (false, false), (false, false), (false, false)]);
     }
 
     #[test]
