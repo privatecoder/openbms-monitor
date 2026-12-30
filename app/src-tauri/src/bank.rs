@@ -321,10 +321,16 @@ fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical
             if read.is_some_and(|s| b.boards_read.get(&address).is_some_and(|last| last != s)) {
                 return;
             }
-            b.note(address, seen);
-            if !failed {
-                let read_last = b.boards_read.get(&address).cloned();
+            let read_last = b.boards_read.get(&address).cloned();
+            if failed && !classified_now(&b, address) {
+                // a failed read of a board nothing decided yet (or only an earlier board): that is its verdict
+                b.packs.insert(address, Seen::Failed);
                 b.classified.insert(address, read_last);
+            } else {
+                b.note(address, seen);
+                if !failed {
+                    b.classified.insert(address, read_last);
+                }
             }
             // a failed read keeps what was decided and changes nothing else, not the provenance either
             if let Some(c) = canonical.filter(|_| !failed) {
@@ -501,6 +507,9 @@ pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: String
     // the live cache follows (lock order bank, then cache): the first real String 2 keeps what was seen before it
     // unbound, another one ends the old board's observations
     state.ai_live.board_changed(gen, address, previous.is_none(), Some(board_token(s)));
+    // what was decided there was about another board (or none read): the new one needs its own decision
+    b.classified.remove(&address);
+    publish_live(state, &b, gen);
     let had_live = b.live.remove(&address).is_some();
     let reset = b.profile.as_ref()
         .filter(|p| address == 0 && p.bus == openbms_transport::Bus::CanSocketBus && !matches!(p.master, openbms_flash::maint::policy::Master::Unknown))
@@ -510,8 +519,6 @@ pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: String
     }
     drop(b);
     // A failed probe can leave the replacement unidentified. Remove the previous board's flags from the UI as well.
-    // the board states follow at once (the verdict about the old board no longer shows)
-    crate::ai_live_refresh(state, gen);
     if let Some(app) = state.app.get() {
         if had_live {
             let unknown = openbms_flash::maint::policy::PackFinding::Undecided;
@@ -553,6 +560,8 @@ pub(crate) fn forget_board(state: &AppState, gen: u64, address: u8) {
         if b.gen == gen {
             b.boards_read.remove(&address);
             b.live.remove(&address);
+            // the same serial returning later is not this decision again
+            b.classified.remove(&address);
             state.ai_live.board_changed(gen, address, false, None);
         }
     }
@@ -588,6 +597,11 @@ pub(crate) fn foreign(state: &AppState, gen: u64) -> bool {
 /// confirmed only once the UI's identity reads ended and every one of these packs is a board known here; else
 /// unconfirmed. On the CAN socket and a feed (no BMS serial visible): unverifiable, foreign only on a positive conflict
 /// (the master's battery serial differs from the one stored), never for missing evidence.
+/// The bank's decision at `address` is about the board read last there (its String 2, or none read).
+fn classified_now(b: &BankState, address: u8) -> bool {
+    b.classified.get(&address).is_some_and(|c| c.as_ref() == b.boards_read.get(&address))
+}
+
 fn verdict_of(b: &BankState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank {
     use openbms_read::live::Bank;
     match b.current(gen) {
@@ -596,7 +610,8 @@ fn verdict_of(b: &BankState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank
         // service), or a master serial of another installation / a stored one that differs
         Some(b) if b.foreign() || (!b.pack_bus && b.can_conflict) => Bank::Foreign,
         Some(b) if b.pack_bus => {
-            if b.reads_done && !packs.is_empty() && packs.iter().all(|a| matches!(b.packs.get(a), Some(Seen::Known))) {
+            // every pack known, each by a decision about the board read last there (a swap needs its own)
+            if b.reads_done && !packs.is_empty() && packs.iter().all(|a| matches!(b.packs.get(a), Some(Seen::Known)) && classified_now(b, *a)) {
                 Bank::Confirmed
             } else {
                 Bank::Unconfirmed
@@ -610,10 +625,16 @@ fn verdict_of(b: &BankState, gen: u64, packs: &[u8]) -> openbms_read::live::Bank
 /// takes the bank lock): two refreshes cannot publish out of order, and a verdict for an older set of packs is dropped.
 pub(crate) fn refresh_live(state: &AppState, gen: u64) {
     let Ok(b) = state.bank.lock() else { return };
+    publish_live(state, &b, gen);
+}
+
+/// `refresh_live` with the bank lock already held: a board change publishes its consequences before the lock is
+/// released, so no snapshot sees the old confirmation with the new board.
+fn publish_live(state: &AppState, b: &BankState, gen: u64) {
     let Some((packs, rev)) = state.ai_live.packs_of(gen) else { return };
-    let v = verdict_of(&b, gen, &packs);
+    let v = verdict_of(b, gen, &packs);
     // with the notification status as the settings show it (`notify_status`, the same rules) and the board states
-    state.ai_live.bank_publish(gen, rev, v, (unchecked_can(&b, gen), confirmed_none(&b, gen)), board_states(&b, gen));
+    state.ai_live.bank_publish(gen, rev, v, (unchecked_can(b, gen), confirmed_none(b, gen)), board_states(b, gen));
 }
 
 /// What the bank decided about each board of connection `gen`, without its serial (`openbms_read::live::BoardLive`).
@@ -622,7 +643,7 @@ fn board_states(b: &BankState, gen: u64) -> BTreeMap<u8, openbms_read::live::Boa
     b.packs
         .iter()
         // only a verdict about the board read last there: another String 2 since needs its own classification
-        .filter(|(a, _)| b.classified.get(a).is_some_and(|c| c.as_ref() == b.boards_read.get(a)))
+        .filter(|(a, _)| classified_now(b, **a))
         .map(|(a, seen)| {
             let (verdict, why) = match seen {
                 Seen::Known => ("known", None),
@@ -1360,6 +1381,57 @@ mod tests {
         let mut v = openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now());
         openbms_read::live::narrow(&mut v, &only);
         assert!(v["packs"][0]["board"].is_null());
+    }
+
+    /// A confirmed bank whose pack is swapped (another String 2 seen, nothing classified) is no longer confirmed, at once:
+    /// a restricted share sees nothing of it until the new board is classified; after a blank read the same serial
+    /// returning is not the old classification either.
+    #[test]
+    fn a_swap_ends_the_confirmation_until_the_board_is_classified() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1]);
+        board_read(&state, gen, 1, String2::Real("SYN-ONE"));
+        note(&state, gen, 1, Seen::Known);
+        reads_done(&state, gen);
+        let only = openbms_read::policy::Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Default::default() };
+        let live = |state: &AppState| openbms_read::live::snapshot(&state.ai_live.copy(), &only, std::time::Instant::now())["live"].clone();
+        assert_eq!(live(&state), "ok", "confirmed");
+        // full detection sees another board: no refresh in between, the confirmation is gone with the change
+        board_read(&state, gen, 1, String2::Real("SYN-TWO"));
+        assert_eq!(state.ai_live.copy().bank, openbms_read::live::Bank::Unconfirmed);
+        assert_eq!(live(&state), "out_of_scope");
+        note(&state, gen, 1, Seen::Known);
+        assert_eq!(live(&state), "ok", "classified again");
+        // a blank read, then the same serial again: it needs its own classification
+        board_read(&state, gen, 1, String2::Blank);
+        board_read(&state, gen, 1, String2::Real("SYN-TWO"));
+        assert_eq!(live(&state), "out_of_scope");
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        assert!(openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now())["packs"][0]["board"].is_null());
+        note(&state, gen, 1, Seen::Known);
+        assert_eq!(live(&state), "ok");
+    }
+
+    /// A first serial read that failed is a verdict about the board there (`failed`); a failed repeat keeps the decision
+    /// about the same board.
+    #[test]
+    fn a_first_failed_read_is_named_and_a_failed_repeat_keeps_the_decision() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1, 2]);
+        note(&state, gen, 1, Seen::Failed);
+        board_read(&state, gen, 2, String2::Real("SYN-TWO"));
+        note(&state, gen, 2, Seen::Known);
+        note(&state, gen, 2, Seen::Failed);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now());
+        let board = |a: u64| v["packs"].as_array().unwrap().iter().find(|p| p["address"] == a).unwrap()["board"]["verdict"].clone();
+        assert_eq!((board(1), board(2)), (serde_json::json!("failed"), serde_json::json!("known")));
     }
 
     /// Each answering pack's board in the live state: the bank's verdict and why, and the String 2 state, no serial.
