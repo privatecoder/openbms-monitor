@@ -713,6 +713,44 @@ pub(crate) mod firmware_state {
         assert_eq!(p["parameter_read"]["t"], crate::mcp::out::t(read_at));
     }
 
+    /// A file from before step 16 (no image boundary): an EXT read at 10, then a successful OEM flash logged at 20. The
+    /// log is the boundary: the read no longer makes the summary, before and after an OEM-only observation.
+    #[test]
+    fn an_upgraded_history_takes_a_later_flash_log_as_the_boundary() {
+        let (dir, m) = fixture("fw-upgraded");
+        let patch = json!({ "source": "live", "role": "pack", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 } });
+        m.execute_batch("DELETE FROM firmware_seen; DELETE FROM patch_proof; DELETE FROM logs; DELETE FROM param_snapshots WHERE address <> 0;").unwrap();
+        m.execute("UPDATE param_snapshots SET at = 10 + id, patch = ?1 WHERE address = 0", [patch.to_string()]).unwrap();
+        m.execute("INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', 0, 1000, 'flash', 'ok', 'x.log', '16.06.13')", []).unwrap();
+        let check = |dir: &std::path::Path| {
+            let p = run(dir)["places"][0].clone();
+            assert_ne!(p["summary"]["basis"], "parameter_read", "{p}");
+            assert_eq!(p["parameter_read"]["before_image_change"], true);
+            assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "parameter_read_before_flash"));
+        };
+        check(&dir);
+        // a scan after the upgrade fills only the OEM half, without a boundary
+        m.execute("INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at, oem_seq, oem_source) VALUES ('inst-a', 0, 1, 16, 6, 2000, 1, 'scan')", []).unwrap();
+        check(&dir);
+    }
+
+    /// The proof a flash or recovery writes has the boundary's own time (`replace_image_evidence`): it counts.
+    #[test]
+    fn the_proof_written_with_the_boundary_counts() {
+        let (dir, m) = fixture("fw-proof-boundary");
+        m.execute_batch(
+            "DELETE FROM logs; UPDATE param_snapshots SET patch = NULL;
+             UPDATE firmware_seen SET oem_major = NULL, oem_minor = NULL, oem_at = NULL, can_code = NULL, can_at = NULL, ext_state = NULL, ext_format = NULL, image_at = 5000000 WHERE address = 0;
+             UPDATE patch_proof SET at = 5000000 WHERE address = 0;",
+        )
+        .unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].as_str(), p["proof"]["before_image_change"].as_bool()), (Some("proof"), Some("EMU1101-EXT Full 1.6.8"), Some(false)));
+        m.execute("UPDATE patch_proof SET at = 4999999 WHERE address = 0", []).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["proof"]["before_image_change"].as_bool()), (Some("none"), Some(true)));
+    }
+
     /// The same identity with only another reported revision is listed alike live, stored and in the master read (the
     /// flash crate's tuple), and the revision is reported apart.
     #[test]

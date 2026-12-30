@@ -396,6 +396,23 @@ mod tests {
         assert_eq!(r.unwrap_err().code, Code::Cancelled);
     }
 
+    /// A live answer built under the full scope is narrowed at publication: under a restricted policy then, no address
+    /// outside the bank verdict (or whose board just changed) is published.
+    #[tokio::test]
+    async fn a_live_answer_is_narrowed_at_publication() {
+        fn full_scope_body(_: &Ctx, _: &Value) -> Res<Out> {
+            Ok(Out {
+                value: serde_json::json!({ "live": "ok", "installation": "a", "bank": "confirmed",
+                    "firmware": [{ "address": 0, "covered": false, "ext": { "build_ref": "unlisted-1" } }, { "address": 1, "covered": true, "ext": { "build_ref": "unlisted-2" } }] }),
+                insts: vec!["a".into()],
+                live: true,
+            })
+        }
+        let e = env("run-live-narrow", &Policy { scope: Scope::Only { installations: ["a".to_string()].into() }, ..on() });
+        let v = call(&Gate::default(), &e, tool(full_scope_body), Value::Null, CancelFlag::default()).await.unwrap();
+        assert_eq!(v["firmware"], serde_json::json!([{ "address": 1, "covered": true, "ext": { "build_ref": "unlisted-1" } }]));
+    }
+
     fn worst_env(name: &str, p: &Policy) -> Env {
         let dir = crate::mcp::tools::tests::firmware_state::worst(name, &p.to_json());
         Env { root: DataRoot::at(&dir), live: None }

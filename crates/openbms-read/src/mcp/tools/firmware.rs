@@ -132,9 +132,14 @@ pub fn firmware_state(ctx: &Ctx, args: &Value) -> Res<Out> {
             Some(s) => store::snapshot_patch(&m.conn, &inst.id, s.id)?.map(|r| (r, s.at)),
             None => None,
         };
-        // a flash or recovery of the board began after the read (or the proof): it no longer tells what runs
-        let image_at = obs.and_then(|s| s.image_at);
+        let log = store::last_log(&m.conn, &inst.id, a)?;
+        // the last time the board's image may have changed: the recorded boundary (a flash or recovery of it began or
+        // ended), and for history from before that boundary existed the newest flash or recovery log of the place, of
+        // any result (an erase may have run); a read before it no longer tells what runs
+        let image_at = obs.and_then(|s| s.image_at).max(log.as_ref().map(|l| l.at));
         let after_image = |t: i64| image_at.is_none_or(|i| t > i);
+        // the proof a flash or recovery writes carries the boundary's own time: inclusive, as the writers count
+        let proof_after_image = |t: i64| image_at.is_none_or(|i| t >= i);
         let read_now = read_under.as_ref().filter(|(_, at)| after_image(*at));
         let stop = stops.iter().find(|h| h.address == a);
         let stop_current = match stop {
@@ -146,11 +151,10 @@ pub fn firmware_state(ctx: &Ctx, args: &Value) -> Res<Out> {
             Some(s) => store::board_of(&m.conn, &inst.id, Some(s), current)?,
             None => "unclear",
         };
-        let log = store::last_log(&m.conn, &inst.id, a)?;
 
         let obs_ext = obs.and_then(|s| s.ext_state.map(|st| (st, s)));
         let obs_release = obs.map(|s| ext_of(s, &mut BuildRefs::default())).and_then(|v| v["release"].as_str().map(String::from));
-        let proof_here = proof.filter(|p| proof_board == "current" && after_image(p.at));
+        let proof_here = proof.filter(|p| proof_board == "current" && proof_after_image(p.at));
         // `profile.rs` precedence: what the board itself showed (a negative overrides a stored proof), then the patch a
         // read was taken under, then the proof, each only from after the last change of the image; a log never
         let (release, basis, t) = match (obs_ext, read_now, proof_here) {
@@ -200,7 +204,7 @@ pub fn firmware_state(ctx: &Ctx, args: &Value) -> Res<Out> {
                 "image_flags": r.image_flags, "read_caps": r.read_caps, "t": out::t(*at), "before_image_change": !after_image(*at) })),
             "image_changed_t": out::t_opt(image_at),
             "parameter_read_board": snap.map(|_| snap_board),
-            "proof": proof.map(|p| json!({ "release": p.release, "source": p.source, "t": out::t(p.at), "board": proof_board })),
+            "proof": proof.map(|p| json!({ "release": p.release, "source": p.source, "t": out::t(p.at), "board": proof_board, "before_image_change": !proof_after_image(p.at) })),
             "hard_stop_seen": stop.filter(|_| stop_current).map(|h| json!({ "t": out::t(h.at) })),
             "bootloader_pending": pend.map(|p| json!({ "release": p.release, "since_t": out::t(p.since), "board": pend_board })),
             "flash_logs": log.as_ref().map(|l| json!({ "last_release": catalog::release(l.release.as_deref()), "last_result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS), "t": out::t(l.at) })),

@@ -104,7 +104,7 @@ pub fn worst_generation(now: Instant) -> Generation {
         let mut id = [0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x63, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0x00, 0x7F];
         id[10] = a;
         let info = openbms_proto::ExtInfo::parse(&id).unwrap();
-        let mut m = PackMeta { board: BoardRev { rev: 7, bound: Some(7), changed: false }, ..Default::default() };
+        let mut m = PackMeta { board: BoardRev { rev: 7, bound: Some(7), changed: false, token: None }, ..Default::default() };
         m.firmware = Firmware {
             oem: Some(Obs::new((255, 99), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
             can: Some(Obs::new(Some(1), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
