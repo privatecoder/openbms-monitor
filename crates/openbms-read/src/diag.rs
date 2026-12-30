@@ -281,7 +281,7 @@ pub fn blank(v: &mut Value, section: Section) {
 fn values(d: &Diag, g: &Generation, address: u8, at_ms: i64, now: Instant) -> Value {
     match d {
         Diag::FullDetection(f) => full_detection(f),
-        Diag::SocSnapshot(s) => snapshot(s),
+        Diag::SocSnapshot(s) => snapshot(s, at_ms, crate::live::wall_ms()),
         Diag::CclStep(c) => json!({ "down_a": c.down, "up_a": c.up, "min_a": c.min, "max_a": c.max }),
         Diag::Access(a) => access(a),
         Diag::Memory(m) => json!({ "params": m.params, "params_compare": m.params_compare, "soc": m.soc, "soc_compare": m.soc_compare, "lock": m.lock, "cache_flags": m.cache }),
@@ -311,7 +311,7 @@ fn full_detection(f: &FullDetection) -> Value {
 
 /// The snapshot field for field with units; the native validity gate is decidable only from a low byte ≥ 30 (below,
 /// the 16-bit counter may have wrapped: `indeterminate`); the EXT tail is the last evaluation (it can lag a setting).
-fn snapshot(s: &Snapshot) -> Value {
+fn snapshot(s: &Snapshot, at_ms: i64, now_ms: i64) -> Value {
     use openbms_proto::soc_snapshot::{Blocker, Candidate, EvaluatedMode, NATIVE_VALIDITY};
     let n = &s.snapshot;
     let ext = n.ext.map(|e| {
@@ -349,7 +349,22 @@ fn snapshot(s: &Snapshot) -> Value {
         "native_low_current_passes": n.native_low, "native_low_current_gate": n.native_low > 30,
         "ext": ext, "ext_unexpected": n.ext_unexpected,
         "detail": s.detail.as_ref().map(|d| json!({ "setting": d.policy.as_ref().map(policy), "limits": d.limits.as_ref().map(limits), "t_ms": d.at_ms })),
+        "statements": statements(s, at_ms, now_ms),
     })
+}
+
+/// Why the pack is (not yet) taken as full, as the pack view says it (`fullDetectLive.ts` `whyNotFull`): the setting and
+/// cell count only from a detail of at most five minutes; an outdated snapshot (over 30 s) makes no statement about the
+/// values now. Keys of the UI's texts (`fdl.why.*`).
+fn statements(s: &Snapshot, at_ms: i64, now_ms: i64) -> Vec<&'static str> {
+    use crate::derive::full_detect as fd;
+    let detail = s.detail.as_ref().filter(|d| now_ms - d.at_ms <= fd::DETAIL_STALE_MS);
+    let old = now_ms - at_ms > fd::SNAPSHOT_STALE_MS;
+    fd::why_not_full(&s.snapshot, detail.and_then(|d| d.policy.as_ref()), detail.and_then(|d| d.limits.map(|l| u32::from(l.cells))))
+        .into_iter()
+        .map(|w| w.0)
+        .filter(|k| !old || !fd::NOW_KEYS.contains(k))
+        .collect()
 }
 
 fn mode_word(m: openbms_proto::soc_snapshot::EvaluatedMode) -> Value {
@@ -626,6 +641,29 @@ mod tests {
         let v = soc_store(&store("primary", ["valid", "valid"], false, true), &g, 1, now);
         assert_eq!(v["vs_telemetry"]["remaining_ah_delta"], 0.0);
         assert!(v["vs_telemetry"]["telemetry_t_ms"].is_i64());
+    }
+
+    /// The snapshot says why the pack is (not yet) full (`whyNotFull`): with the setting and cell count of a fresh
+    /// detail; an outdated snapshot makes no statement about the values now, an old detail is not used.
+    #[test]
+    fn the_snapshot_names_why_the_pack_is_not_full() {
+        use openbms_proto::full_detect::{Effective, Limits, Mode, Policy, Setting};
+        let snap = openbms_proto::SocSnapshot {
+            status: 0x80, native_flags: 0, event6_raw: 0, event1: 0, event2: 0, soc_tenths: 985, current_ca: 350, pack_cv: 5600, cell_max_mv: 3500, cell_min_mv: 3480,
+            native_target_cv: 5680, soc_rounded: 99, native_validity: 40, native_low: 0, native_high: 0,
+            ext: Some(openbms_proto::soc_snapshot::ExtState { high: 100, low: 3, extra_wait: 0, candidate: 0, blocker: 5, mode: 2 }), ext_unexpected: false,
+        };
+        let policy = Policy { setting: Setting { mode: Mode::Active, threshold_mv: 3550, spread_mv: 30 }, effective: Effective::Active };
+        let limits = Limits { cells: 16, p80: 99, p2_mv: 3600, p3_mv: 3400, p4_mv: 3650, p14_cv: 5840 };
+        let now = crate::live::wall_ms();
+        let with = |at: i64, detail_at: Option<i64>| {
+            let s = Snapshot { snapshot: snap, detail: detail_at.map(|d| Detail { policy: Some(policy), limits: Some(limits), at_ms: d }) };
+            snapshot(&s, at, now)["statements"].clone()
+        };
+        assert_eq!(with(now - 1_000, Some(now - 2_000)), json!(["fdl.why.voltageHold", "fdl.why.voltageLow"]), "below 16 × 3.55 V");
+        assert_eq!(with(now - 40_000, Some(now - 41_000)), json!(["fdl.why.voltageHold"]), "an outdated snapshot says nothing about now");
+        assert_eq!(with(now - 1_000, Some(now - 400_000)), json!(["fdl.why.voltageHold"]), "an old detail is not used");
+        assert_eq!(with(now - 1_000, None), json!(["fdl.why.voltageHold"]));
     }
 
     /// Only the connection's channel is listed; the reasons keep the serde names the app emits.

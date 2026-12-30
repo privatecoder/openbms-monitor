@@ -335,6 +335,64 @@ fn cell_cases() -> Value {
     json!({ "synthetic": synthetic, "cases": cases })
 }
 
+/// `fullDetectLive.ts` `whyNotFull` over Light and Full snapshots: every evaluated mode, waiting, candidate and blocker
+/// code (unknown ones included), limiter and recharge bits, SOC at the gates, currents around the latch, settings that
+/// lag, are OEM, Monitor or Active, with and without the cell count.
+fn why_cases() -> Value {
+    use openbms_proto::full_detect::{Effective, Mode, Policy, Setting};
+    use openbms_proto::soc_snapshot::ExtState;
+    let base = openbms_proto::SocSnapshot {
+        status: 0, native_flags: 0, event6_raw: 0, event1: 0, event2: 0, soc_tenths: 950, current_ca: 120, pack_cv: 5600, cell_max_mv: 3500, cell_min_mv: 3480,
+        native_target_cv: 5680, soc_rounded: 95, native_validity: 40, native_low: 0, native_high: 0, ext: None, ext_unexpected: false,
+    };
+    let policies = [
+        None,
+        Some(Policy { setting: Setting { mode: Mode::Active, threshold_mv: 3550, spread_mv: 30 }, effective: Effective::Active }),
+        Some(Policy { setting: Setting { mode: Mode::Monitor, threshold_mv: 3505, spread_mv: 0 }, effective: Effective::Monitor }),
+        Some(Policy { setting: Setting::OEM, effective: Effective::Oem }),
+        Some(Policy { setting: Setting { mode: Mode::Active, threshold_mv: 3550, spread_mv: 30 }, effective: Effective::Suspended }),
+        Some(Policy { setting: Setting { mode: Mode::Monitor, threshold_mv: 3505, spread_mv: 0 }, effective: Effective::Oem }),
+    ];
+    let mut snaps = vec![];
+    for (event6, flags, soc) in [(0u8, 0u8, 950u16), (0x80, 0, 995), (0x02, 0x02, 1000), (0x82, 0, 1000), (0, 0x02, 990)] {
+        snaps.push(openbms_proto::SocSnapshot { event6_raw: event6, native_flags: flags, soc_tenths: soc, ..base });
+    }
+    let mut out = vec![];
+    for s in &snaps {
+        for cells in [None, Some(16u32)] {
+            out.push((*s, None, cells));
+        }
+    }
+    for mode in 0u8..=4 {
+        for blocker in 0u8..=8 {
+            for (extra_wait, candidate) in [(0u8, 0u8), (1, 1), (2, 2), (0, 3)] {
+                // the values now matter for the voltage (5) and the current (6) blockers only
+                let values: &[(u8, i16, u16)] = match blocker {
+                    5 => &[(0, 120, 5600), (0, 120, 5700)],
+                    6 => &[(0, 120, 5600), (0x80, 290, 5600), (0x80, 270, 5600), (0, 310, 5600)],
+                    _ => &[(0, 120, 5600)],
+                };
+                // every setting where the mode is decided, else the first two
+                let ps: &[Option<Policy>] = if blocker == 0 || blocker == 2 || blocker == 5 { &policies } else { &policies[..2] };
+                for (status, current, pack) in values {
+                    let ext = ExtState { high: 1200, low: 7, extra_wait, candidate, blocker, mode };
+                    let s = openbms_proto::SocSnapshot { status: *status, current_ca: *current, pack_cv: *pack, soc_tenths: if blocker == 7 { 1000 } else { 985 }, ext: Some(ext), ..base };
+                    for p in ps {
+                        out.push((s, *p, if blocker == 5 { Some(16) } else { None }));
+                    }
+                }
+            }
+        }
+    }
+    json!(out
+        .iter()
+        .map(|(s, p, cells)| {
+            let res: Vec<Value> = crate::derive::full_detect::why_not_full(s, p.as_ref(), *cells).into_iter().map(|(k, params)| json!({ "key": k, "params": params })).collect();
+            json!({ "snapshot": s, "policy": p, "cells": cells, "out": res })
+        })
+        .collect::<Vec<_>>())
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let resolutions: Vec<Value> = [3.0f64, -3.0, 0.5, 10.0, -123.4, 400.0].iter().map(|i| json!([i, crate::stored::resolution_mohm(*i)])).collect();
@@ -353,6 +411,7 @@ fn the_mcp_vectors_are_current() {
         "bank": bank_cases(),
         "pairs": pair_cases(),
         "cells": cell_cases(),
+        "why_not_full": why_cases(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");

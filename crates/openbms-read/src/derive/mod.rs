@@ -4,6 +4,7 @@
 
 pub mod bank;
 pub mod cells;
+pub mod full_detect;
 pub mod pairs;
 #[cfg(test)]
 mod vectors;

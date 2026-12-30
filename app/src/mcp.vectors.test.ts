@@ -7,7 +7,8 @@ import { socView } from "./remoteDiag";
 import { resolutionMilliohm } from "./diag/calc";
 import { parseDiag } from "./diag/store";
 import { assignedNow, parseDevices } from "./devices";
-import type { SystemValues, Telemetry } from "./api";
+import type { FdPolicy, SocSnapshot, SystemValues, Telemetry } from "./api";
+import { whyNotFull } from "./fullDetectLive";
 import { bankState, bankTotals, coversBank, groupTotals, masterScope } from "./bankTotals";
 import { checkPairs, pairedMeans, validPairs, type PackSample, type Pair, type PairCheck } from "./pairs";
 import { PAIR_WINDOW_MS } from "./livePairs";
@@ -139,6 +140,15 @@ describe("the MCP server's mirrors match the UI's rules", () => {
         got.forEach(([i, k, l], x) => expect([i, k, close(l as number, limits[x][2])], `${c.cell} ${i}`).toEqual([limits[x][0], limits[x][1], true]));
       }
       for (const [n, values, findings] of c.findings) expect([...paramFindings(cell, n, values)], `${c.cell} ${n}`).toEqual(findings);
+    }
+  });
+
+  it("says why a pack is not full like whyNotFull", () => {
+    const F = (VECTORS as unknown as { why_not_full: { snapshot: SocSnapshot; policy: FdPolicy | null; cells: number | null; out: { key: string; params: Record<string, unknown> | null }[] }[] }).why_not_full;
+    expect(F.length).toBeGreaterThan(200);
+    for (const c of F) {
+      const got = whyNotFull(c.snapshot, c.policy, c.cells).map((w) => ({ key: w.key, params: w.params ?? null }));
+      expect(got, JSON.stringify(c)).toEqual(c.out);
     }
   });
 });
