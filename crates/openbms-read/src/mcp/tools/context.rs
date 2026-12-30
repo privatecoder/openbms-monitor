@@ -484,4 +484,18 @@ mod tests {
         assert_eq!(v["places"][0]["outcome"]["recheck"]["changed_parameters"].as_array().unwrap().len(), 87);
         crate::mcp::size::assert_fits("post_flash_check", &v);
     }
+
+    /// The overview gives the notification settings as numbers only, read like the app (≤ 4 KiB, else none).
+    #[test]
+    fn the_overview_gives_the_notification_settings_as_numbers() {
+        let (dir, m) = fixture("ctx-notify");
+        let o = |dir: &std::path::Path| super::super::inst::installation_overview(&ctx(dir), &json!({ "installation": "inst-a" })).unwrap().value["notifications"].clone();
+        assert_eq!(o(&dir), json!({ "stored": true, "enabled": false, "spread_mv": 50, "lost_minutes": 5, "help_id": "topic.notifications" }), "a stored text without the switch is off");
+        m.execute("UPDATE notifications SET data = '{\"enabled\":true,\"spread_mv\":30,\"lost_minutes\":2,\"note\":\"Private note\"}' WHERE installation = 'inst-a'", []).unwrap();
+        assert_eq!((o(&dir)["enabled"].as_bool(), o(&dir)["spread_mv"].as_u64(), o(&dir)["lost_minutes"].as_u64()), (Some(true), Some(30), Some(2)));
+        m.execute("UPDATE notifications SET data = '{\"enabled\":true,\"x\":\"' || replace(hex(zeroblob(4096)), '00', 'x') || '\"}' WHERE installation = 'inst-a'", []).unwrap();
+        assert!(o(&dir).is_null(), "beyond its bound: not read");
+        m.execute("DELETE FROM notifications", []).unwrap();
+        assert_eq!((o(&dir)["stored"].as_bool(), o(&dir)["enabled"].as_bool()), (Some(false), Some(false)));
+    }
 }

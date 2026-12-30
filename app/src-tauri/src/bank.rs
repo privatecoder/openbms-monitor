@@ -604,6 +604,8 @@ pub(crate) fn refresh_live(state: &AppState, gen: u64) {
     let Some((packs, rev)) = state.ai_live.packs_of(gen) else { return };
     let v = verdict_of(&b, gen, &packs);
     state.ai_live.set_bank(gen, rev, v);
+    // the notification status as the settings show it (`notify_status`), from the same rules
+    state.ai_live.notify_bank(gen, rev, unchecked_can(&b, gen), confirmed_none(&b, gen));
 }
 
 /// The CAN socket's master battery serial differs from the one stored for the installation (a positive conflict).
@@ -655,12 +657,20 @@ pub(crate) fn can_master_unread(state: &AppState, gen: u64) -> bool {
 
 /// Connection `gen` is on the CAN socket and its master has not matched (yet): notifications are off for it.
 pub(crate) fn can_unchecked(state: &AppState, gen: u64) -> bool {
-    state.bank.lock().is_ok_and(|b| b.current(gen).is_some_and(|b| !b.pack_bus && b.can_master != Some(true)))
+    state.bank.lock().is_ok_and(|b| unchecked_can(&b, gen))
+}
+
+fn unchecked_can(b: &BankState, gen: u64) -> bool {
+    b.current(gen).is_some_and(|b| !b.pack_bus && b.can_master != Some(true))
 }
 
 /// Connection `gen` is on RS485-1/2 and no pack is confirmed for notifications (yet).
 pub(crate) fn none_confirmed(state: &AppState, gen: u64) -> bool {
-    state.bank.lock().is_ok_and(|b| b.current(gen).is_some_and(|b| b.pack_bus && (b.foreign() || !b.packs.values().any(|s| matches!(s, Seen::Known)))))
+    state.bank.lock().is_ok_and(|b| confirmed_none(&b, gen))
+}
+
+fn confirmed_none(b: &BankState, gen: u64) -> bool {
+    b.current(gen).is_some_and(|b| b.pack_bus && (b.foreign() || !b.packs.values().any(|s| matches!(s, Seen::Known))))
 }
 
 /// Apply the verdict of `link`'s connection: the recorder waits unless it may record; the first `Record` links the
@@ -1284,6 +1294,30 @@ mod tests {
         assert!(!can_unchecked(&state, gen) && !can_master_unread(&state, gen));
         can_master_read(&state, gen, false);
         assert!(notify_check(&state, gen, 0) == Check::Waiting && !can_master_unread(&state, gen), "answered: not asked again");
+    }
+
+    /// The live notification status follows the same rules as `notify_status` (`can_unchecked`, `none_confirmed`).
+    #[test]
+    fn the_live_notification_status_is_the_settings_one() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        let live = |state: &AppState| state.ai_live.copy().notify;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1, 2]);
+        note(&state, gen, 1, held(Why::New, NONE));
+        crate::ai_live_refresh(&state, gen);
+        assert_eq!((live(&state).can_unchecked, live(&state).none_confirmed), (can_unchecked(&state, gen), none_confirmed(&state, gen)));
+        assert!(live(&state).none_confirmed);
+        note(&state, gen, 2, Seen::Known);
+        crate::ai_live_refresh(&state, gen);
+        assert_eq!((live(&state).can_unchecked, live(&state).none_confirmed), (false, false));
+        begin(&state, gen, false, None);
+        crate::ai_live_refresh(&state, gen);
+        assert_eq!((live(&state).can_unchecked, live(&state).none_confirmed), (true, false));
+        can_master_read(&state, gen, true);
+        assert_eq!(live(&state).can_unchecked, can_unchecked(&state, gen));
+        assert!(!live(&state).can_unchecked);
     }
 
     /// The live verdict for the MCP server: confirmed only after the identity reads of the whole polling set, foreign at

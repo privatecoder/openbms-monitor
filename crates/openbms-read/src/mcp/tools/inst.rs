@@ -141,7 +141,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = str_arg(args, "installation")?;
     let bundled = cells::bundled_ids();
     let user = cells::user(ctx.root.as_ref());
-    let (inst, places, counts) = {
+    let (inst, places, counts, notifications) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
@@ -175,7 +175,15 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
             places.push(place);
             m.deadline.check()?;
         }
-        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }))
+        // the switch and thresholds as the app reads them; null when the stored text is beyond its bound
+        let notifications = match store::notifications_text(&m.conn, &inst.id)? {
+            Ok(t) => {
+                let n = crate::stored::notifications(t.as_deref());
+                json!({ "stored": t.is_some(), "enabled": n.enabled, "spread_mv": n.spread_mv, "lost_minutes": n.lost_minutes, "help_id": "topic.notifications" })
+            }
+            Err(()) => Value::Null,
+        };
+        (inst, places, json!({ "parameter_snapshots": c.snapshots, "firmware_logs": c.logs, "archive_records": c.records }), notifications)
     };
     let recording = match ctx.history() {
         Ok(h) => recording(&h, &inst.id)?,
@@ -183,7 +191,7 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         Err(f) => return Err(f),
     };
     Ok(Out {
-        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording, "snapshots": "independent" }),
+        value: json!({ "id": inst.id, "label": sanitize::installation_label(inst.n), "archived": inst.archived, "places": places, "counts": counts, "recording": recording, "notifications": notifications, "snapshots": "independent" }),
         insts: vec![inst.id], live: false
     })
 }

@@ -15,6 +15,9 @@ pub(crate) fn begin(state: &AppState, gen: u64, installation: Option<&str>) {
     let (name, settings) = installation
         .and_then(|id| maint::with_store(state, |s| Ok((s.installation(id)?.name, Settings::parse(s.notifications(id)?.as_deref())))).ok())
         .unwrap_or_default();
+    if let Some(i) = installation {
+        state.ai_live.notify_enabled(Some(gen), i, settings.enabled);
+    }
     if let Ok(mut n) = state.notify.lock() {
         n.begin(gen, installation.map(Into::into), name, settings);
     }
@@ -28,8 +31,10 @@ pub(crate) fn end(state: &AppState, lost: bool) {
 }
 
 pub(crate) fn settings_changed(state: &AppState, installation: &str, text: Option<&str>) {
+    let settings = Settings::parse(text);
+    state.ai_live.notify_enabled(None, installation, settings.enabled);
     if let Ok(mut n) = state.notify.lock() {
-        n.set_settings(installation, Settings::parse(text));
+        n.set_settings(installation, settings);
     }
 }
 

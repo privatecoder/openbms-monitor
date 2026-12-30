@@ -238,10 +238,53 @@ impl DeviceHistory {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// notifications (`notify.rs` `Settings::parse`)
+
+/// An installation's notification settings as the app reads them: none or an unreadable one is off with the defaults;
+/// the thresholds clamped like the app's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notifications {
+    pub enabled: bool,
+    pub spread_mv: u32,
+    pub lost_minutes: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default)]
+struct RawNotifications {
+    enabled: bool,
+    spread_mv: u32,
+    lost_minutes: u32,
+}
+
+impl Default for RawNotifications {
+    fn default() -> Self {
+        Self { enabled: false, spread_mv: 50, lost_minutes: 5 }
+    }
+}
+
+pub fn notifications(text: Option<&str>) -> Notifications {
+    let s: RawNotifications = text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+    Notifications { enabled: s.enabled, spread_mv: s.spread_mv.clamp(10, 1000), lost_minutes: s.lost_minutes.clamp(1, 24 * 60) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn notification_settings_are_read_like_the_apps() {
+        let n = |t: &str| notifications(Some(t));
+        assert_eq!(n(r#"{"enabled":true,"spread_mv":40,"lost_minutes":3,"text":"Private notification text"}"#), Notifications { enabled: true, spread_mv: 40, lost_minutes: 3 });
+        assert_eq!(n(r#"{"enabled":true,"spread_mv":1,"lost_minutes":99999}"#), Notifications { enabled: true, spread_mv: 10, lost_minutes: 1440 }, "clamped");
+        assert_eq!(n(r#"{"enabled":true}"#), Notifications { enabled: true, spread_mv: 50, lost_minutes: 5 }, "defaults per field");
+        for off in [r#"{"enabled":"yes"}"#, "{", "[]"] {
+            assert_eq!(n(off), Notifications { enabled: false, spread_mv: 50, lost_minutes: 5 }, "{off}");
+        }
+        assert_eq!(notifications(None), Notifications { enabled: false, spread_mv: 50, lost_minutes: 5 });
+    }
 
     #[test]
     fn the_diagnosis_is_read_like_parse_diag_and_keeps_only_numbers() {

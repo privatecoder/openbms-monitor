@@ -217,6 +217,28 @@ pub struct Generation {
     /// the open bootloader records of this link's installation as the store last gave them (installation, records);
     /// shown only for that installation
     pub pending: Option<(String, Vec<PendingLive>)>,
+    /// whether notifications can fire for this link (`NotifyLive`)
+    pub notify: NotifyLive,
+}
+
+/// What `notify_status` tells the settings, for this link: the installation's switch as the connection uses it (None:
+/// not given yet), and why its answers cannot notify (the CAN socket's master not matched, on RS485-1/2 no pack
+/// confirmed yet), from the same bank rules.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NotifyLive {
+    pub enabled: Option<bool>,
+    pub can_unchecked: bool,
+    pub none_confirmed: bool,
+}
+
+/// Whether notifications fire for this link now; null without an installation.
+fn notify(g: &Generation) -> Value {
+    if g.installation.is_none() {
+        return Value::Null;
+    }
+    let n = &g.notify;
+    json!({ "enabled": n.enabled, "can_unchecked": n.can_unchecked, "none_confirmed": n.none_confirmed,
+        "eligible": n.enabled == Some(true) && !n.can_unchecked && !n.none_confirmed, "help_id": "topic.notifications" })
 }
 
 /// A pack of this link's installation that may hang in its bootloader: a record an installation-bound flash wrote
@@ -321,7 +343,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default() }
     }
 }
 
@@ -755,6 +777,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     narrow(&mut head, policy);
     head["recording"] = recording(g);
     head["pending_bootloader"] = pending(g);
+    head["notifications"] = notify(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
     head["system"] = match &g.system.value {
         Some(s) => {

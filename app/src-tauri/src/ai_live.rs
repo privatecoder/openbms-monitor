@@ -679,6 +679,25 @@ impl Cache {
         }
     }
 
+    /// The bank's side of the notification status of link `link` (the verdict's polling set `rev`, as `set_bank`).
+    pub fn notify_bank(&self, link: u64, rev: u64, can_unchecked: bool, none_confirmed: bool) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link && g.rev == rev {
+                g.notify.can_unchecked = can_unchecked;
+                g.notify.none_confirmed = none_confirmed;
+            }
+        }
+    }
+
+    /// The notification switch the connection of `installation` uses now (at its begin and on every change).
+    pub fn notify_enabled(&self, link: Option<u64>, installation: &str, enabled: bool) {
+        if let Ok(mut g) = self.gen.write() {
+            if link.is_none_or(|l| l == g.link) && g.installation.as_deref() == Some(installation) {
+                g.notify.enabled = Some(enabled);
+            }
+        }
+    }
+
     /// The link and its installation now, for a producer that reads the store for it.
     pub fn link_installation(&self) -> (u64, Option<String>) {
         self.gen.read().map(|g| (g.link, g.installation.clone())).unwrap_or_default()
@@ -1796,6 +1815,33 @@ mod tests {
 
     /// Under a restricted scope only addresses the bank verdict covers are shown, and none whose board changed until a
     /// serial read binds the new one; the same rule applies to a received snapshot narrowed before publication.
+    /// Notifications are eligible only with the switch on and the bank's checks passed, for this link alone; a link
+    /// without an installation says nothing.
+    #[test]
+    fn the_notification_status_is_the_links_own() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let (_, rev) = c.packs_of(1).unwrap();
+        c.set_bank(1, rev, Bank::Confirmed);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let n = |c: &Cache| openbms_read::live::snapshot(&c.copy(), &all, Instant::now())["notifications"].clone();
+        assert_eq!((n(&c)["enabled"].clone(), n(&c)["eligible"].as_bool()), (serde_json::Value::Null, Some(false)), "not given yet");
+        c.notify_enabled(Some(1), "a", true);
+        assert_eq!(n(&c)["eligible"], true);
+        c.notify_bank(1, rev, false, true);
+        assert_eq!((n(&c)["none_confirmed"].as_bool(), n(&c)["eligible"].as_bool()), (Some(true), Some(false)));
+        // another link's, an older polling set's or another installation's change is dropped
+        c.notify_bank(2, rev, false, false);
+        c.notify_bank(1, rev + 7, false, false);
+        c.notify_enabled(Some(1), "b", false);
+        assert_eq!((n(&c)["none_confirmed"].as_bool(), n(&c)["enabled"].as_bool()), (Some(true), Some(true)));
+        // the switch changed in the settings (no link given: the running connection of that installation)
+        c.notify_enabled(None, "a", false);
+        assert_eq!(n(&c)["enabled"], false);
+        c.begin(2, None, None);
+        assert!(n(&c).is_null(), "„Nur ansehen“ notifies nothing");
+    }
+
     /// The open bootloader records are this link's installation's only: a refresh for another link or installation is
     /// dropped, a later one replaces the list (a clear removes it), and a hidden link shows nothing of them.
     #[test]
