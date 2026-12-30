@@ -1087,6 +1087,22 @@ fn the_state_columns_are_exposed() {
     assert!(day["full_ah_end_t_ms"].as_i64().is_some_and(|x| x >= base));
 }
 
+/// A place with a current board is part of the bank whether it is recorded or assigned a cell type or not: a
+/// recording filtered to some packs never gets the whole bank's headroom beside the master's limits (review C4).
+#[test]
+fn cell_limits_count_every_current_board_for_the_bank() {
+    let dir = crate::fixture::temp_dir("tools-cell-cohort");
+    crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("DELETE FROM place WHERE installation = 'inst-a' AND address = 1", []).unwrap();
+    m.execute("DELETE FROM boards WHERE installation = 'inst-a' AND address = 2", []).unwrap();
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    h.execute_batch("DELETE FROM pack WHERE pack = 1; DELETE FROM site_packs WHERE pack = 1;").unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"].as_array().unwrap().iter().map(|p| p["pack"].clone()).collect::<Vec<_>>(), vec![json!(0), json!(1)], "pack 1's current board counts");
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("no_cell_type")));
+}
+
 /// The inputs are the current board's only: a row recorded while another board was seen at the place since this one
 /// first appeared is unclear, and a block only when its serial names this board alone (an alias another board of the
 /// place also has is not enough) (review C3).
@@ -1189,6 +1205,8 @@ fn cell_limits_take_current_board_inputs_and_sum_only_comparable_packs() {
     let base = crate::fixture::rich(&dir, POLICY);
     let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
     m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 0, 'OTHERBOARD99', ?1, 'read', ?2)", params![base + 9_000, crate::fixture::param_block(0, [0; 8])]).unwrap();
+    // a bank of the two recorded packs (the fixture's third board answers nowhere here)
+    m.execute("DELETE FROM boards WHERE installation = 'inst-a' AND address = 2", []).unwrap();
     let c = ctx(&dir, 10);
     let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
     let p0 = &v["packs"][0];

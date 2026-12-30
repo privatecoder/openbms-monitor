@@ -265,12 +265,17 @@ pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
     // the user's saved model first: one with a bundled id replaces it (`cells/store.ts`)
     let valid = crate::cells::user_valid(ctx.root.as_ref());
     let model_of = |id: &str| valid.iter().chain(bundled.iter()).find(|c| c["id"].as_str() == Some(id)).map(dc::cell_of);
-    let (inst, places) = {
+    let (inst, places, expected) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;
         let boards = crate::store::boards(&m.conn, &inst.id)?;
         let assigned = crate::store::cell_assignments(&m.conn, &inst.id)?;
-        let mut packs: std::collections::BTreeSet<u8> = assigned.iter().map(|a| a.0).collect();
+        // the bank: every place with a cell type or a current board, and every recorded pack (a recording filtered to
+        // some packs is not the bank)
+        let mut packs: std::collections::BTreeSet<u8> = assigned.iter().map(|a| a.0).chain(boards.iter().filter(|b| b.current).map(|b| b.address)).collect();
+        // the master's own count of its packs where it was kept: the bank is exactly 0..=slaves
+        let master_board = boards.iter().find(|b| b.address == 0 && b.current).map(|b| b.id);
+        let expected = crate::store::expected_slaves(&m.conn, &inst.id, master_board)?;
         drop(m);
         let h = ctx.history()?;
         packs.extend(crate::query::series::site_packs(&h.conn, &inst.id).map_err(|e| h.fail_of(&e))?);
@@ -290,7 +295,7 @@ pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
             let since = current.map(|b| boards.iter().filter(|o| o.address == a && o.id != b.id).map(|o| o.last_seen + 1).fold(b.first_seen, i64::max));
             places.push(LimitsPlace { pack: a, model, snapshot, board_since: since });
         }
-        (inst, places)
+        (inst, places, expected)
     };
     let h = ctx.history()?;
     let sid: Option<i64> = h.conn.query_row("SELECT id FROM sites WHERE site = ?1", [&inst.id], |r| r.get(0)).optional().or_fail()?;
@@ -354,6 +359,9 @@ pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
     let sessions: std::collections::BTreeSet<Option<i64>> = bank.iter().map(|b| b.2).collect();
     let reason = if asked.is_some() {
         Some("one_pack")
+    } else if expected.is_some_and(|n| places.iter().map(|p| p.pack).ne(0..=n)) {
+        // not exactly the packs the master counts
+        Some("not_the_bank")
     } else if places.is_empty() || places.iter().any(|p| p.model.is_none()) {
         Some("no_cell_type")
     } else if bank.iter().any(|b| b.0.is_none() || b.1.is_none() || b.2.is_none()) {

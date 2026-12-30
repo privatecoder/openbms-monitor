@@ -300,7 +300,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     let lv = m.ok("latest_values", json!({ "installation": "inst-a" }));
     assert_eq!((lv["packs"][0]["mos_charge_on_pct"].as_f64(), lv["packs"][0]["port_voltage_v"].as_f64(), lv["system"]["dvl_v"].as_f64()), (Some(100.0), Some(53.1), Some(44.8)));
     let cl = m.ok("cell_limits", json!({ "installation": "inst-a" }));
-    assert_eq!((cl["packs"][1]["cell_type"].as_str(), cl["packs"][0]["allowed_discharge_a"].as_f64(), cl["reason"].as_str()), (Some("User model 1"), Some(280.0), Some("missing_inputs")));
+    assert_eq!((cl["packs"][1]["cell_type"].as_str(), cl["packs"][0]["allowed_discharge_a"].as_f64(), cl["reason"].as_str()), (Some("User model 1"), Some(280.0), Some("no_cell_type")));
     assert_eq!(o["places"][1]["parallel"], 2.0);
     let ds = m.ok("cell_datasheet", json!({}));
     assert!(ds["models"].as_array().unwrap().iter().any(|x| x["id"] == "User model 1" && x["capacity"]["nominal_ah"] == 100));
