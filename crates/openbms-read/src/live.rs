@@ -851,6 +851,7 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     }
     // the bank's totals without what this share may not see (built by the app beside the full ones)
     if let Some(r) = v.as_object_mut().and_then(|o| o.remove(RESTRICTED_SUMMARY)) {
+        v["all_fresh_for_comparison"] = r["all_fresh"].clone();
         v["bank_summary"] = r;
     }
     // a section answer of an address the verdict does not cover answers like one never read
@@ -953,14 +954,9 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["connected"] = json!(!g.roster.is_empty() || !g.packs.is_empty() || g.system.attempted.is_some());
     head["roster"] = json!(g.roster);
     let mut packs = vec![];
-    // without a roster (a feed), every pack seen counts
-    let mut all_fresh = !g.roster.is_empty() || !g.packs.is_empty();
     for a in g.roster.iter().chain(g.packs.keys().filter(|k| !g.roster.contains(k))) {
         let p = g.packs.get(a).cloned().unwrap_or_default();
         let (tf, sf) = (p.telemetry.fresh(now, p.interval), p.status.fresh(now, p.interval));
-        if (g.roster.is_empty() || g.roster.contains(a)) && !tf {
-            all_fresh = false;
-        }
         let answered = p.telemetry.received.is_some();
         let mut v = json!({ "address": a, "state": if answered { "answered" } else { "waiting" }, "answered_once": answered,
             "telemetry_fresh": tf, "telemetry_age_s": p.telemetry.age_s(now), "status_fresh": sf, "status_age_s": p.status.age_s(now),
@@ -1007,7 +1003,8 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["pending_bootloader"] = pending(g);
     head["notifications"] = notify(g);
     head["link_timing"] = timing(g);
-    head["all_fresh_for_comparison"] = json!(all_fresh);
+    // from the same packs as the bank summary (a feed's announced ones too; under a restricted share its own form's)
+    head["all_fresh_for_comparison"] = head["bank_summary"]["all_fresh"].clone();
     head["pairs"] = live_pairs(g, now);
     head["system"] = match &g.system.value {
         Some(s) => {
@@ -1125,7 +1122,9 @@ fn bank_summary(g: &Generation, now: Instant, view: SummaryView) -> Value {
                 .collect()
         }
     };
-    json!({ "source": source, "fresh": fresh.iter().map(|(a, _)| a).collect::<Vec<_>>(), "stale": stale, "missing": missing, "announced": announced,
+    // every pack of the comparison answered fresh (the snapshot's `all_fresh_for_comparison`)
+    let all_fresh = !list.is_empty() && stale.is_empty() && missing.is_empty();
+    json!({ "source": source, "fresh": fresh.iter().map(|(a, _)| a).collect::<Vec<_>>(), "stale": stale, "missing": missing, "announced": announced, "all_fresh": all_fresh,
         "voltage_v": finite(t.voltage, 2), "current_a": finite(t.current, 2), "power_kw": finite((t.voltage * t.current).abs() / 1000.0, 2), "soc_pct": finite(t.soc, 1),
         "full_ah": finite(t.full_ah, 1), "remaining_ah": finite(t.remain_ah, 1), "state": bank::bank_state(s, t.current, !fresh.is_empty()),
         "master_coverage": coverage, "comparable": comparable, "groups": groups })
@@ -1690,12 +1689,20 @@ pub(crate) mod tests {
         g.packs.insert(0, p);
         g.layout = Some(Layout { installation: "a".into(), groups: vec![vec![2]], pairs: vec![] });
         g.feed = Some(FeedLive { state: "live", packs: [0u8, 2].iter().map(|a| FeedPack { address: *a, ..Default::default() }).collect(), ..Default::default() });
-        let b = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"].clone();
+        let full = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        assert_eq!(full["all_fresh_for_comparison"], false, "the announced pack sent nothing (review D)");
+        let b = full["bank_summary"].clone();
         assert_eq!((b["source"].clone(), b["missing"].clone(), b["announced"].clone()), (json!({ "kind": "sum", "fresh": 1, "of": 2 }), json!([2]), json!([2])));
         assert_eq!(b["groups"][0]["packs"], json!([2]));
         let restricted = Policy { enabled: true, scope: Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
-        let r = snapshot(&g, &restricted, now)["bank_summary"].clone();
+        let rs = snapshot(&g, &restricted, now);
+        assert_eq!(rs["all_fresh_for_comparison"], true);
+        let r = rs["bank_summary"].clone();
         assert_eq!((r["source"].clone(), r["missing"].clone()), (json!({ "kind": "sum", "fresh": 1, "of": 1 }), json!([])));
+        // a full reply narrowed at publication gives the same
+        let mut narrowed = full.clone();
+        narrow(&mut narrowed, &restricted);
+        assert_eq!((narrowed["all_fresh_for_comparison"].clone(), narrowed["bank_summary"].clone()), (json!(true), r));
     }
 
     /// The live pair check: time-paired answers only (a delayed answer of the partner is left out), the hysteresis of the
