@@ -1233,8 +1233,9 @@ fn cell_limits_take_no_row_of_unknown_session_for_the_bank() {
     let c = ctx(&dir, 10);
     assert_eq!(analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value["reason"], Value::Null);
     let h = Connection::open(dir.join("history.sqlite")).unwrap();
-    h.execute("UPDATE pack SET session = 0 WHERE pack = 1 AND t = (SELECT MAX(t) FROM pack WHERE pack = 1)", []).unwrap();
-    h.execute("UPDATE pack SET session = 0 WHERE pack = 0 AND t = (SELECT MAX(t) FROM pack WHERE pack = 0)", []).unwrap();
+    // both latest rows of the same older-export import (no single recording, stored negative)
+    h.execute("UPDATE pack SET session = -5 WHERE pack = 1 AND t = (SELECT MAX(t) FROM pack WHERE pack = 1)", []).unwrap();
+    h.execute("UPDATE pack SET session = -5 WHERE pack = 0 AND t = (SELECT MAX(t) FROM pack WHERE pack = 0)", []).unwrap();
     let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
     assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("mixed_sessions")));
 }
