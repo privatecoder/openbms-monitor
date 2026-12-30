@@ -274,7 +274,8 @@ pub struct FeedLive {
     /// "can" | "rs485" | "unknown"; None: not given
     pub bus: Option<&'static str>,
     pub skew_ms: Option<i64>,
-    pub version_supported: bool,
+    /// None until a message showed its version
+    pub version_supported: Option<bool>,
     pub boot_changed: bool,
     pub packs: Vec<FeedPack>,
 }

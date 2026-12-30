@@ -247,6 +247,9 @@ pub struct FeedView {
     pub boot_changed: bool,
     /// the add-on's clock minus the Monitor's at the latest message (ms)
     pub skew_ms: Option<i64>,
+    /// whether the version the messages showed is supported (None: none showed one yet); for the live cache only
+    #[serde(skip)]
+    pub version_supported: Option<bool>,
     /// "feed version 2 not supported" and the like
     pub version_error: Option<String>,
     /// the bus the add-on polls (its meta): "uart1" the CAN socket, with the master's values; "uart0" RS485-1/2
@@ -312,7 +315,7 @@ pub fn feed_live(v: &FeedView) -> openbms_read::live::FeedLive {
             _ => "unknown",
         }),
         skew_ms: v.skew_ms,
-        version_supported: v.version_error.is_none(),
+        version_supported: v.version_supported,
         boot_changed: v.boot_changed,
         packs: v
             .packs
@@ -353,6 +356,8 @@ pub struct Feeder {
     link_error: Option<String>,
     /// the broker refused the feed subscription (ACL of the account)
     denied: bool,
+    /// the feed version the add-on's messages showed: supported or not; None: none showed one yet
+    version_ok: Option<bool>,
     bus: Option<String>,
     packs: BTreeMap<u8, MetaPackView>,
     /// per pack the add-on's time of the device info and of the identity last handed to the live cache in this boot:
@@ -401,6 +406,7 @@ impl Feeder {
             boot: self.source.boot().map(str::to_owned),
             boot_changed,
             skew_ms: self.skew,
+            version_supported: self.version_ok,
             version_error: self.version_error.clone(),
             link_error: self.link_error.clone(),
             bus: self.bus.clone(),
@@ -422,16 +428,17 @@ impl Feeder {
 
     fn params(&mut self, address: u8, part: &feed::Part<Vec<u8>>, out: &mut Vec<Effect>) -> bool {
         let Ok(block) = &part.value else { return false };
+        // a block that does not parse, or names another pack, is no block of this one: nothing changes (a corrected
+        // block of the same time is taken)
+        let Some(p) = Parameters::parse(block).ok().filter(|p| p.address == address) else { return false };
         let entry = self.packs.entry(address).or_insert_with(|| MetaPackView { address, ..Default::default() });
         if entry.parameters_at.is_some_and(|t| t >= part.t) {
             return false;
         }
-        entry.parameters = Parameters::parse(block).ok();
-        entry.parameters_at = Some(part.t);
         // the projection only (no device name) goes on to the live cache
-        if let Some(p) = &entry.parameters {
-            out.push(Effect::Params { address, view: openbms_read::params_view::View::of(p), t: part.t });
-        }
+        out.push(Effect::Params { address, view: openbms_read::params_view::View::of(&p), t: part.t });
+        entry.parameters = Some(p);
+        entry.parameters_at = Some(part.t);
         true
     }
 
@@ -472,8 +479,10 @@ impl Feeder {
                 None => (entry.ccl, entry.ccl_at) = (None, None),
             }
             let ccl_now = entry.ccl.zip(entry.ccl_at);
+            // the block goes on after this message's identity (an identity of another build ends a block read before)
+            let mut params = vec![];
             if let Some(part) = &p.params {
-                self.params(p.address, part, out);
+                self.params(p.address, part, &mut params);
             }
             let last = self.firmware_t.entry(p.address).or_default();
             let newer = |t: i64, before: &mut Option<i64>| {
@@ -490,6 +499,7 @@ impl Feeder {
             if device.is_some() || identity.is_some() {
                 out.push(Effect::Firmware { address: p.address, device, identity });
             }
+            out.extend(params);
             // the master's step for the live cache, after the message's identity (another identity ends the step read
             // under the old one, so this message's step is handed on again): a newer reading, or its withdrawal; a repeat
             // under the same identity keeps its first receipt
@@ -565,6 +575,9 @@ impl Feeder {
         }
         let Some(kind) = rest.strip_prefix("/openbms/v1/") else { return out };
         let Ok(v) = serde_json::from_slice::<Value>(payload) else { return out };
+        if let Some(n) = v["v"].as_u64() {
+            self.version_ok = Some(n == feed::VERSION);
+        }
         if kind == "meta" {
             match feed::decode_meta(&v) {
                 Ok(m) => {
@@ -1117,15 +1130,89 @@ mod tests {
             {"addr": 2}]);
         let mut f = Feeder::new("seplos");
         let h = last_feed(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs), 0, 0));
-        assert_eq!((h.state, h.bus, h.version_supported), ("waiting", Some("can"), true));
+        assert_eq!((h.state, h.bus, h.version_supported), ("waiting", Some("can"), Some(true)));
         assert_eq!(h.packs.iter().map(|p| (p.address, p.device_known, p.identity_known, p.serials_known, p.ccl_known, p.params_source_t_ms)).collect::<Vec<_>>(),
             vec![(0, false, true, true, true, Some(6)), (2, false, false, false, false, None)]);
         let h = last_feed(&f.link_lost("connection refused by broker.example: Private reason", 1));
         assert_eq!(h.state, "broker");
         let bad = serde_json::to_vec(&json!({"v": 9, "boot": "b1"})).unwrap();
         let h = last_feed(&f.handle("seplos/openbms/v1/meta", &bad, 0, 2));
-        assert!(!h.version_supported);
+        assert_eq!(h.version_supported, Some(false));
         assert!(!format!("{h:?}").contains("broker.example") && !format!("{h:?}").contains("Private"));
+    }
+
+    /// Applies the effects the live cache takes from a feed message, as `apply` does (identity, parameters).
+    fn apply_live(c: &crate::ai_live::Cache, e: &[Effect]) {
+        for x in e {
+            match x {
+                Effect::Firmware { address, identity: Some((seen, t)), .. } => {
+                    let tk = c.ticket(1, None, *address).unwrap();
+                    c.identity(&tk, *seen, crate::ai_live::ObsSource::Feed, std::time::Instant::now(), *t);
+                }
+                Effect::Params { address, view, t } => {
+                    feed_params(c, 1, *address, view.clone(), *t);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A message with a new identity and a fresh block: the identity first, then the block, so the block survives;
+    /// a replay changes nothing, and a later sample-only block replaces it.
+    #[test]
+    fn a_same_boot_identity_keeps_the_block_of_its_own_message() {
+        let mut f = Feeder::new("seplos");
+        let c = crate::ai_live::Cache::default();
+        c.begin(1, Some("a".into()), None);
+        c.source(1, "mqtt");
+        let status = |c: &crate::ai_live::Cache| {
+            let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+            openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters)["status"].clone()
+        };
+        let first = json!([{"addr": 1, "maint": {"t": 1, "hex": ext_identity(0x001F)}}]);
+        apply_live(&c, &f.handle("seplos/openbms/v1/meta", &meta("b1", true, first), 0, 0));
+        let second = json!([{"addr": 1, "maint": {"t": 2, "hex": ext_identity(0x003F)}, "r47": {"t": 3, "hex": params_hex(1)}}]);
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, second.clone()), 0, 1);
+        apply_live(&c, &e);
+        assert_eq!(status(&c), "ok", "the block read with the new identity stays");
+        apply_live(&c, &f.handle("seplos/openbms/v1/meta", &meta("b1", true, second), 0, 2));
+        assert_eq!(status(&c), "ok", "a replay");
+        let mut msg: Value = serde_json::from_slice(&pack_msg("b1", 1, 1, 4_000, 9_000)).unwrap();
+        msg["r47"] = json!({"t": 8_000, "hex": params_hex(1)});
+        apply_live(&c, &f.handle("seplos/openbms/v1/pack/1", &serde_json::to_vec(&msg).unwrap(), 9_000, 3));
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        assert_eq!(openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters)["t_ms"], 8_000);
+    }
+
+    /// A block whose own address is another pack's is no block of this pack, in the meta and in a sample; it advances
+    /// nothing, so a corrected block of the same time is taken.
+    #[test]
+    fn a_block_of_another_address_is_refused_and_a_corrected_one_taken() {
+        let mut f = Feeder::new("seplos");
+        let params = |e: &[Effect]| e.iter().filter_map(|x| if let Effect::Params { address, t, .. } = x { Some((*address, *t)) } else { None }).collect::<Vec<_>>();
+        let wrong = json!([{"addr": 1, "r47": {"t": 6, "hex": params_hex(2)}}]);
+        assert!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, wrong), 0, 0)).is_empty());
+        let right = json!([{"addr": 1, "r47": {"t": 6, "hex": params_hex(1)}}]);
+        assert_eq!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, right), 0, 1)), vec![(1, 6)], "the same time, corrected");
+        let sample = |hexed: String, seq: u64| {
+            let mut msg: Value = serde_json::from_slice(&pack_msg("b1", seq, 1, 4_000, 9_000)).unwrap();
+            msg["r47"] = json!({"t": 8_000, "hex": hexed});
+            serde_json::to_vec(&msg).unwrap()
+        };
+        assert!(params(&f.handle("seplos/openbms/v1/pack/1", &sample(params_hex(2), 1), 9_000, 2)).is_empty());
+        assert_eq!(params(&f.handle("seplos/openbms/v1/pack/1", &sample(params_hex(1), 2), 9_000, 3)), vec![(1, 8_000)]);
+    }
+
+    /// The version is supported only from a message that shows one: unknown before, true for v1 whatever else is
+    /// missing, false for another version.
+    #[test]
+    fn the_feed_version_needs_evidence() {
+        let mut f = Feeder::new("seplos");
+        assert_eq!(last_feed(&f.link_lost("broker gone", 0)).version_supported, None);
+        let no_boot = serde_json::to_vec(&json!({"v": 1, "on": true, "packs": []})).unwrap();
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &no_boot, 0, 1)).version_supported, Some(true));
+        let v9 = serde_json::to_vec(&json!({"v": 9, "boot": "b1"})).unwrap();
+        assert_eq!(last_feed(&f.handle("seplos/openbms/v1/meta", &v9, 0, 2)).version_supported, Some(false));
     }
 
     /// A new block from the meta or a sample becomes a `Params` effect with its projection; a repeat does not.
