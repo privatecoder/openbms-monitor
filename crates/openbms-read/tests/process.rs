@@ -287,6 +287,7 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
 
     // failures: fixed codes, nothing echoed
     assert_eq!(m.code("live_state", json!({})), "app_not_running");
+    assert_eq!(m.code("pack_diagnostics", json!({ "pack": 1, "section": "memory" })), "app_not_running");
     assert_eq!(m.code("installation_overview", json!({ "installation": "nope" })), "unknown_installation");
     assert_eq!(m.code("history_rows", json!({ "installation": "inst-a", "pack": 99, "from": t(base), "to": t(base + 1) })), "invalid_argument");
     assert_eq!(m.code("sql_query", json!({ "installation": "inst-a", "sql": "SELECT site FROM sites -- Private wiring" })), "sql_rejected");
@@ -304,6 +305,52 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     for name in after.keys().filter(|n| !before.contains_key(*n)) {
         assert!(name == "history.sqlite-wal" || name == "history.sqlite-shm", "new file {name}");
     }
+}
+
+/// A live endpoint that answers like the app (`live::snapshot` / `live::section` of one generation): the published
+/// section and snapshot carry the diagnostics, nothing private, and a restricted policy narrows them.
+#[cfg(unix)]
+#[test]
+fn pack_diagnostics_publishes_the_apps_section_and_nothing_private() {
+    use openbms_read::diag::{Diag, DiagObs, FullDetection, Section};
+    use openbms_read::live::{Bank, Generation, Line, Obs, ObsSource, PackMeta, Request, Ticket};
+    use std::os::unix::fs::PermissionsExt;
+    let (data, live, _) = dirs("diag", POLICY_ALL);
+    std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(live.join(openbms_read::live::SOCKET)).unwrap();
+    std::thread::spawn(move || {
+        let now = std::time::Instant::now();
+        let mut g = Generation { link: 1, installation: Some("inst-a".into()), label: Some(1), labelled: true, source_kind: Some("rs485"), bank: Bank::Confirmed, roster: vec![0, 1], ..Default::default() };
+        let t = Ticket { link: 1, poll: None, address: 1, board_rev: 0, seq: 1 };
+        let p = openbms_proto::full_detect::Policy { setting: openbms_proto::full_detect::Setting::OEM, effective: openbms_proto::full_detect::Effective::Oem };
+        let d = Diag::FullDetection(FullDetection { channel: "uart0", policy: p, limits: None, group0: Some(1), violations: vec![] });
+        let mut m = PackMeta::default();
+        m.diag.insert(Section::FullDetection, DiagObs { obs: Obs::new(d, t, ObsSource::Read, now, 1), build: None, reason: None, stale: vec![], since: None });
+        g.meta.insert(1, m);
+        let policy = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        for c in listener.incoming() {
+            let Ok(mut c) = c else { continue };
+            let mut line = String::new();
+            let _ = BufReader::new(&mut c).read_line(&mut line);
+            let body = match Request::classify(line.trim_end_matches('\n').as_bytes()) {
+                Line::Request(Request::Snapshot) => openbms_read::live::snapshot(&g, &policy, now),
+                Line::Request(Request::Pack { address, section }) => openbms_read::live::section(&g, &policy, now, address, section),
+                _ => continue,
+            };
+            let _ = c.write_all(body.to_string().as_bytes());
+        }
+    });
+    let mut m = Mcp::legacy(&data, &live);
+    let v = m.ok("pack_diagnostics", json!({ "pack": 1, "section": "full_detection" }));
+    assert_eq!((v["status"].as_str(), v["values"]["setting"]["mode"].as_str(), v["installation"].as_str()), (Some("ok"), Some("oem"), Some("inst-a")), "{v}");
+    let v = m.ok("pack_diagnostics", json!({ "pack": 0, "section": "clock" }));
+    assert_eq!(v["status"], "not_read");
+    let s = m.ok("live_state", json!({}));
+    assert_eq!(s["firmware"][0]["diagnostics"]["full_detection"], "ok");
+    assert_eq!(m.code("pack_diagnostics", json!({ "pack": 16, "section": "clock" })), "invalid_argument");
+    assert_eq!(m.code("pack_diagnostics", json!({ "pack": 1, "section": "Clock" })), "invalid_argument");
+    let (out, err) = m.finish();
+    assert_private(&out, &err, &data);
 }
 
 #[test]

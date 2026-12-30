@@ -110,8 +110,17 @@ pub fn worst_generation(now: Instant) -> Generation {
             can: Some(Obs::new(Some(1), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
             ext: Some(Obs::new(ExtSeen::Proven(info), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
         };
+        m.diag = worst_diags(now, a, info);
+        m.groups = Some(Obs::new(crate::live::Groups { group0: 0xFF, group7: Some(0xFF), build: Some(info), stale: true }, t, ObsSource::ReadBack, now, i64::MAX / 4));
+        m.hard_stop_seen = Some(Obs::new((), t, ObsSource::Poll, now, i64::MAX / 4));
         g.meta.insert(a, m);
     }
+    let t0 = Ticket { link: 1, poll: None, address: 0, board_rev: 7, seq: 2 };
+    g.master.profile = Some(Obs::new(
+        crate::live::MasterProfile { kind: "unknown_patch", info: g.meta[&0].firmware.ext.as_ref().and_then(|o| o.value.as_ref().ok()).and_then(|s| s.info().copied()), gates: Some(crate::live::Gates { write: Some(true), start: Some(false), power: Some(true) }), gates_stale: true },
+        t0, ObsSource::MasterProfile, now, i64::MAX / 4,
+    ));
+    g.master.marker = Some(Obs::new(crate::live::MarkerFacts { marker: Some("foreign"), slaves: Some(255), polling: Some("unverified") }, t0, ObsSource::MarkerSet, now, i64::MAX / 4));
     g.system.attempt(now, Some(worst_system()));
     // the recorder of this link and installation with a full target
     g.recording = Some(crate::live::Recording {
@@ -119,6 +128,49 @@ pub fn worst_generation(now: Instant) -> Generation {
         interval_s: 300, first_row: Some(i64::MAX / 4), last_row: Some(i64::MAX / 4), saved_packs: (0..16).collect(), saved_system: true,
     });
     g
+}
+
+/// Every section at its largest: every violation, the snapshot with an unknown tail and its detail, the CCL step, the
+/// access routes with nothing known, every calibration page with its coefficients, the stored SOC with energy, the
+/// clock. Each read under the address's own unlisted build.
+pub fn worst_diags(now: Instant, address: u8, info: openbms_proto::ExtInfo) -> std::collections::BTreeMap<crate::diag::Section, crate::diag::DiagObs> {
+    use crate::diag::*;
+    use openbms_proto::full_detect::{Effective, Limits, Mode, Policy, Setting, Violation};
+    let t = Ticket { link: 1, poll: None, address, board_rev: 7, seq: 3 };
+    let policy = Policy { setting: Setting { mode: Mode::Active, threshold_mv: 3590, spread_mv: 100 }, effective: Effective::Suspended };
+    let limits = Limits { cells: 16, p80: 99, p2_mv: 65_535, p3_mv: 65_535, p4_mv: 65_535, p14_cv: 65_535 };
+    let violations = vec![
+        Violation::Cells { n: 255 }, Violation::P80 { v: 255 }, Violation::NotBelowP4 { mv: 65_535, p4: 65_535 }, Violation::NotAboveP3 { mv: 65_535, p3: 65_535 },
+        Violation::NotAboveP2 { mv: 65_535, p2: 65_535 }, Violation::NotBelowP14 { pack_cv: u32::MAX, p14: 65_535 }, Violation::NotBelowCvl { pack_cv: u32::MAX, cvl_dv: 65_535 },
+    ];
+    let snap = openbms_proto::SocSnapshot {
+        status: 0xFF, native_flags: 0xFF, event6_raw: 0xFF, event1: 0xFF, event2: 0xFF, soc_tenths: 65_535, current_ca: i16::MIN, pack_cv: 65_535, cell_max_mv: 65_535, cell_min_mv: 0,
+        native_target_cv: 65_535, soc_rounded: 255, native_validity: 255, native_low: 65_535, native_high: 65_535,
+        ext: Some(openbms_proto::soc_snapshot::ExtState { high: 65_535, low: 65_535, extra_wait: 255, candidate: 255, blocker: 255, mode: 255 }), ext_unexpected: true,
+    };
+    let facts = openbms_proto::access::Facts { patch: openbms_proto::access::Patch::Unknown, flags: None, caps: None, group0: None, group7: None, address, installation: false, marker: None, base: None, slaves: None };
+    let coeffs = openbms_proto::remote::Coefficients { cells: vec![65_535; 16], voltage: [65_535; 2], current_gain: [65_535, 1], zero: [i32::MIN; 2] };
+    let stored = |page| Ok(openbms_proto::CalibrationPage::Stored(openbms_proto::remote::StoredCalibration { page, class: "valid", crc_ok: true, declared_len: 255, raw: String::new(), coefficients: Some(openbms_proto::remote::Coefficients { current_gain: [1, 2], ..coeffs.clone() }), invalid_bits: Some(255) }));
+    let active = Ok(openbms_proto::CalibrationPage::Active(openbms_proto::remote::ActiveCalibration { invalid_bits: 255, cell_count: 255, coefficients: coeffs.clone(), reference: [65_535; 2], raw_sample: [i32::MIN; 2], current_ma: [i32::MIN; 2] }));
+    let rec = openbms_proto::remote::SocRecord { remaining_ah: 65_535.12, full_ah: 65_535.12, charged_kwh: 4_294_967.29, discharged_kwh: 4_294_967.29, cycles: 65_535, soc_reference: 100.0, soc_decrease: 100.0 };
+    let store = openbms_proto::SocStore {
+        class: ["valid", "valid"], compare: "not-comparable", crc_ok: [true, true], boot: "primary", live_p58_ah: 65_535.12, live_p59_ah: 65_535.12, live_charged_kwh: 4_294_967.29,
+        live_discharged_kwh: 4_294_967.29, live_remaining_ah: 65_535.12, live_full_ah: 65_535.12, live_soc: 100.0, raw: [String::new(), String::new()], records: [Some(rec.clone()), Some(rec)],
+    };
+    let detail = Detail { policy: Some(policy), limits: Some(limits), at_ms: i64::MAX / 4 };
+    let all = [
+        (Section::FullDetection, Diag::FullDetection(FullDetection { channel: "uart1", policy, limits: Some(limits), group0: Some(255), violations })),
+        (Section::SocSnapshot, Diag::SocSnapshot(Snapshot { snapshot: snap, detail: Some(detail) })),
+        (Section::CclStep, Diag::CclStep(openbms_proto::CclStep { down: 255, up: 255, min: 255, max: 255 })),
+        (Section::Access, Diag::Access(Access { channel: Some("uart1"), decisions: openbms_proto::access::view(&facts), group0_known: false, group7_known: false, proof: "stored", facts })),
+        (Section::Memory, Diag::Memory(openbms_proto::MemoryDiagnosis { params: ["unknown", "unknown"], params_compare: "not-comparable", soc: ["unknown", "unknown"], soc_compare: "not-comparable", lock: [None, None], cache: 255 })),
+        (Section::Calibration, Diag::Calibration(Calibration { pages: [active, stored(openbms_proto::CalPage::Primary), stored(openbms_proto::CalPage::Backup)] })),
+        (Section::SocStore, Diag::SocStore(SocStore { store, records: true, energy: true, checkpoint: true })),
+        (Section::Clock, Diag::Clock(Clock { time: openbms_proto::BmsTime { year: 2099, month: 12, day: 31, hour: 23, minute: 59, second: 59 } })),
+    ];
+    all.into_iter()
+        .map(|(s, d)| (s, DiagObs { obs: Obs::new(d, t, ObsSource::ReadBack, now, i64::MAX / 4), build: Some(info), reason: None, stale: vec![stale::INPUTS_CHANGED], since: None }))
+        .collect()
 }
 
 /// The caps a result must hold: bytes and numbers through `out::cost`, as `run::publish` measures them.
@@ -137,6 +189,25 @@ fn the_worst_live_snapshot_fits_the_result_and_the_transport() {
     let v = crate::live::snapshot(&g, &policy, now);
     assert_eq!((v["packs"].as_array().unwrap().len(), v["firmware"].as_array().unwrap().len()), (16, 16));
     assert!(v["recording"].is_object());
+    assert!(v["master"].is_object() && v["firmware"][0]["diagnostics"]["access"] == "stale");
     let (bytes, _) = assert_fits("live_state", &v);
     assert!(bytes <= crate::live::MAX_RESPONSE);
+}
+
+/// Every section at its worst fits the result, the transport and its own cap (16 KiB; the access routes 32 KiB).
+#[test]
+fn every_worst_section_fits_its_cap() {
+    let now = Instant::now();
+    let g = worst_generation(now);
+    let policy = crate::policy::Policy { enabled: true, ..Default::default() };
+    for s in crate::diag::Section::ALL {
+        let v = crate::live::section(&g, &policy, now, 0, s);
+        let (bytes, _) = assert_fits(s.as_str(), &v);
+        let cap = if matches!(s, crate::diag::Section::Access | crate::diag::Section::Parameters) { 32 * 1024 } else { 16 * 1024 };
+        assert!(bytes <= cap, "{}: {bytes} bytes > {cap}", s.as_str());
+        assert!(v.to_string().len() <= crate::live::MAX_RESPONSE);
+        if s != crate::diag::Section::Parameters {
+            assert_eq!(v["status"], "stale", "{}", s.as_str());
+        }
+    }
 }

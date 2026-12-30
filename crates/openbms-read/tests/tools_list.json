@@ -112,7 +112,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms.",
+      "description": "What the running app has right now (from its memory; never causes a bus request): per pack values, freshness and alarms, the firmware seen, which diagnostics were read, the hard stop; the master's profile, marker and CCL step; the recorder.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -120,6 +120,48 @@
         "type": "object"
       },
       "name": "live_state",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "One diagnostic of one pack as the user's own last read on this connection gave it (from the app's memory; never causes a bus request): full detection, live SOC snapshot, the master's CCL step, access routes, memory diagnosis, calibration, stored SOC, clock. Status not_read until the user read it in the app.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "pack": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "section": {
+            "enum": [
+              "full_detection",
+              "soc_snapshot",
+              "ccl_step",
+              "access",
+              "memory",
+              "calibration",
+              "soc_store",
+              "clock",
+              "parameters"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "pack",
+          "section"
+        ],
+        "type": "object"
+      },
+      "name": "pack_diagnostics",
       "outputSchema": {
         "type": "object"
       }

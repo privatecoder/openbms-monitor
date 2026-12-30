@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod cells;
 pub mod db;
 pub mod derive;
+pub mod diag;
 pub mod error;
 pub mod live;
 #[cfg(windows)]

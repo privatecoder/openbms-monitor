@@ -7,6 +7,7 @@
 //! other exchange; meanwhile `memory_busy` pauses polling, so the bus serves the read alone. Between two frames a
 //! disconnect, a reconnect or a flash can still take the connection; the read then stops with that error.
 
+use crate::ai_live::{Diag, Section};
 use crate::bank::{check_target, Written};
 use crate::history::{now_ms, SnapshotKind};
 use crate::control::PackAction;
@@ -198,10 +199,101 @@ pub fn read_all(
 /// The clock (0x4D); over the CAN socket only of a pack with the power and clock service (`power::clock`).
 #[tauri::command]
 pub async fn bms_clock(state: State<'_, AppState>, address: u8) -> Result<BmsTime, String> {
+    // under the pack's reservation like every other read: a clock set and a read never overlap, so their tickets are
+    // in the order of their exchanges
+    let _guard = crate::control::reserve_pack_wait(&state, address, "clock")?;
     let link = link_now(&state);
-    match crate::power::way(Action::ReadClock, bus_of(&state, &link)?)? {
-        crate::power::Way::Power => crate::power::clock(&state, &link, address),
-        crate::power::Way::Ascii => with_link(&state.conn, &state.flashing, &state.link, &link, |c| c.clock(address)),
+    // the live cache's ticket before the read (the clock is the OEM's: it stays over an identity change)
+    let t = state.ai_live.ticket(link.gen, None, address);
+    let way = crate::power::way(Action::ReadClock, bus_of(&state, &link)?).inspect_err(|_| state.ai_live.unsupported(t, Section::Clock, openbms_read::diag::reason::BUS))?;
+    let r = match way {
+        crate::power::Way::Power => {
+            let r = crate::power::clock(&state, &link, address);
+            clock_read_kept(&state, t, &r);
+            match r {
+                Ok(Ok(time)) => Ok(time),
+                Ok(Err(e)) => Err(crate::power::power_error(e)),
+                Err(e) => Err(e),
+            }
+        }
+        crate::power::Way::Ascii => {
+            let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(c.clock(address)))?;
+            if let (Some(t), Err(e)) = (t, &r) {
+                if let Some(k) = crate::ai_live::fail_kind(e) {
+                    state.ai_live.diag(Section::Clock, crate::ai_live::obs(t, Err(k), None, None, crate::ai_live::ObsSource::Read));
+                }
+            }
+            r.map_err(crate::error_text)
+        }
+    };
+    if let (Some(t), Ok(time)) = (t, &r) {
+        state.ai_live.diag(Section::Clock, crate::ai_live::obs(t, Ok(Diag::Clock(openbms_read::diag::Clock { time: *time })), None, None, crate::ai_live::ObsSource::Read));
+    }
+    r
+}
+
+/// A clock read over the CAN socket for the live cache: the outer error refused it before anything was sent, the inner
+/// one is the read's own.
+pub(crate) fn clock_read_kept(state: &AppState, t: Option<crate::ai_live::Ticket>, r: &Result<openbms_transport::Result<BmsTime>, String>) {
+    let Some(t) = t else { return };
+    let failed = match r {
+        Ok(Ok(_)) => return,
+        // the read's own failure, typed before it becomes a text
+        Ok(Err(e)) => crate::ai_live::fail_kind(e).map(|k| (k, None)),
+        // refused before anything was sent (the build without the service)
+        Err(e) => power_read_fail(e),
+    };
+    if let Some((k, reason)) = failed {
+        state.ai_live.diag(Section::Clock, crate::ai_live::obs(t, Err(k), None, reason, crate::ai_live::ObsSource::Read));
+    }
+}
+
+/// A parameter write's effect for the live cache under `t`: the master's gates and the groups it leaves. A write that
+/// failed took nothing (a refusal before the send, or an answer that took nothing): nothing changes.
+pub(crate) fn after_write(state: &AppState, link: &Link, address: u8, t: Option<crate::ai_live::Ticket>, r: &Result<Written<ParamWrite>, String>) {
+    let Ok(w) = r else { return };
+    crate::profile::after_master_write(state, link, address, Some(&w.value), t);
+    groups_written(state, t, r);
+}
+
+/// The failure of a clock read over the CAN socket (`power::clock`, `power_error`'s words) for the live cache.
+pub(crate) fn power_read_fail(e: &str) -> Option<(crate::ai_live::FailKind, Option<&'static str>)> {
+    use crate::ai_live::FailKind as K;
+    if crate::ai_live::unverified(e, &["power-unsupported"]) {
+        return Some((K::Unsupported, Some(openbms_read::diag::reason::CAPABILITY)));
+    }
+    if crate::ai_live::unverified(e, &["power-no-answer"]) {
+        return Some((K::Silent, None));
+    }
+    let refused = crate::ai_live::unverified(e, &["power-locked", "rtc-failed"]) || serde_json::from_str::<serde_json::Value>(e).is_ok_and(|v| v["kind"] == "bms-refused");
+    refused.then_some((K::Refused, None))
+}
+
+/// Whether a clock set over the CAN socket that failed may have reached the pack: only once the set frame went out and
+/// its answer or the read-back was lost (`power-no-answer`), or the firmware failed the clock itself (`rtc-failed`). A
+/// refusal before the session (identity, lock bit, capability) or of the frame (RTN 05, 06, 04) sent nothing it took.
+pub(crate) fn power_set_open(e: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(e).is_ok_and(|v| v["sent"] == true) || crate::ai_live::unverified(e, &["power-no-answer", "rtc-failed"])
+}
+
+/// An acknowledgement needs verification. A failure is open only if the request left without a definite answer.
+fn ascii_set_open(set: &Result<(), openbms_transport::SwitchFailure>) -> bool {
+    match set { Ok(()) => true, Err(f) => f.unclear() }
+}
+
+/// The live cache after a clock set under `t`: the read-back is the clock now; a set that may have applied without one
+/// leaves the section stale (a refusal before anything went out changes nothing).
+fn clock_written(state: &AppState, t: Option<crate::ai_live::Ticket>, r: &Result<BmsTime, String>, sent: bool) {
+    let Some(t) = t else { return };
+    match r {
+        Ok(time) => {
+            let c = Diag::Clock(openbms_read::diag::Clock { time: *time });
+            state.ai_live.diag(Section::Clock, crate::ai_live::obs(t, Ok(c), None, None, crate::ai_live::ObsSource::ReadBack));
+        }
+        Err(_) if sent => {
+            state.ai_live.diag_unverified(&t, Section::Clock);
+        }
+        Err(_) => {}
     }
 }
 
@@ -210,18 +302,26 @@ pub async fn bms_clock(state: State<'_, AppState>, address: u8) -> Result<BmsTim
 #[tauri::command]
 pub async fn set_bms_clock(state: State<'_, AppState>, address: u8, installation: Option<String>, time: BmsTime) -> Result<Written<BmsTime>, String> {
     let PackAction { guard: _guard, link, bus } = PackAction::write(&state, installation.as_deref(), address, "clock")?;
+    let t = state.ai_live.ticket(link.gen, None, address);
     if crate::power::way(Action::SetClock, bus)? == crate::power::Way::Power {
-        return match crate::power::run(&state, &link, address, crate::power::Act::SetClock(time))? {
-            crate::power::Done::Clock(value) => Ok(Written { value, unchecked: false }),
+        let r = crate::power::run(&state, &link, address, crate::power::Act::SetClock(time)).and_then(|d| match d {
+            crate::power::Done::Clock(value) => Ok(value),
             _ => Err("no result".into()),
-        };
+        });
+        let sent = r.as_ref().is_err_and(|e| power_set_open(e));
+        clock_written(&state, t, &r, sent);
+        return r.map(|value| Written { value, unchecked: false });
     }
     let checked = check_target(&state, &link, address)?;
-    let value = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        c.set_clock(address, time)?;
+    let mut sent = false;
+    let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
+        let set = c.set_clock_phased(address, time);
+        sent = ascii_set_open(&set);
+        set.map_err(|f| f.error)?;
         c.clock(address)
-    })?;
-    Ok(Written { value, unchecked: checked.unchecked })
+    });
+    clock_written(&state, t, &r, sent);
+    Ok(Written { value: r?, unchecked: checked.unchecked })
 }
 
 /// A write the BMS answered with RTN 06/04, as JSON for the UI (`refusal` in calibration.ts):
@@ -515,6 +615,8 @@ pub async fn write_parameters(state: State<'_, AppState>, address: u8, installat
     // fresh read, write and read-back belong together: no restart or other control of this pack in between
     // the path by the bus of this very link, so a reconnect meanwhile cannot send ASCII over the CAN socket
     let PackAction { guard: _guard, link, bus } = PackAction::write(&state, installation.as_deref(), address, "params")?;
+    // the live cache's ticket before the write: the groups it read back belong to the board then
+    let t = state.ai_live.ticket(link.gen, None, address);
     let r = match ParamPath::of(Some(bus)) {
         ParamPath::Ascii => (|| {
             // the right bank before anything else, also before the fresh 0x47 and its snapshot
@@ -527,8 +629,20 @@ pub async fn write_parameters(state: State<'_, AppState>, address: u8, installat
         ParamPath::Uart1(bus) => crate::uart1_id::write(&state, &link, bus, address, serial.as_deref(), base, edited, restore, hard_stop.unwrap_or(false)),
     };
     // a write to the master: the release bits the profile shows follow it (on both paths)
-    crate::profile::after_master_write(&state, &link, address, r.as_ref().ok().map(|w| &w.value));
+    after_write(&state, &link, address, t, &r);
     r
+}
+
+/// The groups a parameter write leaves for the live cache under , as far as its result shows them; open only where a
+/// block may have gone out (an error is a refusal before the send or an answer that took nothing, a refusal took
+/// nothing).
+pub(crate) fn groups_written(state: &AppState, t: Option<crate::ai_live::Ticket>, r: &Result<Written<ParamWrite>, String>) {
+    let (Some(t), Ok(w)) = (t, r) else { return };
+    match crate::profile::groups_after(Some(&w.value)) {
+        Some((g0, g7)) => state.ai_live.groups(&t, g0, Some(g7), crate::ai_live::ObsSource::ReadBack),
+        None if matches!(w.value, ParamWrite::Refused { switches_live: false, .. }) => false,
+        None => state.ai_live.groups_unverified(&t),
+    };
 }
 
 /// Outcome of a device name write.
@@ -987,6 +1101,108 @@ pub fn save_bms_history(path: String, content: String) -> Result<(), String> {
 mod tests {
     use super::*;
     use openbms_proto::memory;
+
+    fn live_state() -> (AppState, u64) {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = crate::link_now(&state).gen;
+        state.ai_live.roster(gen, &[1]);
+        (state, gen)
+    }
+
+    fn status_of(state: &AppState, s: Section) -> serde_json::Value {
+        openbms_read::live::section(&state.ai_live.copy(), &openbms_read::policy::Policy { enabled: true, ..Default::default() }, std::time::Instant::now(), 1, s)
+    }
+
+    #[test]
+    fn r3_clock_readback_replaces_pre_binding_time() {
+        let (state, gen) = live_state();
+        let c = &state.ai_live;
+        let time = BmsTime { year: 2030, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
+        clock_written(&state, c.ticket(gen, None, 1), &Ok(time), true);
+        c.board_changed(gen, 1, true, Some(7));
+        assert!(c.bound(gen, 1, 7));
+        clock_written(&state, c.ticket(gen, None, 1), &Ok(BmsTime { hour: 1, ..time }), true);
+        let p = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        assert_eq!(openbms_read::live::snapshot(&c.copy(), &p, std::time::Instant::now())["firmware"][0]["board_checked"], true);
+    }
+
+    /// The clock's outcomes by what actually happened (C10): a CAN read's failure by its word, a set that never went
+    /// out leaves the earlier read as it was, one that may have applied without its read-back leaves it stale.
+    /// Round 2, C10: a CAN clock read keeps its failure kind (a broken answer too); an ASCII set the calendar check
+    /// refused locally sent nothing.
+    #[test]
+    fn r2_clock_reads_and_sets_by_their_typed_outcome() {
+        use openbms_transport::Error as E;
+        let (state, gen) = live_state();
+        clock_read_kept(&state, state.ai_live.ticket(gen, None, 1), &Ok(Err(E::Proto(openbms_proto::Error::Layout("x")))));
+        assert_eq!(status_of(&state, Section::Clock)["fail"], "malformed");
+        clock_read_kept(&state, state.ai_live.ticket(gen, None, 1), &Err(uart1_refusal("power-unsupported")));
+        assert_eq!(status_of(&state, Section::Clock)["reason"], "capability");
+        let malformed = |sent| Err(openbms_transport::SwitchFailure { sent, error: E::Proto(openbms_proto::Error::Layout("x")) });
+        assert!(!ascii_set_open(&malformed(false)));
+        assert!(ascii_set_open(&malformed(true)));
+    }
+
+    /// Round 2, A6: a failed master write changes neither the gates nor the groups; a refusal whose switches went live
+    /// leaves the groups open until read again.
+    #[test]
+    fn r2_a_write_with_no_effect_changes_nothing_and_live_switches_are_open() {
+        let (state, gen) = live_state();
+        let link = crate::link_now(&state);
+        crate::bank::begin(&state, gen, false, None);
+        let t = state.ai_live.ticket(gen, None, 1).unwrap();
+        state.ai_live.groups(&t, 0x80, Some(0), crate::ai_live::ObsSource::Read);
+        let stale = |state: &AppState| state.ai_live.copy().meta[&1].groups.as_ref().unwrap().value.unwrap().stale;
+        after_write(&state, &link, 1, state.ai_live.ticket(gen, None, 1), &Err("unchecked".into()));
+        assert!(!stale(&state));
+        let live = ParamWrite::Refused { refusal: Refusal::Refused, stored: crate::uart1_id::tests::block(1, 3600), switches_live: true };
+        groups_written(&state, state.ai_live.ticket(gen, None, 1), &Ok(Written { value: live, unchecked: false }));
+        assert!(stale(&state), "the switches sent are live, the block shown is the one before");
+    }
+
+    #[test]
+    fn clock_outcomes_follow_what_went_out() {
+        use openbms_transport::Error as E;
+        assert_eq!(power_read_fail(&uart1_refusal("power-no-answer")), Some((crate::ai_live::FailKind::Silent, None)));
+        assert_eq!(power_read_fail(&uart1_refusal("power-unsupported")).map(|f| f.0), Some(crate::ai_live::FailKind::Unsupported));
+        assert_eq!(power_read_fail(&refusal_error(Refusal::Invalid)).map(|f| f.0), Some(crate::ai_live::FailKind::Refused));
+        assert_eq!(power_read_fail("connection closed"), None);
+        for (e, open) in [("power-no-answer", true), ("rtc-failed", true), ("power-locked", false), ("not-ready", false), ("board-duplicate", false), ("no-board", false)] {
+            assert_eq!(power_set_open(&uart1_refusal(e)), open, "{e}");
+        }
+        let open = |sent, error| ascii_set_open(&Err(openbms_transport::SwitchFailure { sent, error }));
+        assert!(ascii_set_open(&Ok(())) && open(true, E::Timeout(std::time::Duration::from_millis(1))) && open(true, E::Incomplete));
+        assert!(open(true, E::Closed) && open(true, E::Io(std::io::ErrorKind::BrokenPipe.into())));
+        assert!(!open(false, E::BusBusy(std::time::Duration::from_millis(1))) && !open(false, E::Refused("bus-polled".into())));
+        assert!(!open(true, E::Proto(openbms_proto::Error::Rtn(4))));
+        let (state, gen) = live_state();
+        let time = BmsTime { year: 2030, month: 1, day: 1, hour: 1, minute: 1, second: 1 };
+        let t = state.ai_live.ticket(gen, None, 1);
+        state.ai_live.diag(Section::Clock, crate::ai_live::obs(t.unwrap(), Ok(Diag::Clock(openbms_read::diag::Clock { time })), None, None, crate::ai_live::ObsSource::Read));
+        clock_written(&state, state.ai_live.ticket(gen, None, 1), &Err("bus busy".into()), false);
+        assert_eq!(status_of(&state, Section::Clock)["status"], "ok", "nothing went out");
+        clock_written(&state, state.ai_live.ticket(gen, None, 1), &Err("lost".into()), true);
+        assert_eq!(status_of(&state, Section::Clock)["stale_reasons"][0], "write_unverified");
+        clock_written(&state, state.ai_live.ticket(gen, None, 1), &Ok(time), true);
+        assert_eq!(status_of(&state, Section::Clock)["status"], "ok", "read back");
+    }
+
+    /// A write refused before anything went out leaves the groups and what depends on them alone (A6); an open outcome
+    /// marks them.
+    #[test]
+    fn only_a_block_that_may_have_left_leaves_the_groups_open() {
+        let (state, gen) = live_state();
+        let t = state.ai_live.ticket(gen, None, 1).unwrap();
+        state.ai_live.groups(&t, 0x80, Some(0), crate::ai_live::ObsSource::Read);
+        let stale = |state: &AppState| state.ai_live.copy().meta[&1].groups.as_ref().unwrap().value.unwrap().stale;
+        groups_written(&state, state.ai_live.ticket(gen, None, 1), &Err("unchecked".into()));
+        let refused = ParamWrite::Refused { refusal: Refusal::Locked, stored: crate::uart1_id::tests::block(1, 3600), switches_live: false };
+        groups_written(&state, state.ai_live.ticket(gen, None, 1), &Ok(Written { value: refused, unchecked: false }));
+        assert!(!stale(&state), "nothing taken");
+        groups_written(&state, state.ai_live.ticket(gen, None, 1), &Ok(Written { value: ParamWrite::Unclear { error: "lost".into() }, unchecked: false }));
+        assert!(stale(&state));
+    }
 
     fn record(last: bool) -> (HistoryRecord, bool) {
         let mut info = vec![0x01, u8::from(last)];

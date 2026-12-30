@@ -13,9 +13,10 @@
 //! silence or any other answer leaves the outcome open and is never repeated. Nothing here runs on connect, reconnect,
 //! a role change, a restore or a multi-pack write, and nothing halts a master.
 
+use crate::ai_live::{Diag, Section};
 use crate::bms_memory::{on_bus, uart1_error, uart1_refusal};
 use crate::control::PackAction;
-use crate::uart1_id::{identity, Conn, Dev, Expected, Facts, Session};
+use crate::uart1_id::{identity, Conn, Dev, Expected, Facts, IdSpy, Session};
 use crate::{with_link, AppState, Link};
 use openbms_proto::access::{self, Action, Channel, Reason, State};
 use openbms_proto::ccl::{self, CclStep};
@@ -57,6 +58,28 @@ impl CclIo for Conn<'_> {
     }
 }
 
+impl<D: CclIo> CclIo for IdSpy<'_, D> {
+    fn channel(&self) -> Channel {
+        self.dev.channel()
+    }
+    fn ext_info(&mut self, address: u8) -> openbms_transport::Result<ExtInfo> {
+        let r = self.dev.ext_info(address);
+        if let Ok(i) = &r {
+            self.info = Some(*i);
+        }
+        r
+    }
+    fn ccl_read(&mut self, address: u8) -> openbms_transport::Result<CclStep> {
+        self.dev.ccl_read(address)
+    }
+    fn ccl_set(&mut self, address: u8, value: u8) -> Result<CclStep, SwitchFailure> {
+        self.dev.ccl_set(address, value)
+    }
+    fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
+        self.dev.master_seen()
+    }
+}
+
 /// The RS485-1/2 side: the same ASCII frames at the master's own address.
 pub(crate) struct Ascii<'c> {
     pub c: &'c mut Connection,
@@ -92,6 +115,9 @@ pub(crate) fn step_of(v: &serde_json::Value) -> Result<u8, String> {
 pub struct CclRead {
     pub step: CclStep,
     pub serial: Option<String>,
+    /// the master's fresh 64/03 of the same session, for the live cache's section (the build it was read under)
+    #[serde(skip)]
+    pub info: Option<ExtInfo>,
 }
 
 /// A saved setting: the separate read-back after the acknowledged set.
@@ -141,11 +167,11 @@ pub(crate) fn read_session(dev: &mut impl CclIo) -> Result<CclRead, String> {
 
 /// `read_session`, and what String 2 showed of the board in `seen`, also when the session is refused after it.
 pub(crate) fn read_session_seen(dev: &mut impl CclIo, seen: &mut crate::bank::String2Read) -> Result<CclRead, String> {
-    announces(dev)?;
+    let info = announces(dev)?;
     let (observed, serial) = dev.master_seen();
     *seen = observed;
     let step = dev.ccl_read(MASTER).map_err(|e| read_error(dev.channel(), e))?;
-    Ok(CclRead { step, serial })
+    Ok(CclRead { step, serial, info: Some(info) })
 }
 
 /// The access facts of the master from its fresh identity and switches.
@@ -269,7 +295,7 @@ fn expected_board(state: &AppState, inst: &str, expected: &str) -> Result<String
 }
 
 /// One write of the setting over `channel` (`on_bus`); the caller holds the master's reservation.
-pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, value: u8, expected: &str) -> Result<CclSaved, String> {
+pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, value: u8, expected: &str, decoded: &mut Option<ExtInfo>) -> Result<CclSaved, String> {
     let inst = link.installation.as_deref().ok_or("view only: writing to a pack needs a connection with an installation")?;
     if channel == Channel::Uart0 {
         let stored = expected_board(state, inst, expected)?;
@@ -279,7 +305,9 @@ pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, value: u8, ex
             return Err(uart1_refusal("unchecked"));
         }
         return crate::bank::observe_write(state, link, MASTER, |seen| {
-            with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(write_session_uart0_seen(&mut Ascii { c }, &stored, value, seen)))?
+            with_link(&state.conn, &state.flashing, &state.link, link, |c| {
+                Ok(IdSpy::record(&mut Ascii { c }, decoded, |d| write_session_uart0_seen(d, &stored, value, seen)))
+            })?
         });
     }
     // the capability this connection proved for the master (its profile); the session asks it fresh again
@@ -289,7 +317,9 @@ pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, value: u8, ex
     }
     let stored = expected_board(state, inst, expected)?;
     let (inst, facts) = crate::uart1_id::prepare(state, link, MASTER, Expected::Board(&stored))?;
-    let session = crate::uart1_id::run_session(state, link, MASTER, |c| write_session(&mut Conn { c, bus: Bus::CanSocketBus }, &inst, &stored, &facts, value))?;
+    let session = crate::uart1_id::run_session(state, link, MASTER, |c| {
+        IdSpy::record(&mut Conn { c, bus: Bus::CanSocketBus }, decoded, |d| write_session(d, &inst, &stored, &facts, value))
+    })?;
     session.result.unwrap_or_else(|| Err("no result".into()))
 }
 
@@ -300,10 +330,18 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     // over the add-on's feed the add-on owns the bus: its own reading is shown instead (feed `meta.packs[].ccl`)
     crate::bms_io_allowed(&state)?;
     let PackAction { guard: _guard, link, bus } = PackAction::read(&state, MASTER, "ccl_read")?;
-    let channel = on_bus(Action::ReadCclStep, bus)?;
+    // the live cache's ticket before the session: a master changed meanwhile drops what it read
+    let t = state.ai_live.ticket(link.gen, None, MASTER);
+    let channel = on_bus(Action::ReadCclStep, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::CclStep, openbms_read::diag::reason::BUS))?;
     let mut seen = crate::bank::String2Read::NoAnswer;
+    // the master's 64/03 the session decoded, kept also when it refuses afterwards or the step's read fails
+    let mut decoded = None;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, &mut seen) })
+        Ok(if channel == Channel::Uart0 {
+            IdSpy::record(&mut Ascii { c }, &mut decoded, |d| read_session_seen(d, &mut seen))
+        } else {
+            IdSpy::record(&mut Conn { c, bus: Bus::CanSocketBus }, &mut decoded, |d| read_session_seen(d, &mut seen))
+        })
     });
     let read = read?;
     if read.is_ok() {
@@ -311,6 +349,10 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     } else {
         crate::bank::board_read(&state, link.gen, MASTER, seen.as_read());
     }
+    if let Some(i) = decoded {
+        crate::profile::session_identity(&state, &link, t, &i);
+    }
+    state.ai_live.capture(t, Section::CclStep, &read, |r| (Diag::CclStep(r.step), r.info));
     read
 }
 
@@ -326,7 +368,25 @@ fn write_command(state: &AppState, installation: Option<&str>, value: &serde_jso
     let value = step_of(value)?;
     let PackAction { guard: _guard, link, bus } = PackAction::write(state, installation, MASTER, "ccl_write")?;
     let channel = on_bus(Action::WriteCclStep, bus)?;
-    run(state, &link, channel, value, expected)
+    let t = state.ai_live.ticket(link.gen, None, MASTER);
+    let r = crate::profile::with_session_identity(state, &link, t, |decoded| run(state, &link, channel, value, expected, decoded));
+    written(state, t, &r);
+    r
+}
+
+/// The live cache after a write under `t`: a verified read-back is the step now; a set that may have applied without a
+/// read-back leaves the section stale.
+fn written(state: &AppState, t: Option<crate::ai_live::Ticket>, r: &Result<CclSaved, String>) {
+    let Some(t) = t else { return };
+    match r {
+        Ok(s) => {
+            state.ai_live.diag(Section::CclStep, crate::ai_live::obs(t, Ok(Diag::CclStep(s.step)), None, None, crate::ai_live::ObsSource::ReadBack));
+        }
+        Err(e) if crate::ai_live::unverified(e, &["ccl-readback-failed", "ccl-readback-differs", "ccl-unknown"]) => {
+            state.ai_live.diag_unverified(&t, Section::CclStep);
+        }
+        Err(_) => {}
+    }
 }
 
 #[cfg(test)]
@@ -511,6 +571,51 @@ mod tests {
         assert_eq!(err(&save_as(&mut d, 10))["error"], "ccl-readback-failed");
     }
 
+    #[test]
+    fn r3_step_readback_replaces_pre_binding_step() {
+        let state = AppState::default();
+        let c = &state.ai_live;
+        c.begin(1, None, None);
+        c.roster(1, &[MASTER]);
+        let save = |down| written(&state, c.ticket(1, None, MASTER), &Ok(CclSaved { step: step(down), serial: "SYN-M".into() }));
+        save(10);
+        c.board_changed(1, MASTER, true, Some(7));
+        assert!(c.bound(1, MASTER, 7));
+        save(11);
+        let p = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        assert_eq!(openbms_read::live::snapshot(&c.copy(), &p, std::time::Instant::now())["firmware"][0]["board_checked"], true);
+    }
+
+    #[test]
+    fn r3_verified_step_uses_the_writing_sessions_identity() {
+        let state = AppState::default();
+        crate::new_link(&state, None);
+        let link = crate::link_now(&state);
+        let c = &state.ai_live;
+        c.roster(link.gen, &[MASTER]);
+        crate::profile::session_identity(&state, &link, c.ticket(link.gen, None, MASTER), &info(FULL_166));
+        let t = c.ticket(link.gen, None, MASTER);
+        let mut dev = script(0xFF, Ok(step(10)), vec![Ok(step(10))]);
+        let refs = facts(vec![board(0, "SYN-M", Some(true))]);
+        let session = crate::profile::with_session_identity(&state, &link, t, |decoded| {
+            IdSpy::record(&mut dev, decoded, |d| write_session(d, "A", "SYN-M", &refs, 10))
+        });
+        let result = session.result.unwrap();
+        assert!(result.is_ok());
+        written(&state, t, &result);
+        assert_eq!(c.copy().meta[&MASTER].diag[&Section::CclStep].build, Some(info(FULL_167)));
+    }
+
+    /// Round 2, C2: Full 1.6.6 has no CCL step: the read refuses, its 64/03 still reaches the cache.
+    #[test]
+    fn r2_the_masters_identity_counts_also_when_the_read_is_refused() {
+        let mut d = script(0xFF, Err(openbms_transport::SwitchFailure { sent: false, error: E::Closed }), vec![]);
+        d.info = Some(Ok(info(FULL_166)));
+        let mut spy = IdSpy::new(&mut d);
+        assert!(read_session(&mut spy).is_err());
+        assert_eq!(spy.info, Some(info(FULL_166)));
+    }
+
     /// What String 2 showed of the board leaves the read session also when the session is refused after it: a blank
     /// String 2 then a silent 64/07 still reports the blank board; no answer reports nothing.
     #[test]
@@ -534,7 +639,7 @@ mod tests {
     #[test]
     fn a_read_shows_only_a_confirmed_value() {
         let mut d = script(0x00, Ok(step(1)), vec![Ok(step(7))]);
-        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(7), serial: Some("SYN-M".into()) }));
+        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(7), serial: Some("SYN-M".into()), info: Some(info(FULL_167)) }));
         assert_eq!(d.sent, ["64/03", "64/07"]);
         // silence, a malformed answer, a refusal: an error, never the default 1
         for (r, key) in [(E::Timeout(Duration::from_millis(1)), "ccl-no-answer"), (E::Proto(openbms_proto::Error::Layout("x")), "ccl-malformed"), (E::Proto(openbms_proto::Error::Rtn(4)), "ccl-read-refused")] {
@@ -571,10 +676,10 @@ mod tests {
         let link = crate::link_now(&state);
         crate::bank::begin(&state, link.gen, false, None);
         // no master profile on this link: refused before any frame, also with the right serial
-        assert_eq!(run(&state, &link, Channel::Uart1, 10, "SYN-M").unwrap_err(), uart1_refusal("ccl-no-cap"));
+        assert_eq!(run(&state, &link, Channel::Uart1, 10, "SYN-M", &mut None).unwrap_err(), uart1_refusal("ccl-no-cap"));
         // „Nur ansehen“ writes nothing
         let view = Link { installation: None, ..link };
-        assert!(run(&state, &view, Channel::Uart1, 10, "SYN-M").unwrap_err().contains("view only"));
+        assert!(run(&state, &view, Channel::Uart1, 10, "SYN-M", &mut None).unwrap_err().contains("view only"));
     }
 
     /// The master on RS485-1/2: the same script, the ASCII side only (no binary service, no Group0 read).
@@ -647,7 +752,7 @@ mod tests {
         assert_eq!(d.sent.iter().filter(|s| s.starts_with("64/08")).count(), 1);
         // a confirmed read over RS485-1/2
         let mut d = uart0(Ok(step(1)), vec![Ok(step(4))]);
-        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(4), serial: Some("SYN-M".into()) }));
+        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(4), serial: Some("SYN-M".into()), info: Some(info(FULL_167)) }));
     }
 
     #[test]

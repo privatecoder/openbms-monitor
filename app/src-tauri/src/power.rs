@@ -26,7 +26,7 @@ pub(crate) trait PowerDev: Dev {
     /// returns when the restart was sent (no answer expected)
     fn restart(&mut self, address: u8) -> openbms_transport::Result<Instant>;
     fn clock(&mut self, address: u8) -> openbms_transport::Result<BmsTime>;
-    fn set_clock(&mut self, address: u8, time: BmsTime) -> openbms_transport::Result<()>;
+    fn set_clock(&mut self, address: u8, time: BmsTime) -> Result<(), openbms_transport::SwitchFailure>;
     /// one command answered with an empty RTN 00 (`Act::frame`)
     fn frame(&mut self, address: u8, act: Act) -> openbms_transport::Result<()>;
 }
@@ -41,8 +41,8 @@ impl PowerDev for Conn<'_> {
     fn clock(&mut self, address: u8) -> openbms_transport::Result<BmsTime> {
         self.c.clock(address)
     }
-    fn set_clock(&mut self, address: u8, time: BmsTime) -> openbms_transport::Result<()> {
-        self.c.set_clock(address, time)
+    fn set_clock(&mut self, address: u8, time: BmsTime) -> Result<(), openbms_transport::SwitchFailure> {
+        self.c.set_clock_phased(address, time)
     }
     fn frame(&mut self, address: u8, act: Act) -> openbms_transport::Result<()> {
         act.frame(self.c, address)
@@ -137,6 +137,17 @@ pub(crate) fn power_error(e: openbms_transport::Error) -> String {
     }
 }
 
+/// A clock set's error after its frame went out (`"sent": true`, which the UI ignores): a word keeps its kind and
+/// word, any other text becomes „no answer“ (the set may have taken effect; the read state shows it).
+pub(crate) fn sent(text: String) -> String {
+    let mut v = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v @ serde_json::Value::Object(_)) => v,
+        _ => serde_json::json!({ "kind": "uart1", "error": "power-no-answer" }),
+    };
+    v["sent"] = serde_json::json!(true);
+    v.to_string()
+}
+
 /// A refused restart: RTN 08 is the Full line's „the SOC could not be saved first, no restart“ (never retried); every
 /// other error as `power_error`.
 pub(crate) fn restart_error(e: openbms_transport::Error) -> String {
@@ -223,19 +234,26 @@ fn command(dev: &mut impl PowerDev, address: u8, fw: &access::Facts, act: Act) -
         // once, no retry: a timeout proves nothing either way
         Act::Restart => dev.restart(address).map(Done::Restarted).map_err(restart_error),
         Act::SetClock(time) => {
-            dev.set_clock(address, time).map_err(power_error)?;
-            dev.clock(address).map(Done::Clock).map_err(power_error)
+            // the error says whether the set frame may have taken effect (`sent`): its answer lost or broken, or any
+            // read-back failure after it was taken; a refusal of the frame took nothing
+            dev.set_clock(address, time).map_err(|failure| {
+                let open = failure.unclear();
+                let text = power_error(failure.error);
+                if open { sent(text) } else { text }
+            })?;
+            dev.clock(address).map(Done::Clock).map_err(|e| sent(power_error(e)))
         }
         act => dev.frame(address, act).map(|_| Done::Taken).map_err(power_error),
     }
 }
 
 /// The clock of a pack over the CAN socket, free like on RS485-1/2 (no identity, no lock), only with the image flag.
-pub(crate) fn clock(state: &AppState, link: &Link, address: u8) -> Result<BmsTime, String> {
+/// The outer error: refused before anything was sent; the inner one: the read's own, typed (`power_error` for the UI).
+pub(crate) fn clock(state: &AppState, link: &Link, address: u8) -> Result<openbms_transport::Result<BmsTime>, String> {
     if !crate::profile::power_rtc(state, link, address) {
         return Err(uart1_refusal("power-unsupported"));
     }
-    with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(c.clock(address).map_err(power_error)))?
+    with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(c.clock(address)))
 }
 
 /// One command over the CAN socket; the caller holds the pack's reservation (a restart until its comeback watch ends).
@@ -309,9 +327,11 @@ mod tests {
             self.sent.push("clock");
             self.read_back.take().expect("one read-back")
         }
-        fn set_clock(&mut self, _address: u8, _time: BmsTime) -> openbms_transport::Result<()> {
+        fn set_clock(&mut self, address: u8, time: BmsTime) -> Result<(), openbms_transport::SwitchFailure> {
+            use openbms_transport::SwitchFailure;
+            openbms_proto::memory::set_clock_request(address, time).map_err(|e| SwitchFailure { sent: false, error: e.into() })?;
             self.sent.push("set_clock");
-            self.answer.take().expect("one command")
+            self.answer.take().expect("one command").map_err(|error| SwitchFailure { sent: true, error })
         }
         fn frame(&mut self, _address: u8, _act: Act) -> openbms_transport::Result<()> {
             self.sent.push("frame");
@@ -447,6 +467,37 @@ mod tests {
         d.bank.strings2.insert(4, Some(raw("SYN-1")));
         let s = session(&mut d, "A", 1, "SYN-1", &facts(vec![board(1, "SYN-1", Some(true)), board(4, "SYN-1", Some(true))]), &fw(), Act::Restart);
         check(&mut d, s, "duplicate");
+    }
+
+    #[test]
+    fn r3_clock_local_calendar_error_was_never_sent() {
+        let mut d = script(0xF7, Ok(()));
+        let e = run(&mut d, Act::SetClock(BmsTime { month: 13, ..TIME })).result.unwrap().unwrap_err();
+        assert!(!crate::bms_memory::power_set_open(&e));
+        assert!(d.sent.is_empty());
+    }
+
+    #[test]
+    fn r3_clock_lost_acknowledgement_is_open() {
+        for failure in [E::Closed, E::Io(std::io::ErrorKind::BrokenPipe.into())] {
+            let mut d = script(0xF7, Err(failure));
+            let e = run(&mut d, Act::SetClock(TIME)).result.unwrap().unwrap_err();
+            assert!(crate::bms_memory::power_set_open(&e));
+        }
+    }
+
+    /// Round 2, C10: a clock set that went out stays open whatever its read-back says (RTN 05, a broken answer, a lost
+    /// link); a refusal of the set itself sent nothing it took.
+    #[test]
+    fn r2_a_clock_set_after_its_frame_stays_open() {
+        for back in [E::Proto(openbms_proto::Error::Rtn(0x05)), E::Proto(openbms_proto::Error::Layout("x")), E::Closed] {
+            let mut d = script(0xF7, Ok(()));
+            d.read_back = Some(Err(back));
+            let e = run(&mut d, Act::SetClock(TIME)).result.unwrap().unwrap_err();
+            assert!(crate::bms_memory::power_set_open(&e), "{e}");
+        }
+        let mut d = script(0xF7, Err(E::Proto(openbms_proto::Error::Rtn(0x05))));
+        assert!(!crate::bms_memory::power_set_open(&run(&mut d, Act::SetClock(TIME)).result.unwrap().unwrap_err()));
     }
 
     #[test]

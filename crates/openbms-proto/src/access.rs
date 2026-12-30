@@ -192,6 +192,19 @@ pub fn positive_build(patch: Patch, flags: Option<u8>) -> bool {
 /// leave the direction to the checked switch texts.
 pub const BUILD_POLARITY: [(u8, u8); 2] = [(0, G0_POWER_LOCK), (0, G0_EXTENDED_OFF)];
 
+/// The hard stop a Group0 chooses in a configurable build (image flag bit 7), as `access.ts` `hardStopChoice`: bit 7 at
+/// 1 takes the build's default (image flag bit 0), else bit 6 is the explicit choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HardStopChoice {
+    pub enabled: bool,
+    pub inherited: bool,
+}
+
+pub fn hard_stop_choice(group0: u8, flags: u8) -> HardStopChoice {
+    let inherited = group0 & (1 << G0_HARD_STOP_INHERIT) != 0;
+    HardStopChoice { enabled: if inherited { flags & (1 << FLAG_HARD_STOP_ON) != 0 } else { group0 & (1 << G0_HARD_STOP) != 0 }, inherited }
+}
+
 /// Whether Group0 bit `bit` acts at 1 where the routes are written for 0: bit 4 (the extended off) always, bit 3 (power
 /// and clock) in a positive build (`positive_build`).
 pub fn inverted(group: u8, bit: u8, patch: Patch, flags: Option<u8>) -> bool {

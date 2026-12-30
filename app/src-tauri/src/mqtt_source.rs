@@ -290,6 +290,9 @@ pub enum Effect {
     /// after the boot's `NewBoot`, so it lands in the resulting generation; `t`: the add-on's time of the read
     /// each part with the add-on's own time of that read
     Firmware { address: u8, device: Option<(DeviceSeen, i64)>, identity: Option<(openbms_read::catalog::ExtSeen, i64)> },
+    /// the master's CCL step as the add-on read it (with its time), or None: withdrawn in this boot; for the live cache,
+    /// after the boot's `NewBoot`
+    Ccl(Option<(CclStep, i64)>),
     RoundEnd,
 }
 
@@ -313,6 +316,10 @@ pub struct Feeder {
     /// per pack the add-on's time of the device info and of the identity last handed to the live cache in this boot:
     /// a repeated or older part is not handed on again (its age stays the first receipt's)
     firmware_t: BTreeMap<u8, (Option<i64>, Option<i64>)>,
+    /// the add-on's time of the master's CCL step last handed to the live cache in this boot (a repeat is not handed on)
+    ccl_t: Option<i64>,
+    /// the master's identity last handed to the live cache in this boot: only another one resets `ccl_t`
+    ccl_identity: Option<openbms_read::catalog::ExtSeen>,
     skew: Option<i64>,
     sent_view: Option<FeedView>,
     sent_at_mono: i64,
@@ -389,6 +396,8 @@ impl Feeder {
             self.packs.clear();
             // the order of the new boot's reads starts again (its clock may have restarted)
             self.firmware_t.clear();
+            self.ccl_t = None;
+            self.ccl_identity = None;
             self.measured = false;
             // the offset belongs to the boot's clock: known again with this boot's first pack message (a retained meta
             // carries no usable time)
@@ -416,6 +425,7 @@ impl Feeder {
                 Some((v, t)) => (entry.ccl, entry.ccl_at) = (Some(v), Some(t)),
                 None => (entry.ccl, entry.ccl_at) = (None, None),
             }
+            let ccl_now = entry.ccl.zip(entry.ccl_at);
             if let Some(part) = &p.params {
                 self.params(p.address, part);
             }
@@ -429,8 +439,26 @@ impl Feeder {
             };
             let device = p.device.as_ref().and_then(|d| d.value.as_ref().ok().map(|v| (crate::ai_live::device_of(v), d.t))).filter(|d| newer(d.1, &mut last.0));
             let identity = p.identity.as_ref().and_then(|d| d.value.as_ref().ok().map(|i| (crate::ai_live::info_seen(i), d.t))).filter(|i| newer(i.1, &mut last.1));
+            // A first identity can follow a step. Only replacing an existing identity drops the step in the cache.
+            let changed_identity = p.address == 0 && identity.as_ref().is_some_and(|(s, _)| self.ccl_identity.replace(*s).is_some_and(|old| old != *s));
             if device.is_some() || identity.is_some() {
                 out.push(Effect::Firmware { address: p.address, device, identity });
+            }
+            // the master's step for the live cache, after the message's identity (another identity ends the step read
+            // under the old one, so this message's step is handed on again): a newer reading, or its withdrawal; a repeat
+            // under the same identity keeps its first receipt
+            if p.address == 0 {
+                match (ccl_now, self.ccl_t) {
+                    (Some((v, t)), last) if changed_identity || last.is_none_or(|l| t > l) => {
+                        self.ccl_t = Some(t);
+                        out.push(Effect::Ccl(Some((v, t))));
+                    }
+                    (None, Some(_)) => {
+                        self.ccl_t = None;
+                        out.push(Effect::Ccl(None));
+                    }
+                    _ => {}
+                }
             }
         }
         if !self.master_sent {
@@ -632,6 +660,8 @@ pub(crate) fn take_over(state: &AppState, installation: Option<&str>) -> u64 {
     new_link(state, installation.map(str::to_owned));
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
+    // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
+    state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
     if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
         h.connected_on(id, "mqtt", gen);
@@ -749,6 +779,8 @@ fn new_boot(state: &AppState, installation: Option<&str>) -> u64 {
     new_link(state, installation.map(str::to_owned));
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
+    // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
+    state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
     if let (Some(id), Ok(mut h)) = (installation, state.history.lock()) {
         h.connected_on(id, "mqtt", gen);
@@ -803,6 +835,17 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
                 }
             }
         }
+        Effect::Ccl(step) => match step {
+            // never stored; the add-on's time of the read is the observation's, receipt only its local age
+            Some((s, t)) => {
+                if let Some(tk) = state.ai_live.ticket(*gen, None, 0) {
+                    let mut o = crate::ai_live::obs(tk, Ok(crate::ai_live::Diag::CclStep(s)), None, None, crate::ai_live::ObsSource::Feed);
+                    o.obs.at_ms = t;
+                    state.ai_live.diag(crate::ai_live::Section::CclStep, o);
+                }
+            }
+            None => state.ai_live.withdraw(*gen, 0, crate::ai_live::Section::CclStep),
+        },
         Effect::MasterSerial(serial) => {
             if let Some(inst) = installation {
                 crate::can_master_check(state, *gen, inst, &serial);
@@ -1053,6 +1096,92 @@ mod tests {
         assert_eq!(fw(&e), Some((None, Some(95))), "an older device info is not taken over a newer one");
         let e = f.handle("seplos/openbms/v1/meta", &meta("b2", true, packs(1, 1)), 0, 3);
         assert_eq!(fw(&e), Some((Some(1), Some(1))), "a restarted add-on's clock starts again");
+    }
+
+    /// The live cache gets the master's step with the add-on's time, once per reading; a withdrawal in the same boot
+    /// clears it; a slave's step is never the master's.
+    #[test]
+    fn the_masters_feed_step_reaches_the_live_cache_once_and_is_withdrawn() {
+        let mut f = Feeder::new("seplos");
+        let with = |ccl: Value| json!([{"addr": 0, "maint": {"t": 1, "hex": ext_identity(0x001F)}, "ccl": ccl},
+            {"addr": 1, "maint": {"t": 1, "hex": ext_identity(0x001F)}, "ccl": {"t": 7_000, "hex": "0105010114"}}]);
+        let ccl = |e: &[Effect]| e.iter().filter_map(|x| if let Effect::Ccl(s) = x { Some(s.map(|(c, t)| (c.down, t))) } else { None }).collect::<Vec<_>>();
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(json!({"t": 5_000, "hex": "010a010114"}))), 0, 0);
+        assert_eq!(ccl(&e), vec![Some((10, 5_000))], "the master's only");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(json!({"t": 5_000, "hex": "010a010114"}))), 0, 1);
+        assert!(ccl(&e).is_empty(), "a repeat keeps its first receipt");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(Value::Null)), 0, 2);
+        assert_eq!(ccl(&e), vec![None]);
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(Value::Null)), 0, 3);
+        assert!(ccl(&e).is_empty());
+    }
+
+    /// A message with a new identity and the master's step hands the identity on first, then the step again (C6): the
+    /// identity ends the step read under the old build, and the step of this message lands after it.
+    #[test]
+    fn a_new_identity_comes_before_the_step_of_the_same_message() {
+        let mut f = Feeder::new("seplos");
+        let with = |it: i64, caps: u16| json!([{"addr": 0, "maint": {"t": it, "hex": ext_identity(caps)}, "ccl": {"t": 5_000, "hex": "010a010114"}}]);
+        let kinds = |e: &[Effect]| e.iter().filter_map(|x| match x { Effect::Firmware { .. } => Some("fw"), Effect::Ccl(_) => Some("ccl"), _ => None }).collect::<Vec<_>>();
+        assert_eq!(kinds(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(1, 0x001F)), 0, 0)), ["fw", "ccl"]);
+        assert!(kinds(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(1, 0x001F)), 0, 1)).is_empty(), "a repeat");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(2, 0x003F)), 0, 2);
+        assert_eq!(kinds(&e), ["fw", "ccl"], "the same step again, after the new identity");
+        // in the cache, in that order: the step survives the identity of its own message
+        let c = crate::ai_live::Cache::default();
+        c.begin(1, Some("a".into()), None);
+        c.roster(1, &[0]);
+        for x in &e {
+            match x {
+                Effect::Firmware { identity: Some((seen, t)), .. } => {
+                    let tk = c.ticket(1, None, 0).unwrap();
+                    c.identity(&tk, *seen, crate::ai_live::ObsSource::Feed, std::time::Instant::now(), *t);
+                }
+                Effect::Ccl(Some((s, _))) => {
+                    let tk = c.ticket(1, None, 0).unwrap();
+                    assert!(c.diag(crate::ai_live::Section::CclStep, crate::ai_live::obs(tk, Ok(crate::ai_live::Diag::CclStep(*s)), None, None, crate::ai_live::ObsSource::Feed)));
+                }
+                _ => {}
+            }
+        }
+        assert!(c.copy().meta[&0].diag.contains_key(&crate::ai_live::Section::CclStep));
+    }
+
+    #[test]
+    fn r3_first_identity_preserves_step_receipt_and_withdrawal() {
+        let step = json!({"t": 5_000, "hex": "010a010114"});
+        for withdraw in [true, false] {
+            let mut f = Feeder::new("seplos");
+            let first = json!([{"addr": 0, "ccl": step}]);
+            let next = if withdraw { Value::Null } else { step.clone() };
+            let second = json!([{"addr": 0, "maint": {"t": 2, "hex": ext_identity(0x001F)}, "ccl": next}]);
+            let feed = |f: &mut Feeder, packs| f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs), 0, 0);
+            let mut current = None;
+            let mut receipts = 0;
+            for batch in [first, second] {
+                for effect in feed(&mut f, batch) {
+                    if let Effect::Ccl(value) = effect {
+                        receipts += usize::from(value.is_some());
+                        current = value;
+                    }
+                }
+            }
+            assert_eq!(current.is_none(), withdraw);
+            assert_eq!(receipts, 1);
+        }
+    }
+
+    /// Round 2, C6/N4: only another identity resets the step's dedup. Same identity bytes re-read later: a withdrawal is
+    /// still handed on, a repeated step is not (its age stays the first receipt's).
+    #[test]
+    fn r2_a_reread_identity_keeps_withdrawal_and_dedup() {
+        let mut f = Feeder::new("seplos");
+        let with = |it: i64, ccl: Value| json!([{"addr": 0, "maint": {"t": it, "hex": ext_identity(0x001F)}, "ccl": ccl}]);
+        let ccl = |e: &[Effect]| e.iter().filter_map(|x| if let Effect::Ccl(s) = x { Some(s.map(|(c, _)| c.down)) } else { None }).collect::<Vec<_>>();
+        let step = json!({"t": 5_000, "hex": "010a010114"});
+        assert_eq!(ccl(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(1, step.clone())), 0, 0)), vec![Some(10)]);
+        assert!(ccl(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(2, step)), 0, 1)).is_empty(), "the same reading under the same identity");
+        assert_eq!(ccl(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(3, Value::Null)), 0, 2)), vec![None], "withdrawn");
     }
 
     #[test]

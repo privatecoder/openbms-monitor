@@ -20,6 +20,18 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - `current_a` is the effective current (the idle current while the reported one is 0); `reported_current_a` is the raw one. An energy counter of 650.0 kWh is ambiguous: the firmware sends that once the counter reaches 6500 kWh (`energy_*_saturated: true`).
 - `firmware` lists what this connection saw of each address: the OEM version (0x51), the CAN protocol by catalog code and label (an unknown text is `unknown`), and the EXT identity (`state`: proven, negative or undecided; actual flags and capabilities apart from `catalog_*`; an unlisted build only as `build_ref`). `board_checked: false` means it was seen before this connection's serial read bound the board. With a restricted share only addresses the bank check covers are listed (`covered`), none whose board just changed.
 - `recording` is the recorder of this connection and installation (target, held and why, the rows it saved); null otherwise.
+- `firmware[].diagnostics` says per address which diagnostic sections the user's own reads filled on this connection (`ok`, `not_read`, `unsupported`, `read_failed`, `stale`); `firmware[].hard_stop` gives the hard stop as far as known: fixed by the build (from its image flag), or for a configurable build only with a Group0 read under the same build (`effective: "unknown"` otherwise), and the poll's own sighting apart (`observed_on_link_t_ms`).
+- `master` is what this connection read of the master (address 0): profile (`kind`, `release`, release `gates`, `gates_stale`), the marker apart with its own age and source (`marker_open: true` after a set or clear whose outcome nothing read; `slaves` null when unread), and the CCL step's summary (`down_a` null when not read; no default is put in).
+
+## Diagnostics of one pack
+- `pack_diagnostics(pack, section)` returns one section as the user's own last read in the app gave it: `full_detection`, `soc_snapshot`, `ccl_step` (the master only), `access`, `memory`, `calibration`, `soc_store`, `clock`, `parameters`. It never asks the pack: `not_read` means nobody read it on this connection and board; ask the user to read it in the app.
+- `status`: `ok`; `not_read`; `unsupported` with `reason` (`capability`: the pack's identity does not announce it, `bus`: the connection's bus does not carry it, `feed_v1`: the Home Assistant feed carries no such read, `master_only`); `read_failed` with `fail` (`silent`, `refused`, `malformed`); `stale` with `stale_reasons` (each cause apart: `write_unverified`: a set that may have applied without a read-back, `group0_write`, `inputs_changed`, `newer_snapshot`: a later snapshot's evaluated mode contradicts the detail). Age alone never makes a section stale.
+- Each section has its own `t`/`t_ms` and `age_s`; a snapshot's setting and limits their own `detail_t_ms`. `release` (or `build_ref` for an unlisted build) names the build it was read under; a section read under another build is dropped when the pack reports a new identity, and everything of a board when the board changes.
+- `soc_snapshot`: the native validity gate is decidable only from a low byte of 30 or more (`indeterminate` below); the EXT tail is the last evaluation and can lag a setting just saved.
+- `soc_store`: the stored SOC only from the copy the pack would boot from, when the build vouches for the records, it is valid and its full capacity is above 0; `stored_minus_live_pp` uses the same reply's live SOC; the full-width energy counters only with their own capability bit (use them when `energy_*_saturated` is true); `vs_telemetry` only while the poll's telemetry is fresh.
+- `calibration`: each page with its own outcome; `differs` lists the fields of each stored copy that differ from the active one (null when a page is missing); no raw record bytes.
+- `clock`: `drift_s` against the computer's clock at the read, only for a valid clock whose local time is one instant here (`drift: "ambiguous"` in a daylight-saving fold, `"nonexistent"` in a gap).
+- `access`: the routes of the connection's channel with state and reasons (as the app names them), the other channels only counted; `inputs` says whether Group0/Group7 and a proof were known.
 
 ## Units and signs
 - Units are in the field names: `_a` ampere, `_v` volt, `_mv` millivolt, `_pct` percent, `_c` degree Celsius, `_ah` ampere-hours, `_s` seconds.
@@ -33,7 +45,7 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - Group0 switch bits 3..7 of a parameter block depend on the firmware it was read under; they are returned raw and marked `firmware_dependent`.
 
 ## Which tool for which question
-- Current state: `live_state` (the running app, from memory) or `latest_values` (last recorded rows).
+- Current state: `live_state` (the running app, from memory) or `latest_values` (last recorded rows). A diagnostic the user read in the app: `pack_diagnostics`.
 - Development over days: `health_report` (spread, rest spread, cycles, temperature, pair shares) and `daily_summary` (Ah charged and discharged).
 - A closer look: `history_series` (charts), `history_rows` (single rows), `events` (alarms with start and end), `cell_analysis` (cells at top and bottom of charge, balancing).
 - Use the opaque snapshot id returned by `parameter_snapshots` or `installation_overview` for `parameter_snapshot` and `compare_to`. List again after a server restart or a scope change. Different references may identify the same snapshot.
