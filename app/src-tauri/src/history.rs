@@ -1471,6 +1471,9 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
             });
             g.n += w;
             g.rows += 1;
+            if g.session != r.get::<_, i64>(3)? {
+                g.session = 0;
+            }
             for (i, sum) in g.counts.iter_mut().enumerate() {
                 add_count(sum, r.get(25 + i)?);
             }
@@ -1557,6 +1560,9 @@ fn compact_system(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
             let g = groups.entry(key).or_insert_with(|| (r.get(2).unwrap_or(0), 0, vec![Acc::default(); 8], None, None, [None; 4], 0, r.get(18).unwrap_or(None)));
             g.1 += w;
             g.6 += 1;
+            if g.0 != r.get::<_, i64>(2)? {
+                g.0 = 0;
+            }
             for (i, acc) in g.2.iter_mut().enumerate() {
                 acc.add(r.get(4 + i)?, w);
             }
@@ -1766,13 +1772,13 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
         .prepare(&format!(
             "SELECT t, pack, current, soc, voltage, remaining, cycles, ambient, mosfet, cells, temps, n, spread_lo, spread_hi, i_lo, i_hi,
                balancing, bal_rows, bal_n, cell_max, cell_min, res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off,
-               port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, temp_max, temp_min, full_t, soh_t, e_chg_t, e_dis_t FROM pack
+               port_sum, port_n, full_last, soh_last, e_chg_last, e_dis_last, temp_max, temp_min, full_t, soh_t, e_chg_t, e_dis_t, session FROM pack
              WHERE {in_site} AND pack IN ({pack_list}) AND t >= ?2 AND t <= ?3 ORDER BY t, pack"
         ))
         .map_err(e2s)?;
     let mut ss = db
         .prepare(&format!(
-            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault, n FROM system
+            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl_sum, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault, n, session FROM system
              WHERE {in_site} AND ?4 AND t >= ?2 AND t <= ?3 ORDER BY t"
         ))
         .map_err(e2s)?;
@@ -1804,7 +1810,8 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             // the extremes as stored: a minute row's coldest and warmest sensor, not those of its averaged sensors
             "temp_max": f(r.get(38)?, 10.0), "temp_min": f(r.get(39)?, 10.0),
         });
-        Ok((t, json!({ "t": t, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
+        // the row's session as an export-local key (0: none known), so an import keeps which rows were recorded together
+        Ok((t, json!({ "t": t, "session": r.get::<_, i64>(44)?, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
     };
     let sys_json = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
         let t: i64 = r.get(0)?;
@@ -1820,7 +1827,7 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
                 None => Value::Null,
             },
         });
-        Ok((t, json!({ "t": t, "system": { "values": v, "error": null } })))
+        Ok((t, json!({ "t": t, "session": r.get::<_, i64>(17)?, "system": { "values": v, "error": null } })))
     };
 
     match format {
@@ -2004,6 +2011,26 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
     let mut last_status: HashMap<u8, i64> = HashMap::new();
     // events added from status lines, `event` lines and the events file: a session with any of them is kept
     let mut events_added = 0;
+    // the export's sessions (its own keys) each get one of their own here; rows without one (an older export) and a
+    // minute of several sessions are of no known session (0)
+    let mut row_sessions: HashMap<i64, i64> = HashMap::new();
+    // the span of the rows of no known session: this import's own session covers them and its events
+    let mut unowned = (i64::MAX, i64::MIN);
+    let bus_now = std::cell::RefCell::new(String::new());
+    let mut row_session = |tx: &rusqlite::Transaction, v: &Value| -> Result<i64, String> {
+        match v["session"].as_i64() {
+            None | Some(0) => Ok(0),
+            Some(k) => match row_sessions.get(&k) {
+                Some(s) => Ok(*s),
+                None => {
+                    tx.execute("INSERT INTO sessions(site, bus, source) VALUES(?1, ?2, ?3)", params![site, bus_now.borrow().as_str(), name]).map_err(e2s)?;
+                    let id = tx.last_insert_rowid();
+                    row_sessions.insert(k, id);
+                    Ok(id)
+                }
+            },
+        }
+    };
     let lines: Box<dyn Iterator<Item = std::io::Result<String>>> = match file {
         Some(f) => Box::new(std::io::BufReader::new(std::fs::File::open(f).map_err(|e| format!("{}: {e}", f.display()))?).lines()),
         None => Box::new(std::iter::empty()),
@@ -2024,6 +2051,7 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
         };
         let wrote = if let Some(bus) = v["start"]["bus"].as_str() {
             tx.execute("UPDATE sessions SET bus = ?2 WHERE id = ?1", params![session, bus]).map_err(e2s)?;
+            *bus_now.borrow_mut() = bus.to_string();
             false
         } else if v["pack"].is_object() {
             // a pack address the protocol has (0..=15), else the line is skipped, never taken for pack 0
@@ -2035,13 +2063,22 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
                 last_status.entry(a).and_modify(|x| *x = (*x).max(t)).or_insert(t);
             }
             events_added += track_events(tx, &mut open, session, t, a, &v["pack"], Some(site)).map_err(e2s)?;
-            let w = insert_pack(tx, site_key, session, t, a, &v["pack"], true).map_err(e2s)?;
+            let s = row_session(tx, &v)?;
+            let w = insert_pack(tx, site_key, s, t, a, &v["pack"], true).map_err(e2s)?;
+            if w && s == 0 {
+                unowned = (unowned.0.min(t), unowned.1.max(t));
+            }
             if w {
                 seen_packs.insert(a);
             }
             w
         } else if v["system"].is_object() {
-            insert_system(tx, site_key, session, t, &v["system"], true).map_err(e2s)?
+            let s = row_session(tx, &v)?;
+            let w = insert_system(tx, site_key, s, t, &v["system"], true).map_err(e2s)?;
+            if w && s == 0 {
+                unowned = (unowned.0.min(t), unowned.1.max(t));
+            }
+            w
         } else if v["event"].is_object() {
             // the same address check as for pack lines
             if !valid_event_pack(&v["event"]) {
@@ -2077,14 +2114,26 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
     // the span and the packs also from the events added here: a file of status lines only is still listed
     let (ev_first, ev_last): (Option<i64>, Option<i64>) =
         tx.query_row("SELECT MIN(start), MAX(COALESCE(end, start)) FROM events WHERE session = ?1", [session], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e2s)?;
-    let first = [stats.from, ev_first].into_iter().flatten().min();
-    let last = [stats.to, ev_last].into_iter().flatten().max();
+    let rows0 = (unowned.0 <= unowned.1).then_some(unowned);
+    let first = [rows0.map(|r| r.0), ev_first].into_iter().flatten().min();
+    let last = [rows0.map(|r| r.1), ev_last].into_iter().flatten().max();
     tx.execute("UPDATE sessions SET first = ?2, last = ?3 WHERE id = ?1", params![session, first, last]).map_err(e2s)?;
+    // the sessions of the export's rows: their spans from their rows, none kept without one
+    for id in row_sessions.values() {
+        let (first, last): (Option<i64>, Option<i64>) = tx
+            .query_row("SELECT MIN(t), MAX(t) FROM (SELECT t FROM pack WHERE session = ?1 UNION ALL SELECT t FROM system WHERE session = ?1)", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(e2s)?;
+        if first.is_none() {
+            tx.execute("DELETE FROM sessions WHERE id = ?1", [id]).map_err(e2s)?;
+        } else {
+            tx.execute("UPDATE sessions SET first = ?2, last = ?3 WHERE id = ?1", params![id, first, last]).map_err(e2s)?;
+        }
+    }
     for a in seen_packs {
         tx.execute("INSERT OR IGNORE INTO site_packs(site, pack) VALUES(?1, ?2)", params![site, a]).map_err(e2s)?;
     }
     tx.execute("INSERT OR IGNORE INTO site_packs(site, pack) SELECT ?1, pack FROM events WHERE session = ?2", params![site, session]).map_err(e2s)?;
-    if stats.rows == 0 && events_added == 0 {
+    if rows0.is_none() && events_added == 0 {
         tx.execute("DELETE FROM sessions WHERE id = ?1", [session]).map_err(e2s)?;
     }
     stats.events = events_added;
@@ -3336,6 +3385,52 @@ mod tests {
         h.import(&out, "inst-c").unwrap();
         assert_eq!(state_rows(&path, "inst-c"), merged);
         assert_eq!(system_state_rows(&path, "inst-c"), sys);
+    }
+
+    /// Rows keep which of them were recorded in one session: an export names each row's session and the import gives
+    /// each its own; rows without (an older export) and a minute of two sessions are of no known session (0), so
+    /// nothing takes them for one moment of the bank (review C5).
+    #[test]
+    fn sessions_stay_apart_through_export_import_and_compaction() {
+        let (path, mut h) = temp_db("sessions");
+        h.set_settings(Settings { enabled: true, keep_full_days: 1, ..Settings::default() }).unwrap();
+        let base = 10 * DAY_MS;
+        h.connected("gw", "can");
+        h.pack(base + 1_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        h.pack(base + 2 * MINUTE_MS + 1_000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+        // a reconnect within the minute: pack 2 answers in both sessions
+        h.connected("gw", "pack");
+        h.pack(base + 2 * MINUTE_MS + 30_000, 2, &pack_update(2, 1.0, &[3.3], &[]));
+        h.pack(base + 5 * MINUTE_MS + 1_000, 1, &pack_update(1, 1.0, &[3.3], &[]));
+        let sessions = |site: &str| -> Vec<(u8, i64, i64)> {
+            reader(&path)
+                .unwrap()
+                .prepare("SELECT pack, t, session FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) ORDER BY t")
+                .unwrap()
+                .query_map([site], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let live = sessions("gw");
+        assert_ne!(live[0].2, live[3].2);
+        let out = path.parent().unwrap().join("sessions.jsonl");
+        export(&reader(&path).unwrap(), "gw", 0, i64::MAX, &[1, 2], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-copy").unwrap();
+        let copy = sessions("inst-copy");
+        let same = |a: &[(u8, i64, i64)]| (a[0].2 == a[1].2, a[1].2 == a[2].2, a[0].2 == a[3].2);
+        assert_eq!(same(&copy), same(&live), "the same sessions apart as in the source");
+        assert!(copy.iter().all(|r| r.2 != 0));
+        // the minute of the reconnect compacted: no known session
+        h.maintain(base + 3 * DAY_MS);
+        let compacted = sessions("gw");
+        assert_eq!(compacted.iter().find(|r| r.0 == 2).map(|r| r.2), Some(0));
+        assert!(compacted.iter().filter(|r| r.0 == 1).all(|r| r.2 != 0));
+        // an older export names no session
+        let old = path.parent().unwrap().join("old-sessions.jsonl");
+        std::fs::write(&old, format!("{}\n", json!({ "t": 7_001, "pack": pack_update(3, 1.0, &[3.3], &[]) }))).unwrap();
+        h.import(&old, "inst-old").unwrap();
+        assert_eq!(sessions("inst-old").iter().map(|r| r.2).collect::<Vec<_>>(), vec![0]);
     }
 
     /// Reaggregation never moves a last value backwards (each keeps its own time, also through an export) and keeps the

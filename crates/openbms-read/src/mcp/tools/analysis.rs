@@ -355,7 +355,8 @@ pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
         Some("missing_inputs")
     } else if bank.iter().any(|b| !b.3) {
         Some("board_unclear")
-    } else if sessions.len() > 1 {
+    } else if sessions.len() > 1 || sessions.contains(&Some(0)) {
+        // session 0: a row of no known session (an older export, a minute across a reconnect)
         Some("mixed_sessions")
     } else {
         None

@@ -1087,6 +1087,24 @@ fn the_state_columns_are_exposed() {
     assert!(day["full_ah_end_t_ms"].as_i64().is_some_and(|x| x >= base));
 }
 
+/// A row of no known session (an older export, a minute across a reconnect) is never taken for one moment of the bank
+/// (review C5).
+#[test]
+fn cell_limits_take_no_row_of_unknown_session_for_the_bank() {
+    let dir = crate::fixture::temp_dir("tools-cell-session0");
+    crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    m.execute("UPDATE place SET cell_type = '{\"cell\":\"eve-lf280k-rev-b-2021\",\"parallel\":2}' WHERE installation = 'inst-a' AND address = 1", []).unwrap();
+    m.execute("DELETE FROM boards WHERE installation = 'inst-a' AND address = 2", []).unwrap();
+    let c = ctx(&dir, 10);
+    assert_eq!(analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value["reason"], Value::Null);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    h.execute("UPDATE pack SET session = 0 WHERE pack = 1 AND t = (SELECT MAX(t) FROM pack WHERE pack = 1)", []).unwrap();
+    h.execute("UPDATE pack SET session = 0 WHERE pack = 0 AND t = (SELECT MAX(t) FROM pack WHERE pack = 0)", []).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("mixed_sessions")));
+}
+
 /// The step 5 series end at the requested end: a row after `to` (in the grid's unused tail) never enters a bucket.
 #[test]
 fn state_series_stop_at_the_requested_end() {
