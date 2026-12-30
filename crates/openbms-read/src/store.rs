@@ -63,7 +63,7 @@ const Q_SNAPSHOT_PLACES: &str = "SELECT DISTINCT address FROM param_snapshots WH
 const Q_SHOWN_OF: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) ORDER BY at DESC, id DESC LIMIT 1";
 const Q_LIMITS_BLOCK: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
-  AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) AND length(block) <= ?5 ORDER BY at DESC, id DESC LIMIT 1";
+  AND kind IN ('read', 'written') AND (bms_serial = ?3 OR bms_serial IN (SELECT serial FROM serial_alias WHERE board = ?4)) AND length(block) <= ?5 ORDER BY at DESC, id DESC LIMIT 1000";
 /// A parameter block is 169 bytes; a larger stored one is never decoded.
 const MAX_BLOCK: i64 = 1024;
 const Q_SHOWN_ANY: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
@@ -292,8 +292,16 @@ fn assignment_of(stored: &str) -> Option<(String, f64)> {
 
 /// The block `cell_limits` takes for a place: the newest read or written one of its current board (its String 2 or an
 /// alias), bounded in SQL.
+/// The newest whose serial names this board alone (an alias another board of the place also has names none).
 pub fn limits_block(c: &Connection, inst: &str, board: &Board) -> Res<Option<Snap>> {
-    c.query_row(Q_LIMITS_BLOCK, params![inst, board.address, board.bms_serial, board.id, MAX_BLOCK], snap_row).optional().or_fail()
+    let mut st = c.prepare_cached(Q_LIMITS_BLOCK).or_fail()?;
+    let rows: Vec<Snap> = st.query_map(params![inst, board.address, board.bms_serial, board.id, MAX_BLOCK], snap_row).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    for s in rows {
+        if board_id_of(c, inst, board.address, s.bms_serial.as_deref())? == Some(board.id) {
+            return Ok(Some(s));
+        }
+    }
+    Ok(None)
 }
 
 /// Groups (pack membership only, names dropped) and pairs, read leniently like `groups.ts` / `pairs.ts`.

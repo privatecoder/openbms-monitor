@@ -1087,6 +1087,32 @@ fn the_state_columns_are_exposed() {
     assert!(day["full_ah_end_t_ms"].as_i64().is_some_and(|x| x >= base));
 }
 
+/// The inputs are the current board's only: a row recorded while another board was seen at the place since this one
+/// first appeared is unclear, and a block only when its serial names this board alone (an alias another board of the
+/// place also has is not enough) (review C3).
+#[test]
+fn cell_limits_attribute_rows_and_blocks_to_the_current_board_only() {
+    let dir = crate::fixture::temp_dir("tools-cell-board");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][0]["row"]["board"], "current");
+    // another board was at place 0 until after its latest row (board 1 came back since, without a row of its own)
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES(9, 'inst-a', 0, 'OTHER0000009', 2, ?1, 0)", [base + 7_300_000]).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(v["packs"][0]["row"]["board"], "unclear");
+    // place 1: an earlier board whose serial is also an alias of the current one; its newer block is not the current's
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES(10, 'inst-a', 1, 'OLDA', 1, 1, 0)", []).unwrap();
+    m.execute("INSERT INTO serial_alias(board, serial, at) VALUES(2, 'OLDA', 1)", []).unwrap();
+    m.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 1, 'OLDA', ?1, 'read', ?2)", params![base + 9_000, crate::fixture::param_block(1, [0; 8])]).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"]["t_ms"], json!(base + 3_000), "the older block of this board alone");
+    m.execute("DELETE FROM param_snapshots WHERE installation = 'inst-a' AND address = 1 AND bms_serial = 'SYN4'", []).unwrap();
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"], Value::Null, "only an ambiguous block: none");
+}
+
 /// A saved model with a bundled one's id replaces it, as in the app's database (`cells/store.ts`); a user file the app
 /// would refuse as a whole (a duplicate id, a band from above its end) is ignored as there (review C2).
 #[test]

@@ -247,7 +247,7 @@ struct LimitsPlace {
     pack: u8,
     model: Option<(String, f64, Option<crate::derive::cells::Cell>)>,
     snapshot: Option<crate::store::Snap>,
-    /// the current board's first sighting: a row before it was another board's
+    /// from when a row is the current board's (its first sighting, after every other board of the place was last seen)
     board_since: Option<i64>,
 }
 
@@ -285,7 +285,10 @@ pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
                 None => None,
             };
             let model = assigned.iter().find(|x| x.0 == a).map(|(_, id, n)| (crate::cells::type_label(id, &bundled_ids, &user), *n, model_of(id)));
-            places.push(LimitsPlace { pack: a, model, snapshot, board_since: current.map(|b| b.first_seen) });
+            // a row is this board's only after it first appeared and after every other board of the place was last seen:
+            // a board seen in between (a swap and back) makes an earlier row's owner unclear
+            let since = current.map(|b| boards.iter().filter(|o| o.address == a && o.id != b.id).map(|o| o.last_seen + 1).fold(b.first_seen, i64::max));
+            places.push(LimitsPlace { pack: a, model, snapshot, board_since: since });
         }
         (inst, places)
     };
