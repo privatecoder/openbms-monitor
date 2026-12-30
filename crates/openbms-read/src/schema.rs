@@ -5,7 +5,7 @@
 /// `history.sqlite`: `user_version` stays 1 (older builds must not move the file aside); migrations count in
 /// `meta.migration`.
 pub const HISTORY_USER_VERSION: i32 = 1;
-pub const HISTORY_MIGRATIONS: usize = 4;
+pub const HISTORY_MIGRATIONS: usize = 5;
 /// `maintenance.sqlite`: migrations count in `user_version`.
 pub const MAINT_USER_VERSION: i64 = 17;
 

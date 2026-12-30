@@ -258,11 +258,11 @@ mod tests {
         let p = r.path().join("history.sqlite");
         let c = fixture::history(&p);
         assert!(open(Some(&r), DbFile::History, &dl(), |_| Ok(())).is_ok());
-        for (value, code) in [("3", Code::LayoutOlder), ("5", Code::LayoutNewer), ("x", Code::LayoutUnknown)] {
+        for (value, code) in [("4", Code::LayoutOlder), ("6", Code::LayoutNewer), ("x", Code::LayoutUnknown)] {
             c.execute("UPDATE meta SET value = ?1 WHERE key = 'migration'", [value]).unwrap();
             assert_eq!(open(Some(&r), DbFile::History, &dl(), |_| Ok(())).err().unwrap().code, code, "migration {value}");
         }
-        c.execute("UPDATE meta SET value = '4' WHERE key = 'migration'", []).unwrap();
+        c.execute("UPDATE meta SET value = '5' WHERE key = 'migration'", []).unwrap();
         c.pragma_update(None, "user_version", 2).unwrap();
         assert_eq!(open(Some(&r), DbFile::History, &dl(), |_| Ok(())).err().unwrap().code, Code::LayoutUnknown);
         c.pragma_update(None, "user_version", 1).unwrap();

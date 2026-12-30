@@ -50,11 +50,16 @@ CREATE TABLE pack(site INTEGER NOT NULL, pack INTEGER NOT NULL, t INTEGER NOT NU
   spread_lo INTEGER, spread_hi INTEGER, i_lo INTEGER, i_hi INTEGER,
   -- the BMS's balancing bits (bit n = cell n+1), NULL without a parsed status; per minute row the OR of its rows,
   -- bal_rows of them with a bit set out of bal_n with a status (a raw row: 0/1 of 1)
-  balancing INTEGER, bal_rows INTEGER, bal_n INTEGER, PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
+  balancing INTEGER, bal_rows INTEGER, bal_n INTEGER,
+  -- step 5 (see `pack_state_columns`): resolution, switch and operating-state counts, port voltage, last values
+  res INTEGER, sw_n INTEGER, sw_dis INTEGER, sw_chg INTEGER, sw_lim INTEGER, sw_heat INTEGER,
+  st_n INTEGER, st_dis INTEGER, st_chg INTEGER, st_standby INTEGER, st_off INTEGER, port_v INTEGER, port_n INTEGER,
+  full_last INTEGER, soh_last INTEGER, e_chg_last INTEGER, e_dis_last INTEGER, PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
 CREATE INDEX pack_t ON pack(t);
 CREATE TABLE system(site INTEGER NOT NULL, t INTEGER NOT NULL, session INTEGER NOT NULL, n INTEGER NOT NULL,
   current INTEGER, soc INTEGER, voltage INTEGER, ccl INTEGER, dcl INTEGER, cvl INTEGER,
-  cell_max INTEGER, cell_min INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
+  cell_max INTEGER, cell_min INTEGER,
+  res INTEGER, dvl INTEGER, dvl_n INTEGER, sf_n INTEGER, sf_chg_ok INTEGER, sf_dis_ok INTEGER, sf_fault INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
 CREATE INDEX system_t ON system(t);
 CREATE TABLE events(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, pack INTEGER NOT NULL, key TEXT NOT NULL,
   severity TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER);
@@ -63,7 +68,7 @@ CREATE INDEX events_start ON events(start);
 
 /// Migrations of an existing file, in order; a new file gets SCHEMA and counts them as done. The SQL is frozen
 /// as it was written: later changes are new steps.
-const MIGRATIONS: &[crate::migrate::Step] = &[site_keys, pack_spread, pack_balancing, pack_filter_per_site];
+const MIGRATIONS: &[crate::migrate::Step] = &[site_keys, pack_spread, pack_balancing, pack_filter_per_site, pack_state_columns];
 
 /// 1: `pack` and `system` keyed per site (from their session), so compaction no longer merges two installations'
 /// rows of the same minute. Rows whose session is gone were in no site's view; they keep the empty site.
@@ -146,6 +151,32 @@ fn pack_filter_per_site(db: &Connection) -> rusqlite::Result<()> {
         s.insert("moved".into(), json!({ "packs": packs, "sites": moved }));
     }
     db.execute("UPDATE meta SET value = ?1 WHERE key = 'settings'", [Value::Object(s).to_string()])?;
+    Ok(())
+}
+
+/// 5: per row the resolution and what the status, the telemetry and the master's values add (every count per row,
+/// summed by compaction; rows from before stay NULL = unknown):
+/// - pack `res`: 0 one answer, 1 a minute row (NULL: unknown, readers fall back to the row's contents);
+/// - `sw_n` rows with a parsed status, of them `sw_dis`, `sw_chg`, `sw_lim`, `sw_heat` with that switch on (wire bits
+///   0 discharge MOSFET, 1 charge MOSFET, 2 current limiter, 3 heater); `st_n` and `st_dis`, `st_chg`, `st_standby`,
+///   `st_off` the same for the operating state's bits (0x01, 0x02, 0x10, 0x20);
+/// - `port_v` the mean output voltage (10 mV) over `port_n` answers with one;
+/// - `full_last` (10 mAh), `soh_last` (0.1 %), `e_chg_last`, `e_dis_last` (0.1 kWh): the last valid value in the row;
+/// - system `res` as above, `dvl` the mean (10 mV) over `dvl_n`, `sf_n` rows with the master's flags, of them
+///   `sf_chg_ok` charge allowed, `sf_dis_ok` discharge allowed, `sf_fault` a pack communication fault.
+///
+/// Each column only where the table lacks it, so a repeat changes nothing.
+fn pack_state_columns(db: &Connection) -> rusqlite::Result<()> {
+    const PACK: [&str; 17] = ["res", "sw_n", "sw_dis", "sw_chg", "sw_lim", "sw_heat", "st_n", "st_dis", "st_chg", "st_standby", "st_off", "port_v", "port_n", "full_last", "soh_last", "e_chg_last", "e_dis_last"];
+    const SYSTEM: [&str; 7] = ["res", "dvl", "dvl_n", "sf_n", "sf_chg_ok", "sf_dis_ok", "sf_fault"];
+    for (table, cols) in [("pack", &PACK[..]), ("system", &SYSTEM[..])] {
+        for col in cols {
+            let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", [table, col], |r| r.get(0))?;
+            if !has {
+                db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} INTEGER;"))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2657,7 +2688,7 @@ mod tests {
         // and its writes (without a site) fail instead of landing under a wrong key
         assert!(Connection::open(&path).unwrap().execute("INSERT INTO pack(pack, t, session, n) VALUES(1, 1, 1, 1)", []).is_err());
         // the copy holds the file as it was
-        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-1".to_string(), "history.sqlite.bak-2".to_string(), "history.sqlite.bak-3".to_string(), "history.sqlite.bak-4".to_string()]);
+        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-1".to_string(), "history.sqlite.bak-2".to_string(), "history.sqlite.bak-3".to_string(), "history.sqlite.bak-4".to_string(), "history.sqlite.bak-5".to_string()]);
         let bak = Connection::open(path.with_file_name("history.sqlite.bak-1")).unwrap();
         let n: i64 = bak.query_row("SELECT COUNT(*) FROM pack", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 4);
@@ -2920,6 +2951,111 @@ mod tests {
         assert_eq!(tl.devices, vec!["Balancer A".to_string()]);
         assert_eq!((tl.first_assigned, tl.measured), (Some(1_020_000), false));
         assert_eq!(tl.slices.iter().map(|s| s.active + s.inactive + s.unassigned).sum::<i64>(), 100_000);
+    }
+
+    /// The layout after step 4 (as released), for files from before step 5.
+    const SCHEMA_V4: &str = "
+    CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE sessions(id INTEGER PRIMARY KEY, site TEXT NOT NULL, bus TEXT NOT NULL, source TEXT NOT NULL, first INTEGER, last INTEGER);
+    CREATE TABLE site_packs(site TEXT NOT NULL, pack INTEGER NOT NULL, PRIMARY KEY(site, pack)) WITHOUT ROWID;
+    CREATE TABLE sites(id INTEGER PRIMARY KEY, site TEXT NOT NULL UNIQUE);
+    CREATE TABLE pack(site INTEGER NOT NULL, pack INTEGER NOT NULL, t INTEGER NOT NULL, session INTEGER NOT NULL, n INTEGER NOT NULL,
+      current INTEGER, soc INTEGER, voltage INTEGER, remaining INTEGER, cycles INTEGER,
+      cell_max INTEGER, cell_min INTEGER, temp_max INTEGER, temp_min INTEGER, ambient INTEGER, mosfet INTEGER,
+      cells BLOB, temps BLOB, spread_lo INTEGER, spread_hi INTEGER, i_lo INTEGER, i_hi INTEGER,
+      balancing INTEGER, bal_rows INTEGER, bal_n INTEGER, PRIMARY KEY(site, pack, t)) WITHOUT ROWID;
+    CREATE INDEX pack_t ON pack(t);
+    CREATE TABLE system(site INTEGER NOT NULL, t INTEGER NOT NULL, session INTEGER NOT NULL, n INTEGER NOT NULL,
+      current INTEGER, soc INTEGER, voltage INTEGER, ccl INTEGER, dcl INTEGER, cvl INTEGER,
+      cell_max INTEGER, cell_min INTEGER, PRIMARY KEY(site, t)) WITHOUT ROWID;
+    CREATE INDEX system_t ON system(t);
+    CREATE TABLE events(id INTEGER PRIMARY KEY, session INTEGER NOT NULL, pack INTEGER NOT NULL, key TEXT NOT NULL,
+      severity TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER);
+    CREATE INDEX events_start ON events(start);
+    PRAGMA user_version = 1;
+    INSERT INTO meta(key, value) VALUES('migration', '4');
+    ";
+
+    /// A file after step 4 with recent rows (not compacted on open): two pack rows, one master row.
+    fn v4_db(name: &str) -> (PathBuf, i64) {
+        let dir = std::env::temp_dir().join(format!("openbms-history-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA_V4).unwrap();
+        db.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let b = now_ms() / MINUTE_MS * MINUTE_MS - 3_600_000;
+        db.execute_batch(&format!(
+            "INSERT INTO sites VALUES(1, 'inst-a');
+             INSERT INTO sessions VALUES(1, 'inst-a', 'can', 'live', {b}, {b} + 20000);
+             INSERT INTO site_packs VALUES('inst-a', 3);
+             INSERT INTO pack(site, pack, t, session, n, current, soc) VALUES(1, 3, {b} + 1000, 1, 1, 1000, 500), (1, 3, {b} + 20000, 1, 1, 2000, 501);
+             INSERT INTO system(site, t, session, n, current, dcl) VALUES(1, {b} + 1500, 1, 1, 3000, 90000);"
+        ))
+        .unwrap();
+        (path, b)
+    }
+
+    const PACK_NEW: [&str; 17] = ["res", "sw_n", "sw_dis", "sw_chg", "sw_lim", "sw_heat", "st_n", "st_dis", "st_chg", "st_standby", "st_off", "port_v", "port_n", "full_last", "soh_last", "e_chg_last", "e_dis_last"];
+    const SYSTEM_NEW: [&str; 7] = ["res", "dvl", "dvl_n", "sf_n", "sf_chg_ok", "sf_dis_ok", "sf_fault"];
+
+    /// Step 5 adds the state columns to `pack` and `system` (the fresh layout has the same), keeps every row with the new
+    /// columns NULL, copies the file first, counts in `meta.migration` with `user_version` 1, runs once and is safe to
+    /// repeat.
+    #[test]
+    fn step_5_adds_the_state_columns_and_keeps_every_row() {
+        let (path, b) = v4_db("step5");
+        let mut h = History::default();
+        h.open(&path).unwrap();
+        let (fresh, hf) = temp_db("step5-fresh");
+        drop(hf);
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        assert_eq!(crate::migrate::backups(&path), vec!["history.sqlite.bak-5".to_string()]);
+        let db = reader(&path).unwrap();
+        let rows: Vec<(i64, i64, Option<i64>, Option<i64>)> =
+            db.prepare("SELECT t, current, res, sw_n FROM pack ORDER BY t").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows, vec![(b + 1000, 1000, None, None), (b + 20000, 2000, None, None)]);
+        let sys: (i64, Option<i64>, Option<i64>) = db.query_row("SELECT dcl, res, sf_n FROM system", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(sys, (90000, None, None));
+        let done: String = db.query_row("SELECT value FROM meta WHERE key = 'migration'", [], |r| r.get(0)).unwrap();
+        let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!((done, version), ("5".to_string(), 1));
+        // the copy is the file as it was
+        let bak = Connection::open(path.with_file_name("history.sqlite.bak-5")).unwrap();
+        assert!(bak.prepare("SELECT res FROM pack").is_err());
+        // a second open at version 5: nothing to do, no copy; the step itself repeated changes nothing
+        drop(h);
+        let mut h = History::default();
+        h.open(&path).unwrap();
+        assert_eq!(crate::migrate::backups(&path).len(), 1);
+        let c = Connection::open(&path).unwrap();
+        MIGRATIONS[4](&c).unwrap();
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        for col in PACK_NEW {
+            assert!(c.prepare(&format!("SELECT {col} FROM pack")).is_ok(), "{col}");
+        }
+        for col in SYSTEM_NEW {
+            assert!(c.prepare(&format!("SELECT {col} FROM system")).is_ok(), "{col}");
+        }
+    }
+
+    /// A step 5 that fails half-way leaves the file as it was (one transaction) and is tried again on the next open.
+    #[test]
+    fn a_failing_step_5_changes_nothing() {
+        let (path, _) = v4_db("step5-fail");
+        // `system` taken by a view: its columns cannot be added after the pack columns were
+        Connection::open(&path).unwrap().execute_batch("ALTER TABLE system RENAME TO system_kept; CREATE VIEW system AS SELECT * FROM system_kept;").unwrap();
+        assert!(History::prepare(&path).is_err());
+        let c = Connection::open(&path).unwrap();
+        assert!(c.prepare("SELECT res FROM pack").is_err(), "rolled back");
+        let done: String = c.query_row("SELECT value FROM meta WHERE key = 'migration'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done, "4");
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM pack", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        // repaired, the next open runs it
+        c.execute_batch("DROP VIEW system; ALTER TABLE system_kept RENAME TO system;").unwrap();
+        drop(c);
+        assert!(History::prepare(&path).is_ok());
     }
 
     #[test]
