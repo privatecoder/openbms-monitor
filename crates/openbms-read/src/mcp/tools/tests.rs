@@ -1087,6 +1087,29 @@ fn the_state_columns_are_exposed() {
     assert!(day["full_ah_end_t_ms"].as_i64().is_some_and(|x| x >= base));
 }
 
+/// The step 5 series end at the requested end: a row after `to` (in the grid's unused tail) never enters a bucket.
+#[test]
+fn state_series_stop_at_the_requested_end() {
+    let dir = crate::fixture::temp_dir("tools-state-end");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let b = 1_000_000_000_000i64;
+    h.execute_batch(&format!(
+        "INSERT INTO sessions(id, site, bus, source, first, last) VALUES(7, 'inst-a', 'can', '', {b}, {b} + 12000);
+         INSERT INTO pack(site, pack, t, session, n, current, res, sw_n, sw_chg, full_last) VALUES
+           (1, 5, {b}, 7, 1, 0, 0, 1, 0, 100), (1, 5, {b} + 8000, 7, 1, 0, 0, 1, 0, 200), (1, 5, {b} + 12000, 7, 1, 0, 0, 1, 1, 999);
+         INSERT INTO system(site, t, session, n, current, res, sf_n, sf_chg_ok) VALUES(1, {b}, 7, 1, 0, 0, 1, 0), (1, {b} + 12000, 7, 1, 0, 0, 1, 1);"
+    ))
+    .unwrap();
+    let c = ctx(&dir, 10);
+    let args = json!({ "installation": "inst-a", "from": t(b), "to": t(b + 10_000), "packs": [5], "metrics": ["mos_charge_on_pct", "full_ah_last"], "system_metrics": ["charge_allowed_pct"] });
+    let v = rec::history_series(&c, &args).unwrap().value;
+    let m = &v["packs"]["5"];
+    assert!(m["mos_charge_on_pct"].as_array().unwrap().iter().all(|x| x != &json!(100.0) && x != &json!(50.0)), "{m}");
+    assert!(m["full_ah_last"].as_array().unwrap().iter().all(|x| x != &json!(9.99)), "{m}");
+    assert!(v["system"]["charge_allowed_pct"].as_array().unwrap().iter().all(|x| x != &json!(100.0) && x != &json!(50.0)), "{}", v["system"]);
+}
+
 /// The cell limits of each place: the newest read or written block of the current board (a refusal and another
 /// board's newer block left out), the latest row's temperature extremes and SOC with their own times, the datasheet
 /// port's results; the bank's headroom only when every pack has inputs of its current board from one session.

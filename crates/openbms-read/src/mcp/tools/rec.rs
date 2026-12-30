@@ -242,7 +242,7 @@ fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metri
     let extra = metrics.iter().any(|m| ["remaining_ah", "ambient_c", "mosfet_c", "cycles"].contains(m));
     let s = crate::query::series::series_with(&h.conn, site, from, to, packs, cells_pack, points, false, extra).map_err(|e| h.fail_of(&e))?;
     let wants_state = metrics.iter().any(|m| STATE_METRICS.contains(m)) || system.is_some_and(|x| x.iter().any(|m| m.starts_with("dvl") || m.ends_with("_pct")));
-    let (states, sys_states) = if wants_state { state_series(h, site, packs, s.from, s.step, s.x.len())? } else { Default::default() };
+    let (states, sys_states) = if wants_state { state_series(h, site, packs, s.from, s.to, s.step, s.x.len())? } else { Default::default() };
     let mut by_pack = Map::new();
     for (p, c) in &s.packs {
         let mut m = Map::new();
@@ -304,10 +304,10 @@ fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metri
 /// Shares are summed counts over summed row counts, the port voltage and DVL weighted by their counts, a last value the
 /// one of the bucket's latest row with it; null where nothing was counted.
 type StateCols = (std::collections::BTreeMap<u8, Map<String, Value>>, Map<String, Value>);
-fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, step: f64, n: usize) -> Res<StateCols> {
+fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, to: i64, step: f64, n: usize) -> Res<StateCols> {
     let bucket = |t: i64| (t >= from).then(|| (((t - from) as f64 / step) as usize).min(n.saturating_sub(1)));
     let mut out: std::collections::BTreeMap<u8, Map<String, Value>> = Default::default();
-    let to = from + (step * n as f64) as i64;
+    // the requested end, as the series' own rows (the grid's last bucket may reach past it)
     let mut st = h
         .conn
         .prepare(&format!("SELECT pack, t, {STATE_COLS} FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) AND pack IN ({}) AND t >= ?2 AND t <= ?3 ORDER BY t", crate::query::series::pack_list(packs)))
