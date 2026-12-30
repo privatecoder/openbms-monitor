@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import cellUris from "../../crates/openbms-read/tests/cell-uris.json";
+import models from "../../data/cells/cells.json";
 import VECTORS from "./generated/mcp.vectors.json";
 import { protocolOf } from "./calibration";
 import { packState, type SocStoreRead } from "./api";
@@ -150,6 +152,13 @@ describe("the MCP server's mirrors match the UI's rules", () => {
     const R = (VECTORS as unknown as { pack_rows: { report: HealthReport; out: PackRow[] }[] }).pack_rows;
     expect(R.length).toBe(8);
     for (const c of R) expect(packRows(c.report), JSON.stringify(c.report.packs.map((p) => p.pack))).toEqual(c.out);
+  });
+
+  it("checks the reader's URI cases against the app validator", () => {
+    const model = models[0];
+    for (const [url, accepted] of cellUris) {
+      expect(dbErrors([{ ...model, datasheet: { ...model.datasheet, url } }]).length === 0, String(url)).toBe(accepted);
+    }
   });
 
   it("takes a user cell file exactly when dbErrors finds nothing", () => {

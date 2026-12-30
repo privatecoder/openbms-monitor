@@ -17,6 +17,9 @@ pub struct BoardData {
     pub address: u8,
     pub bms_serial: String,
     pub battery_serial: Option<String>,
+    /// Absent in older bundles. Reusable when restoring the original board history.
+    #[serde(default)]
+    pub occupied_since: Option<i64>,
     pub first_seen: i64,
     pub last_seen: i64,
     #[serde(default)]
@@ -187,13 +190,13 @@ impl Store {
         let mut boards = vec![];
         let mut stmt = self
             .db
-            .prepare("SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, serial_canonical, gone FROM boards WHERE installation = ?1 ORDER BY address, id")
+            .prepare("SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, serial_canonical, gone, occupied_since FROM boards WHERE installation = ?1 ORDER BY address, id")
             .map_err(e)?;
         let rows = stmt
             .query_map([inst], |r| {
                 Ok((r.get::<_, i64>(0)?, BoardData {
                     address: r.get(1)?, bms_serial: r.get(2)?, battery_serial: r.get(3)?, first_seen: r.get(4)?, last_seen: r.get(5)?, aliases: vec![], current: false,
-                    serial_canonical: r.get(6)?, gone: r.get(7)?,
+                    serial_canonical: r.get(6)?, gone: r.get(7)?, occupied_since: r.get(8)?,
                 }))
             })
             .map_err(e)?
@@ -380,6 +383,7 @@ impl Store {
         let snapshots = data.snapshots.iter().map(|s| unhex(&s.block).map(|b| (s, b)).ok_or("bundle-manifest: snapshot block")).collect::<Result<Vec<_>, _>>()?;
         self.atomic(|s| {
             let existing = s.import_target(data, into)?;
+            let fresh = existing.is_none();
             let target = match existing {
                 Some(id) => id,
                 None => {
@@ -418,7 +422,12 @@ impl Store {
             // without one takes the export's current board, made current now in this computer's time.
             let mut places_with_board = std::collections::BTreeSet::new();
             for b in &data.boards {
-                if s.current_board(&target, b.address)?.is_some() {
+                if let Some(here) = s.current_board(&target, b.address)? {
+                    // A distinct board history at this address makes a local timestamp insufficient
+                    // to attribute the combined recording, even though the resident board stays current.
+                    if here.bms_serial != b.bms_serial || here.first_seen != b.first_seen {
+                        s.db.execute("UPDATE boards SET occupied_since = NULL WHERE id = ?1", [here.id]).map_err(e)?;
+                    }
                     places_with_board.insert(b.address);
                 }
             }
@@ -444,8 +453,8 @@ impl Store {
                     }
                     None => {
                         s.db.execute(
-                            "INSERT INTO boards(installation, address, bms_serial, battery_serial, first_seen, last_seen, current_at, serial_canonical, gone) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
-                            params![target, b.address, b.bms_serial, b.battery_serial, b.first_seen, b.last_seen, b.serial_canonical, b.gone],
+                            "INSERT INTO boards(installation, address, bms_serial, battery_serial, first_seen, last_seen, current_at, serial_canonical, gone, occupied_since) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9)",
+                            params![target, b.address, b.bms_serial, b.battery_serial, b.first_seen, b.last_seen, b.serial_canonical, b.gone, b.occupied_since],
                         )
                         .map_err(e)?;
                         boards_added += 1;
@@ -453,7 +462,10 @@ impl Store {
                     }
                 };
                 if b.current && !places_with_board.contains(&b.address) {
-                    s.db.execute("UPDATE boards SET current_at = ?2 WHERE id = ?1", params![id, now]).map_err(e)?;
+                    // An adoption into an existing installation begins a new local stay, including
+                    // when the matching row used to be current here and was later marked gone.
+                    let since = if fresh { b.occupied_since } else { Some(now) };
+                    s.db.execute("UPDATE boards SET current_at = ?2, occupied_since = ?3, gone = NULL WHERE id = ?1", params![id, now, since]).map_err(e)?;
                 }
                 for a in &b.aliases {
                     aliases_added += s
@@ -604,6 +616,62 @@ mod tests {
         assert!(dst.import_open_for(&id).unwrap());
         dst.complete_import("exp-1", 300).unwrap();
         assert!(!dst.import_open_for(&id).unwrap());
+    }
+
+    fn stay(s: &Store, inst: &str) -> Option<i64> {
+        let id = s.current_board(inst, 1).unwrap().unwrap().id;
+        s.db.query_row("SELECT occupied_since FROM boards WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn merge_invalidates_overlapping_stays() {
+        let s = store();
+        let a = s.create_installation("A", None, vec![]).unwrap().id;
+        let b = s.create_installation("B", None, vec![]).unwrap().id;
+        s.board_seen(&a, 1, &set("SYN-A"), &SerialValue::NoAnswer, 10).unwrap();
+        s.board_seen(&b, 1, &set("SYN-B"), &SerialValue::NoAnswer, 20).unwrap();
+        s.board_seen(&a, 1, &set("SYN-A"), &SerialValue::NoAnswer, 30).unwrap();
+        s.merge(&b, &a, serde_json::Value::Null, 40).unwrap();
+        assert_eq!(stay(&s, &a), None);
+    }
+
+    #[test]
+    fn zip_preserves_fresh_stay() {
+        let (s, id) = source();
+        for (serial, at) in [("SYN-B2", 150), ("SYN-B1", 200), ("SYN-B1", 230)] {
+            s.board_seen(&id, 1, &set(serial), &SerialValue::NoAnswer, at).unwrap();
+        }
+        let data = serde_json::from_value(serde_json::to_value(s.export_data(&id).unwrap()).unwrap()).unwrap();
+        let dst = store();
+        dst.import_maint(&data, "fresh", "m", &Into::New { copy: false }, &plan(&hashes(), &|_| None), 300).unwrap();
+        assert_eq!(stay(&dst, &id), Some(200));
+    }
+
+    #[test]
+    fn zip_occupied_target() {
+        let (s, id) = source();
+        let data = s.export_data(&id).unwrap();
+        let dst = store();
+        let here = dst.create_installation("Here", None, vec![]).unwrap().id;
+        dst.set_master_serial(&here, "SYN-M", 50).unwrap();
+        dst.board_seen(&here, 1, &set("SYN-B2"), &SerialValue::NoAnswer, 70).unwrap();
+        dst.import_maint(&data, "existing", "m", &Into::Merge { id: here.clone() }, &plan(&hashes(), &|_| None), 200).unwrap();
+        assert_eq!(stay(&dst, &here), None);
+    }
+
+    #[test]
+    fn zip_adoption_does_not_reuse_old_stay() {
+        let (s, id) = source();
+        let data = s.export_data(&id).unwrap();
+        let dst = store();
+        let here = dst.create_installation("Here", None, vec![]).unwrap().id;
+        dst.set_master_serial(&here, "SYN-M", 50).unwrap();
+        dst.board_seen(&here, 1, &set("SYN-B1"), &SerialValue::NoAnswer, 100).unwrap();
+        dst.board_seen(&here, 1, &set("SYN-B2"), &SerialValue::NoAnswer, 120).unwrap();
+        let b = dst.current_board(&here, 1).unwrap().unwrap();
+        assert!(dst.board_gone(&here, 1, b.id, Some(120), 150).unwrap());
+        dst.import_maint(&data, "adopt", "m", &Into::Merge { id: here.clone() }, &plan(&hashes(), &|_| None), 200).unwrap();
+        assert_eq!(stay(&dst, &here), Some(200));
     }
 
     #[test]

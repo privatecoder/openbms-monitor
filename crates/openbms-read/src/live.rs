@@ -640,13 +640,20 @@ impl Generation {
         if self.pairs.clock.is_none_or(|(c, _)| clock >= c) {
             self.pairs.clock = Some((clock, now));
         }
+        // Replay the old window before pruning it or adding a sample that was absent at those expiries.
+        self.advance_pairs(now);
         let list = self.pairs.samples.entry(address).or_default();
         list.retain(|x| read_at - x.t <= pairs::WINDOW_MS);
         list.push(Sample { t: read_at, i: telemetry.effective_current(), u: telemetry.port_voltage });
         if list.len() > pairs::MAX_SAMPLES {
             list.remove(0);
         }
-        // the check as the dashboard runs it on every new answer, with the last result as its hysteresis
+        self.advance_pairs(now);
+    }
+
+    /// Commit the window under the current membership. Call before and after a membership edit
+    /// so newly added pairs start at the edit time and retained pairs keep their hysteresis.
+    pub fn advance_pairs(&mut self, now: Instant) {
         self.pairs.last = self.pair_checks(now);
         self.pairs.last_at = self.window_now(now);
     }
@@ -1640,6 +1647,26 @@ pub(crate) mod tests {
         assert_eq!(snapshot(&g, &p, t0 + Duration::from_millis(61_000))["pairs"][0]["weak"], json!(2));
         let s = snapshot(&g, &p, t0 + Duration::from_millis(71_000));
         assert_eq!((s["pairs"][0]["share_pct"].clone(), s["pairs"][0]["weak"].clone()), (json!(72.5), json!(2)));
+    }
+
+    #[test]
+    fn arrival_after_two_expiries() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2)] });
+        for (k, minus) in [40.0, 16.0, 29.0, 29.0, 29.0].into_iter().enumerate() {
+            let ms = k as i64 * 10_000;
+            for (a, i) in [(1u8, -40.0), (2, -minus)] {
+                let mut t = telemetry(i);
+                t.address = a;
+                let at = t0 + Duration::from_millis(ms as u64);
+                g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+                g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+            }
+        }
+        g.pair_answer(1, &telemetry(-40.0), 1_071_000, None, t0 + Duration::from_secs(71));
+        assert_eq!(g.pairs.last[0].weak, Some(2));
     }
 
     /// Under a restricted share the bank summary says nothing a hidden master's marker or slave count would give away:

@@ -112,6 +112,8 @@ impl Cache {
         }
         let token = g.token + 1;
         let next = g.seq + 1;
+        let edit = Instant::now();
+        g.advance_pairs(edit);
         let kept = std::mem::take(&mut *g);
         *g = Generation {
             token,
@@ -165,6 +167,7 @@ impl Cache {
             },
             ..Default::default()
         };
+        g.advance_pairs(edit);
         token
     }
 
@@ -542,7 +545,10 @@ impl Cache {
         // A standalone invalidation (flash), or a roster superseding a publication, must also fail closed.
         g.boards.remove(&address);
         // the old board's answers are no pair figures of the new one's
+        let edit = Instant::now();
+        g.advance_pairs(edit);
         g.forget_pair_member(address);
+        g.advance_pairs(edit);
         if g.bank == Bank::Confirmed && g.roster.contains(&address) {
             g.bank = Bank::Unconfirmed;
         }
@@ -775,9 +781,12 @@ impl Cache {
     pub fn layout(&self, link: u64, inst: &str, groups: Vec<Vec<u8>>, pairs: Vec<(u8, u8)>) {
         if let Ok(mut g) = self.gen.write() {
             if g.link == link && g.installation.as_deref() == Some(inst) {
+                let edit = Instant::now();
+                g.advance_pairs(edit);
                 // a pair taken out loses its last result: set up again later, it starts without the old note
                 g.pairs.last.retain(|c| pairs.contains(&(c.plus, c.minus)));
                 g.layout = Some(openbms_read::live::Layout { installation: inst.to_string(), groups, pairs });
+                g.advance_pairs(edit);
             }
         }
     }
@@ -1625,6 +1634,23 @@ mod tests {
         c.board_changed(1, 2, false, Some(9));
         let g = c.copy();
         assert!(!g.pairs.samples.contains_key(&2) && g.pairs.last.is_empty(), "a new board starts without the old one's answers");
+    }
+
+    #[test]
+    fn layout_starts_at_edit_time() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), Some(1));
+        let poll = c.roster(1, &[1, 2]);
+        let t0 = Instant::now() - Duration::from_secs(71);
+        for (k, minus) in [40.0, 16.0, 29.0, 29.0, 29.0].into_iter().enumerate() {
+            for (a, i) in [(1, -40.0), (2, -minus)] {
+                c.pack(1, Some(poll), "rs485", a, Some(&telemetry(i)), None, Some(1_000_000 + k as i64 * 10_000), None, t0 + Duration::from_secs(k as u64 * 10));
+            }
+        }
+        c.layout(1, "a", vec![], vec![(1, 2)]);
+        let result = openbms_read::live::snapshot(&c.copy(), &all(), Instant::now());
+        assert_eq!(result["pairs"][0]["share_pct"], 72.5);
+        assert!(result["pairs"][0]["weak"].is_null());
     }
 
     /// Every pack answer feeds the pair check at its read time; a pair taken out of the layout loses its last result

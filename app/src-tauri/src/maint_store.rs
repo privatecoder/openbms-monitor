@@ -1885,6 +1885,13 @@ impl Store {
             }
             let kept = s.add_settings(target, &s.settings(source)?)?;
             let mut moved = serde_json::Map::new();
+            // A recording merged from the other installation can be newer than the winning
+            // board's local start. Neither timeline proves who owned a shared place.
+            s.db.execute(
+                "UPDATE boards SET occupied_since = NULL WHERE installation IN (?1, ?2)
+                 AND address IN (SELECT address FROM boards WHERE installation = ?1 INTERSECT SELECT address FROM boards WHERE installation = ?2)",
+                params![source, target],
+            ).map_err(e)?;
             // the outcomes of the source's flashes move with their logs
             for table in ["boards", "param_snapshots", "logs", "flash_outcome", "import_status"] {
                 let n = s.db.execute(&format!("UPDATE {table} SET installation = ?2 WHERE installation = ?1"), params![source, target]).map_err(e)?;

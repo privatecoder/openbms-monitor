@@ -25,7 +25,7 @@ fn layout_json(m: &crate::db::ReadTxn, inst: &str) -> Res<(Value, Value)> {
 pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
     let archived = opt_bool(args, "include_archived", false)?;
     let bundled = cells::bundled_ids();
-    let user = cells::user(ctx.root.as_ref());
+    let user = cells::user(ctx.root.as_ref())?;
     // the store first, closed before the recording opens
     let mut items = vec![];
     {
@@ -140,7 +140,7 @@ fn referenced(ctx: &Ctx, db: &rusqlite::Connection, owner: &str, token: &str) ->
 pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
     let id = str_arg(args, "installation")?;
     let bundled = cells::bundled_ids();
-    let user = cells::user(ctx.root.as_ref());
+    let user = cells::user(ctx.root.as_ref())?;
     let (inst, places, counts, notifications, connection, extra) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;

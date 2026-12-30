@@ -1268,31 +1268,11 @@ fn valid_event_pack(v: &Value) -> bool {
     v["pack"].as_u64().is_some_and(|a| a <= MAX_PACK_ADDRESS)
 }
 
-/// An event of the site with this pack, key and start: its id and end.
-fn known_event(db: &Connection, site: &str, pack: i64, key: &str, start: i64) -> rusqlite::Result<Option<(i64, Option<i64>)>> {
-    db.prepare_cached("SELECT e.id, e.end FROM events e JOIN sessions s ON s.id = e.session WHERE s.site = ?1 AND e.pack = ?2 AND e.key = ?3 AND e.start = ?4")?
+/// A known event's id and the session that actually owns it.
+fn known_event(db: &Connection, site: &str, pack: i64, key: &str, start: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    db.prepare_cached("SELECT e.id, e.session FROM events e JOIN sessions s ON s.id = e.session WHERE s.site = ?1 AND e.pack = ?2 AND e.key = ?3 AND e.start = ?4")?
         .query_row(params![site, pack, key, start], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
-}
-
-/// One event line (pack, key, severity, start, end; the bundle's events.jsonl and the JSONL export's `event`) into
-/// `session`: a known one (site, pack, key, start) only gets a missing or later end. Returns whether it was added.
-fn import_event(db: &Connection, site: &str, session: i64, v: &Value) -> rusqlite::Result<bool> {
-    let (Some(pack), Some(key), Some(sev), Some(start)) = (v["pack"].as_i64(), v["key"].as_str(), v["severity"].as_str(), v["start"].as_i64()) else { return Ok(false) };
-    let end = v["end"].as_i64();
-    match known_event(db, site, pack, key, start)? {
-        // an event still open there or here: the end known now, or the later confirmed one
-        Some((id, have)) => {
-            if let Some(end) = end.filter(|e| have.is_none_or(|h| *e > h)) {
-                db.execute("UPDATE events SET end = ?2 WHERE id = ?1", params![id, end])?;
-            }
-            Ok(false)
-        }
-        None => {
-            db.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![session, pack, key, sev, start, end])?;
-            Ok(true)
-        }
-    }
 }
 
 /// A known event of an import gets the later end `t` (never an earlier one; `open_too`: also one without an end), and
@@ -1810,8 +1790,10 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             // the extremes as stored: a minute row's coldest and warmest sensor, not those of its averaged sensors
             "temp_max": f(r.get(38)?, 10.0), "temp_min": f(r.get(39)?, 10.0),
         });
-        // the row's session as an export-local key (0: none known), so an import keeps which rows were recorded together
-        Ok((t, json!({ "t": t, "session": r.get::<_, i64>(44)?, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
+        // A legacy file shares a transfer key with its events. Only its values carry the
+        // unknown-origin mark, which prevents bank comparisons across recordings.
+        let session: i64 = r.get(44)?;
+        Ok((t, json!({ "t": t, "session": session.unsigned_abs(), "session_unknown": session <= 0, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
     };
     let sys_json = |r: &rusqlite::Row| -> rusqlite::Result<(i64, Value)> {
         let t: i64 = r.get(0)?;
@@ -1827,7 +1809,8 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
                 None => Value::Null,
             },
         });
-        Ok((t, json!({ "t": t, "session": r.get::<_, i64>(17)?, "system": { "values": v, "error": null } })))
+        let session: i64 = r.get(17)?;
+        Ok((t, json!({ "t": t, "session": session.unsigned_abs(), "session_unknown": session <= 0, "system": { "values": v, "error": null } })))
     };
 
     match format {
@@ -2006,76 +1989,66 @@ pub fn export_events(db: &Connection, site: &str, out: &Path) -> Result<u64, Str
 /// `cell_limits` never takes them for one moment of the bank.
 const MIXED_BASE: i64 = 1 << 40;
 
-/// One export session as this import gives it: its session row, and the span its rows and events cover here.
-struct MappedSession {
-    id: i64,
-    /// a key of no single recording in the export (negative): its rows keep that mark
-    mixed: bool,
-    span: Option<(i64, i64)>,
-}
-
-/// The sessions of one import: its own (`wrapper`, also the rows without a key) and one per export key.
+/// Export key to local session. Spans are indexed separately by actual owner, since a
+/// repeated alarm can belong to a session that was already here before this import.
 struct ImportSessions {
     wrapper: i64,
     site: String,
     source: String,
     bus: String,
-    map: HashMap<i64, MappedSession>,
-    /// the span of the rows without a key
-    legacy: Option<(i64, i64)>,
+    map: HashMap<u64, i64>,
+    spans: HashMap<i64, (i64, i64)>,
 }
 
 impl ImportSessions {
-    fn mapped(&mut self, tx: &rusqlite::Transaction, key: i64) -> Result<&mut MappedSession, String> {
-        if !self.map.contains_key(&key) {
-            tx.execute("INSERT INTO sessions(site, bus, source) VALUES(?1, ?2, ?3)", params![self.site, self.bus, self.source]).map_err(e2s)?;
-            self.map.insert(key, MappedSession { id: tx.last_insert_rowid(), mixed: key <= 0, span: None });
-        }
-        Ok(self.map.get_mut(&key).expect("inserted"))
-    }
-
-    /// The session value a row of export key `key` is stored with.
-    fn row(&mut self, tx: &rusqlite::Transaction, key: Option<i64>) -> Result<i64, String> {
-        match key {
-            None => Ok(-self.wrapper),
-            Some(k) => {
-                let m = self.mapped(tx, k)?;
-                Ok(if m.mixed { -m.id } else { m.id })
+    fn mapped(&mut self, tx: &rusqlite::Transaction, key: Option<i64>) -> Result<i64, String> {
+        let Some(key) = key else { return Ok(self.wrapper) };
+        // Earlier exports put the unknown-origin mark in the sign of the value row's key.
+        let entry = self.map.entry(key.unsigned_abs());
+        Ok(match entry {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                tx.execute("INSERT INTO sessions(site, bus, source) VALUES(?1, ?2, ?3)", params![self.site, self.bus, self.source]).map_err(e2s)?;
+                *e.insert(tx.last_insert_rowid())
             }
-        }
+        })
     }
 
-    /// A row or event of key `key` covers [first, last].
-    fn note(&mut self, key: Option<i64>, first: i64, last: i64) {
-        let grow = |s: &mut Option<(i64, i64)>| *s = Some(s.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
-        match key {
-            None => grow(&mut self.legacy),
-            Some(k) => {
-                if let Some(m) = self.map.get_mut(&k) {
-                    grow(&mut m.span);
-                }
-            }
-        }
-    }
-
-    /// An event line (pack, key, severity, start, end; with the export's session key and its recorded span when the
-    /// export has them) into its session; without a key into this import's own. Returns whether it was added.
-    fn event(&mut self, tx: &rusqlite::Transaction, v: &Value) -> Result<bool, String> {
+    fn row(&mut self, tx: &rusqlite::Transaction, v: &Value) -> Result<i64, String> {
         let key = v["session"].as_i64();
-        let session = match key {
-            None => self.wrapper,
-            Some(k) => self.mapped(tx, k)?.id,
-        };
-        let added = import_event(tx, &self.site, session, v).map_err(e2s)?;
-        if key.is_some() {
-            let start = v["start"].as_i64().unwrap_or_default();
-            let end = v["end"].as_i64().unwrap_or(start);
-            self.note(key, start, end);
-            // the span its session had where it was recorded: an event still open ends at the recording's end
-            if let (Some(a), Some(b)) = (v["session_first"].as_i64(), v["session_last"].as_i64()) {
-                self.note(key, a, b);
+        let id = self.mapped(tx, key)?;
+        Ok(if key.is_none_or(|k| k <= 0) || v["session_unknown"] == true { -id } else { id })
+    }
+
+    fn note(&mut self, owner: i64, first: i64, last: i64) {
+        let span = self.spans.entry(owner).or_insert((first, last));
+        span.0 = span.0.min(first);
+        span.1 = span.1.max(last);
+    }
+
+    /// Validate and deduplicate before creating a mapping. A duplicate with a later
+    /// horizon extends its original session even when the alarm is still open.
+    fn event(&mut self, tx: &rusqlite::Transaction, v: &Value, packs: &mut HashSet<u8>) -> Result<bool, String> {
+        let (Some(pack), Some(key), Some(sev), Some(start)) = (v["pack"].as_i64(), v["key"].as_str(), v["severity"].as_str(), v["start"].as_i64()) else { return Ok(false) };
+        let end = v["end"].as_i64();
+        let (owner, added) = match known_event(tx, &self.site, pack, key, start).map_err(e2s)? {
+            Some((id, owner)) => {
+                if let Some(t) = end {
+                    extend_known(tx, id, t, true).map_err(e2s)?;
+                }
+                (owner, false)
             }
-        }
+            None => {
+                let owner = self.mapped(tx, v["session"].as_i64())?;
+                tx.execute("INSERT INTO events(session, pack, key, severity, start, end) VALUES(?1, ?2, ?3, ?4, ?5, ?6)", params![owner, pack, key, sev, start, end]).map_err(e2s)?;
+                (owner, true)
+            }
+        };
+        // Status-only sessions may have a last status but no first telemetry.
+        let first = v["session_first"].as_i64().unwrap_or(start).min(start);
+        let last = v["session_last"].as_i64().unwrap_or(start).max(end.unwrap_or(start)).max(start);
+        self.note(owner, first, last);
+        packs.insert(pack as u8);
         Ok(added)
     }
 }
@@ -2088,6 +2061,7 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
     let mut stats = ImportStats::default();
     let mut open = OpenEvents::new();
     let mut seen_packs = HashSet::new();
+    let event_mark: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).map_err(e2s)?;
     let mut last_t = 0;
     // per pack the time of its last line with a status (the end of what the file says about its alarms)
     let mut last_status: HashMap<u8, i64> = HashMap::new();
@@ -2095,7 +2069,7 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
     let mut events_added = 0;
     // the export's sessions (its own keys) each get one of their own here, with their spans kept as rows and events
     // arrive (never read back from the recording); rows without a key (an older export) belong to this import alone
-    let mut sessions = ImportSessions { wrapper: session, site: site.to_string(), source: name.clone(), bus: String::new(), map: HashMap::new(), legacy: None };
+    let mut sessions = ImportSessions { wrapper: session, site: site.to_string(), source: name.clone(), bus: String::new(), map: HashMap::new(), spans: HashMap::new() };
     let lines: Box<dyn Iterator<Item = std::io::Result<String>>> = match file {
         Some(f) => Box::new(std::io::BufReader::new(std::fs::File::open(f).map_err(|e| format!("{}: {e}", f.display()))?).lines()),
         None => Box::new(std::iter::empty()),
@@ -2128,20 +2102,18 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
                 last_status.entry(a).and_modify(|x| *x = (*x).max(t)).or_insert(t);
             }
             events_added += track_events(tx, &mut open, session, t, a, &v["pack"], Some(site)).map_err(e2s)?;
-            let s = sessions.row(tx, v["session"].as_i64())?;
+            let s = sessions.row(tx, &v)?;
             let w = insert_pack(tx, site_key, s, t, a, &v["pack"], true).map_err(e2s)?;
             if w {
-                sessions.note(v["session"].as_i64(), t, t);
-            }
-            if w {
+                sessions.note(s.abs(), t, t);
                 seen_packs.insert(a);
             }
             w
         } else if v["system"].is_object() {
-            let s = sessions.row(tx, v["session"].as_i64())?;
+            let s = sessions.row(tx, &v)?;
             let w = insert_system(tx, site_key, s, t, &v["system"], true).map_err(e2s)?;
             if w {
-                sessions.note(v["session"].as_i64(), t, t);
+                sessions.note(s.abs(), t, t);
             }
             w
         } else if v["event"].is_object() {
@@ -2150,7 +2122,7 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
                 stats.skipped += 1;
                 continue;
             }
-            events_added += u64::from(sessions.event(tx, &v["event"])?);
+            events_added += u64::from(sessions.event(tx, &v["event"], &mut seen_packs)?);
             false
         } else {
             stats.skipped += 1;
@@ -2173,34 +2145,27 @@ fn import_into(tx: &rusqlite::Transaction, file: Option<&Path>, events: Option<&
                 stats.skipped += 1;
                 continue;
             }
-            events_added += u64::from(sessions.event(tx, &v)?);
+            events_added += u64::from(sessions.event(tx, &v, &mut seen_packs)?);
         }
     }
-    // the span and the packs also from the events added here: a file of status lines only is still listed
-    let (ev_first, ev_last): (Option<i64>, Option<i64>) =
-        tx.query_row("SELECT MIN(start), MAX(COALESCE(end, start)) FROM events WHERE session = ?1", [session], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e2s)?;
-    let rows0 = sessions.legacy;
-    let first = [rows0.map(|r| r.0), ev_first].into_iter().flatten().min();
-    let last = [rows0.map(|r| r.1), ev_last].into_iter().flatten().max();
-    tx.execute("UPDATE sessions SET first = ?2, last = ?3 WHERE id = ?1", params![session, first, last]).map_err(e2s)?;
-    // the sessions of the export's rows and events: their spans as kept, none kept without a row or an event
-    for m in sessions.map.values() {
-        match m.span {
-            None => {
-                tx.execute("DELETE FROM sessions WHERE id = ?1", [m.id]).map_err(e2s)?;
-            }
-            Some((first, last)) => {
-                tx.execute("UPDATE sessions SET first = ?2, last = ?3 WHERE id = ?1", params![m.id, first, last]).map_err(e2s)?;
-                tx.execute("INSERT OR IGNORE INTO site_packs(site, pack) SELECT ?1, pack FROM events WHERE session = ?2", params![site, m.id]).map_err(e2s)?;
-            }
+    // Status lines can create events without any value rows. Inspect only this transaction's
+    // new events, once, after close_events has set the final end times.
+    let mut st = tx.prepare("SELECT pack, start, COALESCE(end, start) FROM events WHERE id > ?1 AND session = ?2").map_err(e2s)?;
+    let mut rows = st.query(params![event_mark, session]).map_err(e2s)?;
+    while let Some(r) = rows.next().map_err(e2s)? {
+        seen_packs.insert(r.get(0).map_err(e2s)?);
+        sessions.note(session, r.get(1).map_err(e2s)?, r.get(2).map_err(e2s)?);
+    }
+    for id in sessions.map.values().copied().chain([session]) {
+        if !sessions.spans.contains_key(&id) {
+            tx.execute("DELETE FROM sessions WHERE id = ?1", [id]).map_err(e2s)?;
         }
+    }
+    for (id, (first, last)) in sessions.spans {
+        tx.execute("UPDATE sessions SET first = MIN(COALESCE(first, ?2), ?2), last = MAX(COALESCE(last, ?3), ?3) WHERE id = ?1", params![id, first, last]).map_err(e2s)?;
     }
     for a in seen_packs {
         tx.execute("INSERT OR IGNORE INTO site_packs(site, pack) VALUES(?1, ?2)", params![site, a]).map_err(e2s)?;
-    }
-    tx.execute("INSERT OR IGNORE INTO site_packs(site, pack) SELECT ?1, pack FROM events WHERE session = ?2", params![site, session]).map_err(e2s)?;
-    if rows0.is_none() && ev_first.is_none() {
-        tx.execute("DELETE FROM sessions WHERE id = ?1", [session]).map_err(e2s)?;
     }
     stats.events = events_added;
     Ok(stats)
@@ -3574,6 +3539,7 @@ mod tests {
                 let tx = db.unchecked_transaction().unwrap();
                 tx.execute("INSERT INTO sites(id, site) VALUES(9, 'other')", []).unwrap();
                 for t in 0..rows {
+                    tx.execute("INSERT INTO events(session, pack, start, key, severity) VALUES(77, 1, ?1, 'cell_high', 'alarm')", [t]).unwrap();
                     tx.execute("INSERT INTO pack(site, pack, t, session, n) VALUES(9, 1, ?1, 77, 1)", [t]).unwrap();
                 }
                 tx.commit().unwrap();
@@ -3589,6 +3555,49 @@ mod tests {
         };
         let (small, big) = (steps(10), steps(50_000));
         assert!(big < small * 3 + 50, "{small} vs {big}");
+    }
+
+    #[test]
+    fn status_only_event_horizon() {
+        let (path, mut h) = temp_db("status-horizon");
+        let file = path.parent().unwrap().join("event.jsonl");
+        let ev = json!({"session":1,"pack":3,"key":"cell_high","severity":"alarm","start":10000,"session_first":null,"session_last":70000});
+        std::fs::write(&file, json!({"t":10000,"event":ev}).to_string()).unwrap();
+        h.import(&file, "a").unwrap();
+        std::fs::write(&file, ev.to_string()).unwrap();
+        h.import_bundle(None, Some(&file), "b", "status").unwrap();
+        let db = reader(&path).unwrap();
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM sessions WHERE first=10000 AND last=70000", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+    #[test]
+    fn duplicate_event_extends_its_owner_only() {
+        let (path, mut h) = temp_db("duplicate-horizon");
+        let file = path.parent().unwrap().join("events.jsonl");
+        for (last, end) in [(30000, None), (30000, None), (70000, None), (80000, Some(80000))] {
+            let ev = json!({"session":1,"pack":3,"key":"cell_high","severity":"alarm","start":10000,"end":end,"session_first":10000,"session_last":last});
+            let bad = json!({"t":10000,"event":{"session":2,"pack":3}});
+            std::fs::write(&file, format!("{}\n{bad}\n",json!({"t":10000,"event":ev}))).unwrap();
+            h.import(&file, "a").unwrap();
+            let db = reader(&path).unwrap();
+            let result: (i64, i64) = db.query_row("SELECT (SELECT COUNT(*) FROM sessions),s.last FROM events e JOIN sessions s ON s.id=e.session", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(result, (1, last));
+        }
+    }
+
+    #[test]
+    fn legacy_values_and_events_share_a_transfer_key() {
+        let (path, mut h) = temp_db("legacy-key");
+        let file = path.parent().unwrap().join("old.jsonl");
+        let row = json!({"t":10000,"pack":pack_update(1, 1.0, &[3.3], &["cell_high"])});
+        std::fs::write(&file, row.to_string()).unwrap();
+        h.import(&file, "a").unwrap();
+        let out = path.parent().unwrap().join("new.jsonl");
+        let db = reader(&path).unwrap();
+        export(&db, "a", 0, i64::MAX, &[1], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "b").unwrap();
+        let stats: (i64, bool) = db.query_row("SELECT (SELECT COUNT(*) FROM sessions WHERE site='b'),p.session=-e.session FROM pack p JOIN sites s ON p.site=s.id JOIN sessions x ON x.site=s.site JOIN events e ON e.session=x.id WHERE s.site='b'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(stats, (1,true));
     }
 
     /// Reaggregation never moves a last value backwards (each keeps its own time, also through an export) and keeps the

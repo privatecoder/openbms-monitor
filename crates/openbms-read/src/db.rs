@@ -81,17 +81,26 @@ impl DataRoot {
 
     /// A small allow-listed file read whole (policy, user cells); None when missing, not regular or over `max` bytes.
     pub fn read_small(&self, name: &'static str, max: u64) -> Option<Vec<u8>> {
+        self.read_limited(name, max)?.ok()
+    }
+
+    /// Keep a size refusal distinct from an absent or unreadable file.
+    pub(crate) fn read_limited(&self, name: &'static str, max: u64) -> Option<Res<Vec<u8>>> {
         let p = self.file(name)?;
         let f = std::fs::File::open(&p).ok()?;
         let meta = f.metadata().ok()?;
         // checked again on the open handle: the name may have been swapped since
-        if !meta.is_file() || meta.len() > max || !self.regular(&p) {
+        if !meta.is_file() || !self.regular(&p) {
             return None;
+        }
+        let too_large = || Fail::new(Code::RangeTooLarge, 146);
+        if meta.len() > max {
+            return Some(Err(too_large()));
         }
         use std::io::Read;
         let mut out = vec![];
         f.take(max + 1).read_to_end(&mut out).ok()?;
-        (out.len() as u64 <= max).then_some(out)
+        Some((out.len() as u64 <= max).then_some(out).ok_or_else(too_large))
     }
 }
 

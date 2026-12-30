@@ -1208,7 +1208,7 @@ fn cell_limits_take_the_users_override_of_a_bundled_model() {
     user(json!([bundled, sibling]));
     assert_eq!(discharge(), json!(280.0), "a broken sibling refuses the override too");
     let private = crate::cells::user(crate::db::DataRoot::at(&crate::fixture::temp_dir("tools-cell-override-private")).as_ref());
-    assert!(private.is_empty());
+    assert!(private.unwrap().is_empty());
     let mut own = bundled.clone();
     own["id"] = json!("user-private-model");
     user(json!([bundled, own, sibling]));
@@ -1362,4 +1362,43 @@ fn cell_limits_take_current_board_inputs_and_sum_only_comparable_packs() {
     let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 1 })).unwrap().value;
     assert_eq!((v["packs"].as_array().unwrap().len(), v["reason"].clone()), (1, json!("one_pack")));
     assert_eq!(v["packs"][0]["row"]["temp_max_c"], json!(25.0));
+}
+
+#[test]
+fn invalid_uri_sibling_refuses_override() {
+    let dir = crate::fixture::temp_dir("tools-cell-uri");
+    crate::fixture::rich(&dir, POLICY);
+    let mut model = crate::cells::bundled().into_iter().find(|x| x["id"] == "eve-lf280k-rev-b-2021").unwrap();
+    model["current"]["max_continuous_discharge_a"] = json!(100);
+    let mut sibling = model.clone();
+    sibling["id"] = json!("sibling");
+    sibling["datasheet"]["url"] = json!("https://example.org/a#b#c");
+    std::fs::write(dir.join("cells.user.json"), json!([model, sibling]).to_string()).unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({"installation":"inst-a", "pack":0})).unwrap().value;
+    assert_eq!(v["packs"][0]["allowed_discharge_a"], 280.0);
+}
+
+#[test]
+fn large_cell_file_is_distinct_from_invalid() {
+    let dir = crate::fixture::temp_dir("tools-cell-large");
+    crate::fixture::rich(&dir, POLICY);
+    std::fs::write(dir.join("cells.user.json"), format!("[]{}", " ".repeat(4 * 1024 * 1024))).unwrap();
+    let result = analysis::cell_limits(&ctx(&dir, 10), &json!({"installation":"inst-a"}));
+    assert_eq!(result.err().map(|e| e.code), Some(Code::RangeTooLarge));
+}
+
+#[test]
+fn limits_include_every_alias() {
+    let dir = crate::fixture::temp_dir("tools-all-aliases");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let tx = m.unchecked_transaction().unwrap();
+    for k in 0..550 {
+        let serial = format!("SYN-{k:04}");
+        tx.execute("INSERT INTO serial_alias(board, serial, at) VALUES(2, ?1, ?2)", params![serial, k]).unwrap();
+        tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES('inst-a', 1, ?1, ?2, 'read', ?3)", params![serial, base + 10_000 + k, crate::fixture::param_block(1, [0; 8])]).unwrap();
+    }
+    tx.commit().unwrap();
+    let v = analysis::cell_limits(&ctx(&dir, 10), &json!({"installation":"inst-a", "pack":1})).unwrap().value;
+    assert_eq!(v["packs"][0]["snapshot"]["t_ms"], base + 10_549);
 }

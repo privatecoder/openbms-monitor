@@ -1,0 +1,14 @@
+[
+  ["https://example.org/a[1].pdf", false],
+  ["https://example.org/a#b#c", false],
+  ["urn:", false],
+  ["https://example.org/a?c[]=1", false],
+  ["https://example.org/a%5B1%5D#part", true],
+  ["https://example.org/%zz", false],
+  ["http://[::1]/x", true],
+  ["http://[2001:db8::1]:8080/x", true],
+  ["http://[broken]/x", false],
+  ["http://[v1.alpha]/", true],
+  ["mailto:help@example.org", true],
+  ["urn:example:test", true]
+]
