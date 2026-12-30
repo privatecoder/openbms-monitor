@@ -1380,6 +1380,9 @@ struct PackAcc {
     port: Acc,
     port_n: Option<i64>,
     last: [Option<(i64, i64)>; 4],
+    /// the rows merged and the first one's resolution: a lone row keeps its own (one answer stays one)
+    rows: usize,
+    res: Option<i64>,
 }
 
 /// Add `v` to an optional sum: unknown stays unknown only while every part is.
@@ -1405,7 +1408,7 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
         let mut st = tx.prepare(
             "SELECT site, pack, t, session, n, current, soc, voltage, remaining, cycles, ambient, mosfet, cell_max, cell_min,
                temp_max, temp_min, cells, temps, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n,
-               sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last
+               sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last, res
              FROM pack WHERE t >= ?1 AND t < ?2",
         )?;
         let mut rows = st.query([from, to])?;
@@ -1433,8 +1436,11 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
                 port: Acc::default(),
                 port_n: None,
                 last: [None; 4],
+                rows: 0,
+                res: r.get(41).unwrap_or(None),
             });
             g.n += w;
+            g.rows += 1;
             for (i, sum) in g.counts.iter_mut().enumerate() {
                 add_count(sum, r.get(25 + i)?);
             }
@@ -1484,7 +1490,7 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
            temp_max, temp_min, cells, temps, site, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n,
            res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last)
            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25,
-           1, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)",
+           ?42, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)",
     )?;
     for ((site, pack, t), g) in groups {
         let m = |i: usize| g.cols[i].mean();
@@ -1496,7 +1502,8 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
             g.cell_max.max, g.cell_min.min, g.temp_max.max, g.temp_min.min, blob_u16(&cells), blob_i16(&temps), site,
             spread.0, spread.1, current.0, current.1, g.balancing, g.bal_rows, g.bal_n,
             g.counts[0], g.counts[1], g.counts[2], g.counts[3], g.counts[4], g.counts[5], g.counts[6], g.counts[7], g.counts[8], g.counts[9],
-            g.port.mean(), g.port_n, g.last[0].map(|x| x.1), g.last[1].map(|x| x.1), g.last[2].map(|x| x.1), g.last[3].map(|x| x.1)
+            g.port.mean(), g.port_n, g.last[0].map(|x| x.1), g.last[1].map(|x| x.1), g.last[2].map(|x| x.1), g.last[3].map(|x| x.1),
+            if g.rows == 1 { g.res } else { Some(1) }
         ])?;
     }
     Ok(())
@@ -1504,20 +1511,22 @@ fn compact_packs(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
 
 /// One row per site and minute.
 fn compact_system(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
-    /// session, n, the eight value columns; step 5: the DVL weighted by its count, its count, the flag counts
-    type SysAcc = (i64, i64, Vec<Acc>, Acc, Option<i64>, [Option<i64>; 4]);
+    /// session, n, the eight value columns; step 5: the DVL weighted by its count, its count, the flag counts, the rows
+    /// merged and the first one's resolution (a lone row keeps its own)
+    type SysAcc = (i64, i64, Vec<Acc>, Acc, Option<i64>, [Option<i64>; 4], usize, Option<i64>);
     let mut groups: BTreeMap<(i64, i64), SysAcc> = BTreeMap::new();
     {
         let mut st = tx.prepare(
-            "SELECT site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault FROM system WHERE t >= ?1 AND t < ?2",
+            "SELECT site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault, res FROM system WHERE t >= ?1 AND t < ?2",
         )?;
         let mut rows = st.query([from, to])?;
         while let Some(r) = rows.next()? {
             let t: i64 = r.get(1)?;
             let w: i64 = r.get(3)?;
             let key = (r.get::<_, i64>(0)?, t.div_euclid(MINUTE_MS) * MINUTE_MS);
-            let g = groups.entry(key).or_insert_with(|| (r.get(2).unwrap_or(0), 0, vec![Acc::default(); 8], Acc::default(), None, [None; 4]));
+            let g = groups.entry(key).or_insert_with(|| (r.get(2).unwrap_or(0), 0, vec![Acc::default(); 8], Acc::default(), None, [None; 4], 0, r.get(18).unwrap_or(None)));
             g.1 += w;
+            g.6 += 1;
             for (i, acc) in g.2.iter_mut().enumerate() {
                 acc.add(r.get(4 + i)?, w);
             }
@@ -1534,11 +1543,12 @@ fn compact_system(tx: &Connection, from: i64, to: i64) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM system WHERE t >= ?1 AND t < ?2", [from, to])?;
     let mut ins = tx.prepare(
         "INSERT INTO system(site, t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15, ?16, ?17, ?18)",
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?19, ?13, ?14, ?15, ?16, ?17, ?18)",
     )?;
-    for ((site, t), (session, n, a, dvl, dvl_n, sf)) in groups {
+    for ((site, t), (session, n, a, dvl, dvl_n, sf, rows, res)) in groups {
+        let res = if rows == 1 { res } else { Some(1) };
         // limits: the lowest in the minute (the stricter one), extremes as extremes
-        ins.execute(params![site, t, session, n, a[0].mean(), a[1].mean(), a[2].mean(), a[3].min, a[4].min, a[5].min, a[6].max, a[7].min, dvl.mean(), dvl_n, sf[0], sf[1], sf[2], sf[3]])?;
+        ins.execute(params![site, t, session, n, a[0].mean(), a[1].mean(), a[2].mean(), a[3].min, a[4].min, a[5].min, a[6].max, a[7].min, dvl.mean(), dvl_n, sf[0], sf[1], sf[2], sf[3], res])?;
     }
     Ok(())
 }
@@ -3270,6 +3280,12 @@ mod tests {
         // compacting again changes nothing; a late answer of that minute joins the counts and the weighted mean
         h.maintain(base + 3 * DAY_MS);
         assert_eq!(state_rows(&path, "gw"), want);
+        // a lone answer compacted on its own stays one answer (its time on the minute), as the readers took it before
+        h.pack(base + 9 * MINUTE_MS + 1, 7, &state_update(Some(0), 0x10, 53.0, 280.0, 99.0, None));
+        h.maintain(base + 3 * DAY_MS);
+        let lone = state_rows(&path, "gw").into_iter().find(|r| r.0 == base + 9 * MINUTE_MS).unwrap();
+        assert_eq!(lone.1[..2], [Some(0), Some(1)]);
+        Connection::open(&path).unwrap().execute("DELETE FROM pack WHERE pack = 7", []).unwrap();
         h.pack(base + 59_000, 6, &state_update(Some(0b0001), 0x01, 54.00, 281.0, 97.0, Some((11.0, 9.5))));
         h.maintain(base + 3 * DAY_MS);
         let late = vec![(base, vec![Some(1), Some(4), Some(2), Some(3), Some(0), Some(1), Some(4), Some(1), Some(2), Some(1), Some(0), Some(5334), Some(5), Some(28100), Some(970), Some(110), Some(95)])];
