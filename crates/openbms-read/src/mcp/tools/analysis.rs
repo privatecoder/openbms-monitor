@@ -262,7 +262,9 @@ pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
     let bundled = crate::cells::bundled();
     let bundled_ids = crate::cells::bundled_ids();
     let user = crate::cells::user(ctx.root.as_ref());
-    let model_of = |id: &str| bundled.iter().chain(user.iter()).find(|c| c["id"].as_str() == Some(id)).map(dc::cell_of);
+    // the user's saved model first: one with a bundled id replaces it (`cells/store.ts`)
+    let valid = crate::cells::user_valid(ctx.root.as_ref());
+    let model_of = |id: &str| valid.iter().chain(bundled.iter()).find(|c| c["id"].as_str() == Some(id)).map(dc::cell_of);
     let (inst, places) = {
         let m = ctx.maint()?;
         let inst = ctx.resolve(&m, id)?;

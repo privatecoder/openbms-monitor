@@ -1087,6 +1087,32 @@ fn the_state_columns_are_exposed() {
     assert!(day["full_ah_end_t_ms"].as_i64().is_some_and(|x| x >= base));
 }
 
+/// A saved model with a bundled one's id replaces it, as in the app's database (`cells/store.ts`); a user file the app
+/// would refuse as a whole (a duplicate id, a band from above its end) is ignored as there (review C2).
+#[test]
+fn cell_limits_take_the_users_override_of_a_bundled_model() {
+    let dir = crate::fixture::temp_dir("tools-cell-override");
+    crate::fixture::rich(&dir, POLICY);
+    let mut bundled = crate::cells::bundled().into_iter().find(|x| x["id"] == "eve-lf280k-rev-b-2021").unwrap();
+    bundled["current"]["max_continuous_discharge_a"] = json!(100);
+    let user = |cells: Value| std::fs::write(dir.join("cells.user.json"), cells.to_string()).unwrap();
+    let c = ctx(&dir, 10);
+    let discharge = || analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value["packs"][0]["allowed_discharge_a"].clone();
+    assert_eq!(discharge(), json!(280.0));
+    user(json!([bundled]));
+    assert_eq!(discharge(), json!(100.0), "the override counts");
+    let v = analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value;
+    assert_eq!(v["packs"][0]["cell_type"], "eve-lf280k-rev-b-2021", "the public id stays its label");
+    user(json!([bundled, bundled]));
+    assert_eq!(discharge(), json!(280.0), "a file the app refuses counts for nothing");
+    let mut band = bundled.clone();
+    band["charge_derating"] = json!({ "basis": "C", "points": [{ "temp_min_c": 40, "temp_max_c": 10, "value": 0.5 }] });
+    user(json!([band]));
+    assert_eq!(discharge(), json!(280.0));
+    user(json!([]));
+    assert_eq!(discharge(), json!(280.0), "removed: the bundled one again");
+}
+
 /// A row of no known session (an older export, a minute across a reconnect) is never taken for one moment of the bank
 /// (review C5).
 #[test]
