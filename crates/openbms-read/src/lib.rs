@@ -14,6 +14,7 @@ pub mod live;
 #[cfg(windows)]
 pub mod live_win;
 pub mod mcp;
+pub mod params_view;
 pub mod policy;
 pub mod query;
 pub mod sanitize;

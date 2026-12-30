@@ -271,46 +271,13 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
         Some(o) => Some(openbms_proto::Parameters::parse(&o.block).map_err(|_| Fail::new(Code::LayoutUnknown, 74))?),
         None => None,
     };
-    let params: Vec<Value> = p
-        .parameters
-        .iter()
-        .map(|x| {
-            let mut v = json!({ "key": x.key, "value": out::f(Some(x.value), 4), "unit": x.unit, "raw": x.raw });
-            if let Some(q) = &q {
-                let before = &q.parameters[x.index];
-                v["before"] = out::f(Some(before.value), 4);
-                v["changed"] = json!(before.raw != x.raw);
-            }
-            v
-        })
-        .collect();
-    let mut switches = vec![];
-    for g in 0..8 {
-        for b in 0..8 {
-            let state = p.function_switches[g] >> b & 1 == 1;
-            let help_id = format!("switch.{g}.{b}");
-            let mut v = json!({ "group": g, "bit": b, "state": state });
-            if g == 0 && b >= 3 {
-                v["meaning"] = json!("firmware_dependent");
-                v["help_id"] = json!("topic.switches");
-            } else if let Some(t) = catalog::title("en", &help_id) {
-                v["name"] = json!(t);
-                v["help_id"] = json!(help_id);
-            } else {
-                v["name"] = Value::Null;
-            }
-            if let Some(q) = &q {
-                let before = q.function_switches[g] >> b & 1 == 1;
-                v["before"] = json!(before);
-                v["changed"] = json!(before != state);
-            }
-            switches.push(v);
-        }
-    }
+    let (view, before) = (crate::params_view::View::of(&p), q.as_ref().map(crate::params_view::View::of));
+    let params = crate::params_view::parameters(&view, before.as_ref());
+    let switches = crate::params_view::switches(&view, before.as_ref());
     let head = |s: &store::Snap, token: &str, under: &Value| json!({ "id": token, "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS), "read_under": under });
     Ok(Out {
         value: json!({ "snapshot": head(&snap, id, &under), "compare_to": other.as_ref().zip(compare).map(|(s, token)| head(s, token, &other_under)), "switches_unconfirmed": unconfirmed, "parameters": params, "switches": switches,
-            "note": "Group0 bits 3..7 depend on the firmware the block was read under; no name is given for them." }),
+            "note": crate::params_view::NOTE }),
         insts,
         live: false,
     })

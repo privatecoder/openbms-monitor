@@ -65,7 +65,8 @@ impl Section {
             Section::Access => Some("topic.access"),
             Section::Memory => Some("topic.memoryDiagnosis"),
             Section::Calibration | Section::SocStore => Some("topic.remoteDiagnosis"),
-            Section::Clock | Section::Parameters => None,
+            Section::Parameters => Some("topic.switches"),
+            Section::Clock => None,
         }
     }
 
@@ -177,6 +178,8 @@ pub enum Diag {
     Calibration(Calibration),
     SocStore(SocStore),
     Clock(Clock),
+    /// the feed's decoded parameter block (its device name dropped at ingestion)
+    Parameters(crate::params_view::View),
 }
 
 /// One section's observation: the value or its failure, the build it was read under, why it is unsupported or stale.
@@ -285,6 +288,7 @@ fn values(d: &Diag, g: &Generation, address: u8, at_ms: i64, now: Instant) -> Va
         Diag::Calibration(c) => calibration(c),
         Diag::SocStore(s) => soc_store(s, g, address, now),
         Diag::Clock(c) => clock(c, at_ms, &chrono::Local),
+        Diag::Parameters(p) => json!({ "parameters": crate::params_view::parameters(p, None), "switches": crate::params_view::switches(p, None), "note": crate::params_view::NOTE }),
     }
 }
 

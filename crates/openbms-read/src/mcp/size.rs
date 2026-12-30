@@ -170,6 +170,7 @@ pub fn worst_diags(now: Instant, address: u8, info: openbms_proto::ExtInfo) -> s
         (Section::Calibration, Diag::Calibration(Calibration { pages: [active, stored(openbms_proto::CalPage::Primary), stored(openbms_proto::CalPage::Backup)] })),
         (Section::SocStore, Diag::SocStore(SocStore { store, records: true, energy: true, checkpoint: true })),
         (Section::Clock, Diag::Clock(Clock { time: openbms_proto::BmsTime { year: 2099, month: 12, day: 31, hour: 23, minute: 59, second: 59 } })),
+        (Section::Parameters, Diag::Parameters(crate::params_view::View::of(&openbms_proto::Parameters::parse(&crate::fixture::param_block(address, [0xFF; 8])).unwrap()))),
     ];
     all.into_iter()
         .map(|(s, d)| (s, DiagObs { obs: Obs::new(d, t, ObsSource::ReadBack, now, i64::MAX / 4), build: Some(info), reason: None, stale: vec![stale::INPUTS_CHANGED], since: None }))
@@ -211,8 +212,6 @@ fn every_worst_section_fits_its_cap() {
         let cap = if matches!(s, crate::diag::Section::Access | crate::diag::Section::Parameters) { 32 * 1024 } else { 16 * 1024 };
         assert!(bytes <= cap, "{}: {bytes} bytes > {cap}", s.as_str());
         assert!(v.to_string().len() <= crate::live::MAX_RESPONSE);
-        if s != crate::diag::Section::Parameters {
-            assert_eq!(v["status"], "stale", "{}", s.as_str());
-        }
+        assert_eq!(v["status"], "stale", "{}", s.as_str());
     }
 }

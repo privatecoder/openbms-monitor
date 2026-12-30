@@ -293,6 +293,9 @@ pub enum Effect {
     /// the master's CCL step as the add-on read it (with its time), or None: withdrawn in this boot; for the live cache,
     /// after the boot's `NewBoot`
     Ccl(Option<(CclStep, i64)>),
+    /// a newer parameter block of a pack (from its meta or a sample), projected here (device name dropped) with the
+    /// add-on's time of the read: only the projection reaches the live cache
+    Params { address: u8, view: openbms_read::params_view::View, t: i64 },
     RoundEnd,
 }
 
@@ -324,6 +327,15 @@ pub fn feed_live(v: &FeedView) -> openbms_read::live::FeedLive {
             })
             .collect(),
     }
+}
+
+/// The feed's projected parameter block of `address` into the live section `parameters` of link `link`, with the
+/// add-on's time of the read; never stored.
+pub fn feed_params(cache: &crate::ai_live::Cache, link: u64, address: u8, view: openbms_read::params_view::View, t: i64) -> bool {
+    let Some(tk) = cache.ticket(link, None, address) else { return false };
+    let mut o = crate::ai_live::obs(tk, Ok(crate::ai_live::Diag::Parameters(view)), None, None, crate::ai_live::ObsSource::Feed);
+    o.obs.at_ms = t;
+    cache.diag(crate::ai_live::Section::Parameters, o)
 }
 
 /// How often the feed state goes to the UI while nothing about it changes (for the clock offset).
@@ -408,7 +420,7 @@ impl Feeder {
         out.push(Effect::Feed(v));
     }
 
-    fn params(&mut self, address: u8, part: &feed::Part<Vec<u8>>) -> bool {
+    fn params(&mut self, address: u8, part: &feed::Part<Vec<u8>>, out: &mut Vec<Effect>) -> bool {
         let Ok(block) = &part.value else { return false };
         let entry = self.packs.entry(address).or_insert_with(|| MetaPackView { address, ..Default::default() });
         if entry.parameters_at.is_some_and(|t| t >= part.t) {
@@ -416,6 +428,10 @@ impl Feeder {
         }
         entry.parameters = Parameters::parse(block).ok();
         entry.parameters_at = Some(part.t);
+        // the projection only (no device name) goes on to the live cache
+        if let Some(p) = &entry.parameters {
+            out.push(Effect::Params { address, view: openbms_read::params_view::View::of(p), t: part.t });
+        }
         true
     }
 
@@ -457,7 +473,7 @@ impl Feeder {
             }
             let ccl_now = entry.ccl.zip(entry.ccl_at);
             if let Some(part) = &p.params {
-                self.params(p.address, part);
+                self.params(p.address, part, out);
             }
             let last = self.firmware_t.entry(p.address).or_default();
             let newer = |t: i64, before: &mut Option<i64>| {
@@ -580,8 +596,10 @@ impl Feeder {
             let ui = PackUpdate { address: p.address, telemetry, status, error, read_at, sent_at: Some(p.sent_at) };
             let record_t = p.status.as_ref().map(|x| x.t).or(read_at).unwrap_or(p.sent_at);
             let record = serde_json::to_value(&ui).unwrap_or(Value::Null);
-            let new_params = p.params.as_ref().is_some_and(|part| self.params(p.address, part));
+            let mut params = vec![];
+            let new_params = p.params.as_ref().is_some_and(|part| self.params(p.address, part, &mut params));
             out.push(Effect::Pack { ui, record_t, record });
+            out.extend(params);
             out.push(Effect::RoundEnd);
             self.feed_effect(&mut out, false, mono_ms, new_params);
             return out;
@@ -880,6 +898,9 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
             }
             None => state.ai_live.withdraw(*gen, 0, crate::ai_live::Section::CclStep),
         },
+        Effect::Params { address, view, t } => {
+            feed_params(&state.ai_live, *gen, address, view, t);
+        }
         Effect::MasterSerial(serial) => {
             if let Some(inst) = installation {
                 crate::can_master_check(state, *gen, inst, &serial);
@@ -1105,6 +1126,41 @@ mod tests {
         let h = last_feed(&f.handle("seplos/openbms/v1/meta", &bad, 0, 2));
         assert!(!h.version_supported);
         assert!(!format!("{h:?}").contains("broker.example") && !format!("{h:?}").contains("Private"));
+    }
+
+    /// A new block from the meta or a sample becomes a `Params` effect with its projection; a repeat does not.
+    #[test]
+    fn feed_parameters_are_projected_at_ingestion() {
+        let mut f = Feeder::new("seplos");
+        let params = |e: &[Effect]| e.iter().filter_map(|x| if let Effect::Params { address, view, t } = x { Some((*address, view.parameters.len(), *t)) } else { None }).collect::<Vec<_>>();
+        let packs = json!([{"addr": 1, "r47": {"t": 6, "hex": params_hex(1)}}]);
+        assert_eq!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs.clone()), 0, 0)), vec![(1, 87, 6)]);
+        assert!(params(&f.handle("seplos/openbms/v1/meta", &meta("b1", true, packs), 0, 1)).is_empty(), "a repeat");
+        let mut msg: Value = serde_json::from_slice(&pack_msg("b1", 1, 1, 4_000, 9_000)).unwrap();
+        msg["r47"] = json!({"t": 8_000, "hex": params_hex(1)});
+        assert_eq!(params(&f.handle("seplos/openbms/v1/pack/1", &serde_json::to_vec(&msg).unwrap(), 9_000, 2)), vec![(1, 87, 8_000)], "from a sample");
+    }
+
+    /// The section holds the projection only: the device name never reaches the endpoint's answer; a boot clears it.
+    #[test]
+    fn the_feed_parameter_section_carries_no_name_and_a_boot_clears_it() {
+        let c = crate::ai_live::Cache::default();
+        c.begin(1, Some("a".into()), None);
+        c.source(1, "mqtt");
+        let block = openbms_proto::Parameters::parse(&openbms_read::fixture::param_block(1, [0xF8, 1, 0, 0, 0, 0, 0, 0])).unwrap();
+        assert!(block.device_name.contains("PRIVNAME"));
+        assert!(feed_params(&c, 1, 1, openbms_read::params_view::View::of(&block), 8_000));
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let v = openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters);
+        assert_eq!((v["status"].as_str(), v["t_ms"].as_i64()), (Some("ok"), Some(8_000)));
+        assert_eq!(v["values"]["parameters"].as_array().map(Vec::len), Some(87));
+        let g0: Vec<&Value> = v["values"]["switches"].as_array().unwrap().iter().filter(|s| s["group"] == 0 && s["bit"].as_u64().unwrap() >= 3).collect();
+        assert!(g0.iter().all(|s| s["meaning"] == "firmware_dependent"));
+        assert!(!v.to_string().contains("PRIVNAME"));
+        c.begin(2, Some("a".into()), None);
+        c.source(2, "mqtt");
+        let v = openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, crate::ai_live::Section::Parameters);
+        assert_eq!(v["status"], "not_read", "a boot (a new link) clears it");
     }
 
     /// A parameter block that only a sample carries moves the health's parameter time.
