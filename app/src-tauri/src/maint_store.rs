@@ -417,6 +417,52 @@ pub struct PatchProof {
     pub at: i64,
 }
 
+/// What the post-flash comparison found (`flash_check::Comparison`), in typed values: the board's String 2 ("same",
+/// "changed", "unchecked"), the verdict, the indices of the parameters that changed (≤ 87), the switch bytes that changed
+/// (group, before, after; ≤ 8) and whether the charge differs; None where not compared.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutcomeCheck {
+    pub identity: Option<&'static str>,
+    pub board: &'static str,
+    pub verdict: Option<&'static str>,
+    pub params: Option<Vec<usize>>,
+    pub switches: Option<Vec<(usize, u8, u8)>>,
+    pub charge: Option<bool>,
+}
+
+/// The changed parameter indices and switch bytes as stored: bounded arrays of numbers (≤ 87 indices, ≤ 8 bytes).
+fn check_json(c: &OutcomeCheck) -> (Option<String>, Option<String>) {
+    let params = c.params.as_ref().map(|p| serde_json::json!(p.iter().filter(|i| **i < 87).take(87).collect::<Vec<_>>()).to_string());
+    let switches = c.switches.as_ref().map(|s| {
+        serde_json::json!(s.iter().filter(|(g, _, _)| *g < 8).take(8).map(|(g, b, a)| serde_json::json!({ "group": g, "before": b, "after": a })).collect::<Vec<_>>()).to_string()
+    });
+    (params, switches)
+}
+
+/// What came of one installation-bound flash (`flash_outcome`, step 17). Erase sent (`written`), transfer finished
+/// (`ok`) and verified (`identity` "match") are kept apart. `run`/`run_stop`: the series it belonged to and, on the
+/// pack that stopped it, why ("unclean", "failed", "pending", "mismatch"). Deltas after − before: SOC in 0.1 points,
+/// full capacity in 0.01 Ah, cycles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlashOutcome {
+    pub log: i64,
+    pub installation: String,
+    pub address: u8,
+    pub attempt: u64,
+    pub run: Option<u64>,
+    pub run_stop: Option<&'static str>,
+    pub erase_sent: bool,
+    pub transfer_ok: bool,
+    pub stage: Option<&'static str>,
+    pub pending: bool,
+    pub identity: &'static str,
+    pub check: OutcomeCheck,
+    pub soc_delta: Option<i64>,
+    pub full_delta: Option<i64>,
+    pub cycles_delta: Option<i64>,
+    pub proof: &'static str,
+}
+
 /// A pack that may sit in its bootloader after an interrupted flash: no other address on this pack bus endpoint
 /// is flashed until it answers again or the user confirms it is disconnected or repaired.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -1943,6 +1989,60 @@ impl Store {
         Ok(self.db.last_insert_rowid())
     }
 
+    /// What came of an installation-bound flash (step 17), for its own log row only: the row must be this
+    /// installation's log at this address; its time is taken from it. True: kept.
+    pub fn put_outcome(&self, o: &FlashOutcome) -> Result<bool, String> {
+        let (params, switches) = check_json(&o.check);
+        let n = self
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO flash_outcome(log, installation, address, log_at, attempt, run, run_stop, erase_sent, transfer_ok, stage, pending, identity, board,
+                   verdict, params, switches, charge, soc_delta, full_delta, cycles_delta, proof)
+                 SELECT id, installation, address, at, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20 FROM logs
+                 WHERE id = ?1 AND installation = ?2 AND address = ?3",
+                params![
+                    o.log, o.installation, o.address, o.attempt as i64, o.run.map(|r| r as i64), o.run_stop, o.erase_sent, o.transfer_ok, o.stage, o.pending, o.identity,
+                    o.check.board, o.check.verdict, params, switches, o.check.charge, o.soc_delta, o.full_delta, o.cycles_delta, o.proof
+                ],
+            )
+            .map_err(e)?;
+        Ok(n == 1)
+    }
+
+    /// A later post-flash check of the same attempt (`log`, `installation`, `address` and `attempt` must all match).
+    /// True: kept.
+    pub fn put_recheck(&self, log: i64, inst: &str, address: u8, attempt: u64, r: &OutcomeCheck, now: i64) -> Result<bool, String> {
+        let (params, switches) = check_json(r);
+        // a comparison replaces the kept one when it decides ("same", "differs") or the kept one does not (`postReread`);
+        // the identity check when it is conclusive or none is kept
+        let n = self
+            .db
+            .execute(
+                "UPDATE flash_outcome SET recheck_at = ?5,
+                   recheck_identity = CASE WHEN ?6 IN ('match', 'mismatch') OR recheck_identity IS NULL THEN ?6 ELSE recheck_identity END,
+                   recheck_params = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?8 ELSE recheck_params END,
+                   recheck_switches = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?9 ELSE recheck_switches END,
+                   recheck_charge = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?10 ELSE recheck_charge END,
+                   recheck_verdict = CASE WHEN ?7 IN ('same', 'differs') OR recheck_verdict IS NULL OR recheck_verdict NOT IN ('same', 'differs') THEN ?7 ELSE recheck_verdict END
+                 WHERE log = ?1 AND installation = ?2 AND address = ?3 AND attempt = ?4
+                   AND EXISTS(SELECT 1 FROM logs WHERE id = ?1 AND installation = ?2 AND address = ?3 AND at = flash_outcome.log_at)",
+                params![log, inst, address, attempt as i64, now, r.identity, r.verdict, params, switches, r.charge],
+            )
+            .map_err(e)?;
+        Ok(n == 1)
+    }
+
+    /// The log's result, then its outcome: the result is kept whatever becomes of the outcome (its error is returned
+    /// apart and only logged by the caller).
+    pub fn finish_log(&self, id: i64, result: &str, outcome: Option<&FlashOutcome>) -> Result<Option<String>, String> {
+        self.set_log_result(id, result)?;
+        Ok(match outcome.map(|o| self.put_outcome(o)) {
+            Some(Err(err)) => Some(err),
+            Some(Ok(false)) => Some("flash outcome: no such log".into()),
+            _ => None,
+        })
+    }
+
     pub fn set_log_result(&self, id: i64, result: &str) -> Result<(), String> {
         self.db.execute("UPDATE logs SET result = ?2 WHERE id = ?1", params![id, result]).map_err(e)?;
         Ok(())
@@ -2585,6 +2685,56 @@ mod tests {
         let reused = s.add_log(Some(&c.id), Some(1), "flash", None, "d.log", 7).unwrap();
         assert!(reused <= lc, "the row id is used again");
         assert!(outcomes(&s).is_empty(), "and finds no outcome");
+    }
+
+    fn an_outcome(log: i64, inst: &str, address: u8) -> FlashOutcome {
+        FlashOutcome {
+            log, installation: inst.into(), address, attempt: 7, run: Some(3), run_stop: Some("unclean"), erase_sent: true, transfer_ok: true, stage: None, pending: false, identity: "match",
+            check: OutcomeCheck { identity: None, board: "same", verdict: Some("differs"), params: Some(vec![10, 86]), switches: Some(vec![(0, 0x18, 0x38)]), charge: Some(false) },
+            soc_delta: Some(-523), full_delta: Some(0), cycles_delta: Some(0), proof: "stored",
+        }
+    }
+
+    /// An outcome is kept for its own log only (installation, address), with the log's time; a recheck only for the same
+    /// attempt, and a partial recheck never replaces a decided one.
+    #[test]
+    #[allow(clippy::type_complexity)] // one row of the table, column by column
+    fn an_outcome_is_kept_for_its_own_log_and_a_recheck_for_its_attempt() {
+        let s = Store::open(&temp("outcome-put")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let b = s.create_installation("B", None, vec![]).unwrap();
+        let log = s.add_log(Some(&a.id), Some(2), "flash", None, "a.log", 55).unwrap();
+        assert!(!s.put_outcome(&an_outcome(log, &b.id, 2)).unwrap(), "another installation's log");
+        assert!(!s.put_outcome(&an_outcome(log, &a.id, 3)).unwrap(), "another address");
+        assert!(s.put_outcome(&an_outcome(log, &a.id, 2)).unwrap());
+        let row: (i64, i64, Option<i64>, Option<String>, String, Option<String>, Option<String>, Option<i64>) = s.db.query_row(
+            "SELECT log_at, attempt, run, run_stop, identity, params, switches, soc_delta FROM flash_outcome WHERE log = ?1", [log],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))).unwrap();
+        assert_eq!(row, (55, 7, Some(3), Some("unclean".into()), "match".into(), Some("[10,86]".into()), Some("[{\"after\":56,\"before\":24,\"group\":0}]".into()), Some(-523)));
+        let decided = OutcomeCheck { identity: Some("match"), board: "same", verdict: Some("same"), params: Some(vec![]), switches: Some(vec![]), charge: Some(false) };
+        assert!(!s.put_recheck(log, &a.id, 2, 8, &decided, 60).unwrap(), "another attempt");
+        assert!(!s.put_recheck(log, &b.id, 2, 7, &decided, 60).unwrap(), "another installation");
+        assert!(s.put_recheck(log, &a.id, 2, 7, &decided, 60).unwrap());
+        // a later partial read keeps the decided one; its identity check only when conclusive
+        let partial = OutcomeCheck { identity: Some("unchecked"), board: "unchecked", verdict: Some("incomplete"), params: None, switches: None, charge: None };
+        assert!(s.put_recheck(log, &a.id, 2, 7, &partial, 70).unwrap());
+        let r: (i64, Option<String>, Option<String>, Option<String>, Option<i64>) = s.db.query_row(
+            "SELECT recheck_at, recheck_verdict, recheck_identity, recheck_params, recheck_charge FROM flash_outcome WHERE log = ?1", [log],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+        assert_eq!(r, (70, Some("same".into()), Some("match".into()), Some("[]".into()), Some(0)));
+    }
+
+    /// The log's result does not depend on its outcome: one that cannot be kept leaves the result in place.
+    #[test]
+    fn the_log_result_stays_when_the_outcome_cannot_be_kept() {
+        let s = Store::open(&temp("outcome-fail")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let log = s.add_log(Some(&a.id), Some(2), "flash", None, "a.log", 55).unwrap();
+        s.db.execute_batch("DROP TABLE flash_outcome;").unwrap();
+        let err = s.finish_log(log, "ok", Some(&an_outcome(log, &a.id, 2))).unwrap();
+        assert!(err.is_some(), "the outcome's error is told apart");
+        let result: Option<String> = s.db.query_row("SELECT result FROM logs WHERE id = ?1", [log], |r| r.get(0)).unwrap();
+        assert_eq!(result.as_deref(), Some("ok"));
     }
 
     #[test]

@@ -446,6 +446,9 @@ pub fn events(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out { value: json!({ "events": items, "cursor": next, "time_zone": out::time_zone() }), insts: vec![inst.id], live: false })
 }
 
+/// (key, severity) → intervals clipped to the range (start, end, still open at its end), in start order.
+type Intervals = std::collections::BTreeMap<(&'static str, &'static str), Vec<(i64, i64, bool)>>;
+
 /// Events of one pack read for a summary: far above a month of any real bank; beyond it the range is too large.
 const MAX_SUMMARY_EVENTS: usize = 100_000;
 
@@ -493,8 +496,7 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
     let (mut items, mut next): (Vec<Value>, Option<String>) = (vec![], None);
     for (i, pack) in todo.iter().enumerate() {
         ctx.deadline.check()?;
-        // (key, severity) → intervals clipped to the range, in start order
-        let mut per: std::collections::BTreeMap<(&'static str, &'static str), Vec<(i64, i64, bool)>> = Default::default();
+        let mut per: Intervals = Default::default();
         let mut rows = st.query(params![inst.id, from, to, severity, hwm, pack, MAX_SUMMARY_EVENTS as i64 + 1]).or_fail()?;
         let mut n = 0;
         while let Some(r) = rows.next().or_fail()? {
