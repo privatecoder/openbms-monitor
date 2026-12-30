@@ -1240,6 +1240,41 @@ fn cell_limits_take_no_row_of_unknown_session_for_the_bank() {
     assert_eq!((v["headroom"].clone(), v["reason"].clone()), (Value::Null, json!("mixed_sessions")));
 }
 
+/// A last value counts at its own time, not its row's: a minute row's value from after the end is not the day's or
+/// the bucket's, one from after the start is (its row begins before it), and the latest by that time wins over a row
+/// stored later (review G).
+#[test]
+fn last_values_count_at_their_own_time() {
+    let dir = crate::fixture::temp_dir("tools-last-times");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let m0 = base - 3 * 3_600_000;
+    // a minute row (its value from +50 s) and a late single answer of +20 s in the same minute
+    h.execute_batch(&format!(
+        "INSERT INTO pack(site, pack, t, session, n, current, res, full_last, full_t, soh_last, soh_t) VALUES(1, 5, {m0}, 1, 4, 0, 1, 28100, {m0} + 50000, 970, {m0} + 50000);
+         INSERT INTO pack(site, pack, t, session, n, current, res, full_last, full_t, soh_last, soh_t) VALUES(1, 5, {m0} + 20000, 1, 1, 0, 0, 27900, {m0} + 20000, 990, {m0} + 20000);
+         INSERT OR IGNORE INTO site_packs VALUES('inst-a', 5);"
+    ))
+    .unwrap();
+    let c = ctx(&dir, 10);
+    let day = |from: i64, to: i64| {
+        let v = rec::daily_summary(&c, &json!({ "installation": "inst-a", "from": t(from), "to": t(to), "packs": [5] })).unwrap().value;
+        let d = v["days"].as_array().unwrap().iter().find(|d| !d["full_ah_end"].is_null()).cloned().unwrap_or(Value::Null);
+        (d["full_ah_end"].clone(), d["full_ah_end_t_ms"].clone())
+    };
+    assert_eq!(day(m0 - 3_600_000, m0 + 3_600_000), (json!(281.0), json!(m0 + 50_000)), "the latest by its own time");
+    assert_eq!(day(m0 - 3_600_000, m0 + 30_000), (json!(279.0), json!(m0 + 20_000)), "a value after the end is not the day's");
+    assert_eq!(day(m0 + 30_000, m0 + 3_600_000), (json!(281.0), json!(m0 + 50_000)), "its row began before the start");
+    let series = |from: i64, to: i64| {
+        let v = rec::history_series(&c, &json!({ "installation": "inst-a", "from": t(from), "to": t(to), "packs": [5], "metrics": ["full_ah_last"], "max_points": 2 })).unwrap().value;
+        v["packs"]["5"]["full_ah_last"].as_array().unwrap_or_else(|| panic!("{v}")).iter().filter(|x| !x.is_null()).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(series(m0 - 600_000, m0 + 60_000), vec![json!(281.0)], "the latest by its own time in its bucket");
+    assert_eq!(series(m0, m0 + 60_000), vec![json!(279.0), json!(281.0)], "each in the bucket of its own time");
+    assert_eq!(series(m0 + 30_000, m0 + 60_000), vec![json!(281.0)]);
+    assert_eq!(series(m0, m0 + 30_000), vec![json!(279.0)]);
+}
+
 /// The step 5 series end at the requested end: a row after `to` (in the grid's unused tail) never enters a bucket.
 #[test]
 fn state_series_stop_at_the_requested_end() {

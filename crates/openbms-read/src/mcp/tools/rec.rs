@@ -278,6 +278,14 @@ fn series_value(h: &ReadTxn, site: &str, from: i64, to: i64, packs: &[u8], metri
         }
         by_pack.insert(p.to_string(), Value::Object(m));
     }
+    // a pack with no row of its own in the range can still have a last value there (a minute row begun before it)
+    let nulls = || Value::Array(vec![Value::Null; s.x.len()]);
+    for (p, st) in states.iter().filter(|(p, _)| !s.packs.contains_key(p)) {
+        let m: Map<String, Value> = metrics.iter().map(|metric| (metric.to_string(), if STATE_METRICS.contains(metric) { st.get(*metric).cloned().unwrap_or_else(nulls) } else { nulls() })).collect();
+        if m.values().any(|c| c.as_array().is_some_and(|a| a.iter().any(|x| !x.is_null()))) {
+            by_pack.insert(p.to_string(), Value::Object(m));
+        }
+    }
     let sys = match system {
         Some(extra) => s.system.as_ref().map(|c| {
             let mut v = json!({ "current_a": c.current.iter().map(|v| out::f(*v, 2)).collect::<Vec<_>>(), "soc_pct": c.soc.iter().map(|v| out::f(*v, 1)).collect::<Vec<_>>(),
@@ -318,18 +326,43 @@ fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, to: i64, step:
     // the requested end, as the series' own rows (the grid's last bucket may reach past it)
     let mut st = h
         .conn
-        .prepare(&format!("SELECT pack, t, {STATE_COLS} FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) AND pack IN ({}) AND t >= ?2 AND t <= ?3 ORDER BY t", crate::query::series::pack_list(packs)))
+        .prepare(&format!(
+            "SELECT pack, t, {STATE_COLS}, full_t, soh_t, e_chg_t, e_dis_t FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) AND pack IN ({}) AND t >= ?2 AND t <= ?3 ORDER BY t",
+            crate::query::series::pack_list(packs)
+        ))
         .or_fail()?;
-    let mut rows = st.query(params![site, from, to]).or_fail()?;
-    // per pack and bucket: [sw_n, 4 switches, st_n, 4 states], port (sum, n), 4 last values
-    type Acc = ([i64; 10], [bool; 10], (f64, i64), [Option<i64>; 4]);
+    // from the minute before: a minute row begun before the start may hold a last value from after it
+    let mut rows = st.query(params![site, from - 60_000, to]).or_fail()?;
+    // per pack and bucket: [sw_n, 4 switches, st_n, 4 states], port (sum, n), 4 last values with their times
+    type Acc = ([i64; 10], [bool; 10], (f64, i64), [Option<(i64, i64)>; 4]);
     let mut acc: std::collections::BTreeMap<u8, Vec<Acc>> = Default::default();
     while let Some(r) = rows.next().or_fail()? {
         h.deadline.check()?;
         let p: u8 = r.get(0).or_fail()?;
-        let Some(b) = bucket(r.get(1).or_fail()?) else { continue };
+        let t: i64 = r.get(1).or_fail()?;
         let g = |i: usize| r.get::<_, Option<i64>>(2 + i).or_fail();
-        let a = &mut acc.entry(p).or_insert_with(|| vec![([0; 10], [false; 10], (0.0, 0), [None; 4]); n])[b];
+        let list = acc.entry(p).or_insert_with(|| vec![([0; 10], [false; 10], (0.0, 0), [None; 4]); n]);
+        // a last value in the bucket of its own time, the latest by that time (each value its own bucket: no one row
+        // of buckets to iterate)
+        #[allow(clippy::needless_range_loop)]
+        for k in 0..4 {
+            let (Some(x), at) = (g(13 + k)?, g(17 + k)?.unwrap_or(t)) else { continue };
+            if at < from || at > to {
+                continue;
+            }
+            if let Some(b) = bucket(at) {
+                let slot = &mut list[b].3[k];
+                if slot.is_none_or(|(prev, _)| at >= prev) {
+                    *slot = Some((at, x));
+                }
+            }
+        }
+        // counts and sums by the row's own time, within the range
+        if t < from {
+            continue;
+        }
+        let Some(b) = bucket(t) else { continue };
+        let a = &mut list[b];
         for k in 0..10 {
             if let Some(x) = g(1 + k)? {
                 a.0[k] += x;
@@ -339,11 +372,6 @@ fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, to: i64, step:
         if let (Some(v), Some(c)) = (g(11)?, g(12)?.filter(|c| *c > 0)) {
             a.2 .0 += v as f64;
             a.2 .1 += c;
-        }
-        for (k, slot) in a.3.iter_mut().enumerate() {
-            if let Some(x) = g(13 + k)? {
-                *slot = Some(x);
-            }
         }
     }
     let share = |a: &Acc, k: usize, total: usize| if a.1[total] && a.0[total] > 0 && a.1[k] { out::f(Some(100.0 * a.0[k] as f64 / a.0[total] as f64), 1) } else { Value::Null };
@@ -359,10 +387,10 @@ fn state_series(h: &ReadTxn, site: &str, packs: &[u8], from: i64, to: i64, step:
         m.insert("state_standby_pct".into(), col(&|a| share(a, 8, 5)));
         m.insert("state_off_pct".into(), col(&|a| share(a, 9, 5)));
         m.insert("port_voltage_v".into(), col(&|a| if a.2 .1 > 0 { out::f(Some(a.2 .0 / a.2 .1 as f64 / 100.0), 3) } else { Value::Null }));
-        m.insert("full_ah_last".into(), col(&|a| out::ah_10mah(a.3[0])));
-        m.insert("soh_pct_last".into(), col(&|a| out::pct_permille(a.3[1])));
-        m.insert("energy_charged_kwh_last".into(), col(&|a| out::c_dc(a.3[2])));
-        m.insert("energy_discharged_kwh_last".into(), col(&|a| out::c_dc(a.3[3])));
+        m.insert("full_ah_last".into(), col(&|a| out::ah_10mah(a.3[0].map(|x| x.1))));
+        m.insert("soh_pct_last".into(), col(&|a| out::pct_permille(a.3[1].map(|x| x.1))));
+        m.insert("energy_charged_kwh_last".into(), col(&|a| out::c_dc(a.3[2].map(|x| x.1))));
+        m.insert("energy_discharged_kwh_last".into(), col(&|a| out::c_dc(a.3[3].map(|x| x.1))));
         out.insert(p, m);
     }
     // the master: DVL (sum, n), flag rows and the three flags
@@ -810,7 +838,8 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
     let sql = format!("SELECT t, session, current, soc, remaining, cycles, {RAW_SQL}, full_last, soh_last, full_t, soh_t FROM pack WHERE site = ?1 AND pack = ?2 AND t >= ?3 AND t <= ?4 ORDER BY t");
     let mut medians: std::collections::HashMap<i64, Option<i64>> = Default::default();
     let mut st = h.conn.prepare_cached(&sql).or_fail()?;
-    let mut rows = st.query(params![sid, pack, before.unwrap_or(lo), after.unwrap_or(hi)]).or_fail()?;
+    // also the minute before the start: a minute row begun then may hold a last value from after it
+    let mut rows = st.query(params![sid, pack, before.unwrap_or(lo).min(lo - 60_000), after.unwrap_or(hi)]).or_fail()?;
     let mut prev: Option<(i64, i64, f64)> = None;
     let day_of = |t: i64| days.windows(2).position(|w| t >= w[0] && t < w[1] && t >= from && t < to);
     while let Some(r) = rows.next().or_fail()? {
@@ -820,6 +849,19 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
         let current: Option<i64> = r.get(2).or_fail()?;
         let (soc, remaining, cycles): (Option<i64>, Option<i64>, Option<i64>) = (r.get(3).or_fail()?, r.get(4).or_fail()?, r.get(5).or_fail()?);
         let raw: bool = r.get(6).or_fail()?;
+        // the last values at their own times (a minute row's may lie in the next day or past the range): the day and the
+        // range by that time, the latest by that time
+        let (full, soh): (Option<i64>, Option<i64>) = (r.get(7).or_fail()?, r.get(8).or_fail()?);
+        let (full_t, soh_t): (Option<i64>, Option<i64>) = (r.get(9).or_fail()?, r.get(10).or_fail()?);
+        for (value, at, slot) in [(full, full_t, 0), (soh, soh_t, 1)] {
+            let (Some(x), at) = (value, at.unwrap_or(t)) else { continue };
+            if let Some(d) = day_of(at) {
+                let end = if slot == 0 { &mut flows[d].full_end } else { &mut flows[d].soh_end };
+                if end.is_none_or(|(prev, _)| at >= prev) {
+                    *end = Some((at, x));
+                }
+            }
+        }
         if let Some(d) = day_of(t) {
             let f = &mut flows[d];
             f.remaining_max = f.remaining_max.max(remaining);
@@ -830,15 +872,6 @@ fn pack_days(h: &ReadTxn, sid: i64, pack: u8, days: &[i64], from: i64, to: i64) 
             }
             if cycles.is_some() {
                 f.cycles_end = cycles;
-            }
-            let (full, soh): (Option<i64>, Option<i64>) = (r.get(7).or_fail()?, r.get(8).or_fail()?);
-            // each with its own time (a minute row's value may be from before its last answer)
-            let (full_t, soh_t): (Option<i64>, Option<i64>) = (r.get(9).or_fail()?, r.get(10).or_fail()?);
-            if let Some(x) = full {
-                f.full_end = Some((full_t.unwrap_or(t), x));
-            }
-            if let Some(x) = soh {
-                f.soh_end = Some((soh_t.unwrap_or(t), x));
             }
             if !raw {
                 if let Some(c) = current {
