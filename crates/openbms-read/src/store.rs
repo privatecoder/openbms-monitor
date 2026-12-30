@@ -17,7 +17,7 @@ pub const QUERIES: &[&str] = &[
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
 const Q_BOARDS: &str = "SELECT id, address, bms_serial, battery_serial, first_seen, last_seen, gone, current_at, serial_canonical,
-    (SELECT COUNT(*) FROM serial_alias s WHERE s.board = boards.id) FROM boards WHERE installation = ?1
+    (SELECT COUNT(*) FROM serial_alias s WHERE s.board = boards.id), occupied_since FROM boards WHERE installation = ?1
   ORDER BY address, current_at IS NULL, current_at DESC, id DESC LIMIT ?2";
 /// The one board of a place a String 2 names (its own or an alias): how many there are, and the lowest id.
 const Q_BOARD_ID: &str = "SELECT COUNT(DISTINCT b.id), MIN(b.id) FROM boards b WHERE b.installation = ?1 AND b.address = ?2
@@ -146,6 +146,8 @@ pub struct Board {
     /// its String 2 was recorded from canonical raw bytes; None: before that was known
     pub canonical: Option<bool>,
     pub aliases: i64,
+    /// when its current stay at the place began (not moved by a reconfirmation); None: not known (before it was kept)
+    pub occupied_since: Option<i64>,
 }
 
 /// The boards of an installation, per place newest first; the first of a place is current unless marked gone.
@@ -165,6 +167,7 @@ pub fn boards(c: &Connection, inst: &str) -> Res<Vec<Board>> {
                 current_at: r.get(7)?,
                 canonical: r.get::<_, Option<i64>>(8)?.map(|c| c != 0),
                 aliases: r.get(9)?,
+                occupied_since: r.get(10)?,
             })
         })
         .or_fail()?
@@ -934,7 +937,7 @@ mod tests {
     /// master serial, MQTT, file names) must never appear; JSON settings only for their strict parsers.
     const ALLOWED: &[(&str, &[&str])] = &[
         ("installations", &["id", "created", "archived", "last_connect"]),
-        ("boards", &["id", "installation", "address", "bms_serial", "battery_serial", "first_seen", "last_seen", "gone", "current_at", "serial_canonical"]),
+        ("boards", &["id", "installation", "address", "bms_serial", "battery_serial", "first_seen", "last_seen", "gone", "current_at", "serial_canonical", "occupied_since"]),
         // compared inside SQL only (`Q_MASTER_SERIAL`): the serial itself is never selected
         ("master_serial", &["installation", "serial", "at"]),
         ("serial_alias", &["serial", "board", "id"]),
@@ -1242,7 +1245,7 @@ mod tests {
         let i = all.iter().position(|x| x.id == newest.id).unwrap();
         assert!(switches_unconfirmed(&all[i], &all[i + 1..]), "the full-history rule");
         assert!(unconfirmed(&db, "i", &newest).unwrap(), "the query rule agrees beyond 5 000 rows");
-        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, current: true, current_at: None, canonical: None, aliases: 0 };
+        let board = Board { id: 1, address: 0, bms_serial: "S".into(), battery_serial: None, first_seen: 0, last_seen: 0, gone: false, current: true, current_at: None, canonical: None, aliases: 0, occupied_since: None };
         let shown = latest_per_place(&db, "i", &[board]).unwrap();
         assert_eq!((shown[0].0.id, shown[0].1), (newest.id, true), "the current board's newest, not the other board's");
     }

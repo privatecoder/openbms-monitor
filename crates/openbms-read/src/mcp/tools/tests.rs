@@ -1133,6 +1133,31 @@ fn cell_limits_attribute_rows_and_blocks_to_the_current_board_only() {
     assert_eq!(v["packs"][0]["snapshot"], Value::Null, "only an ambiguous block: none");
 }
 
+/// A row is the current board's from the start of its current stay (kept apart from reconfirmations): another board's
+/// readings before that board came back are not taken for it, a reconfirmed board keeps its older rows, and where the
+/// start is unknown and another board was ever at the place the row is unclear (review B).
+#[test]
+fn cell_limits_take_rows_from_the_current_stay_only() {
+    let dir = crate::fixture::temp_dir("tools-cell-stay");
+    let base = crate::fixture::rich(&dir, POLICY);
+    let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
+    let c = ctx(&dir, 10);
+    let row_board = || analysis::cell_limits(&c, &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value["packs"][0]["row"]["board"].clone();
+    let last_row = base + 719 * 10_000;
+    // B was read once early, recorded later; A came back after B's last row without a row of its own
+    m.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at, occupied_since) VALUES(9, 'inst-a', 0, 'OTHER0000009', ?1, ?1, 0, ?1)", [base - 1000]).unwrap();
+    m.execute("UPDATE boards SET occupied_since = ?1, current_at = ?1 WHERE id = 1", [last_row + 5_000]).unwrap();
+    assert_eq!(row_board(), "unclear", "B's reading is not A's");
+    // a routine reconfirmation of A since: its stay began before the row
+    m.execute("UPDATE boards SET occupied_since = ?1, current_at = ?2 WHERE id = 1", params![base - 500, last_row + 9_000]).unwrap();
+    assert_eq!(row_board(), "current");
+    // the start not known (a board from before the update) with another board at the place: unclear
+    m.execute("UPDATE boards SET occupied_since = NULL WHERE id = 1", []).unwrap();
+    assert_eq!(row_board(), "unclear");
+    m.execute("DELETE FROM boards WHERE id = 9", []).unwrap();
+    assert_eq!(row_board(), "current", "the only board ever at the place");
+}
+
 /// A saved model with a bundled one's id replaces it, as in the app's database (`cells/store.ts`); a user file the app
 /// would refuse as a whole (a duplicate id, a band from above its end) is ignored as there (review C2).
 #[test]

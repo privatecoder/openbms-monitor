@@ -247,7 +247,7 @@ struct LimitsPlace {
     pack: u8,
     model: Option<(String, f64, Option<crate::derive::cells::Cell>)>,
     snapshot: Option<crate::store::Snap>,
-    /// from when a row is the current board's (its first sighting, after every other board of the place was last seen)
+    /// from when a row is the current board's (the start of its current stay); None: no row can be given to it
     board_since: Option<i64>,
 }
 
@@ -289,9 +289,10 @@ pub fn cell_limits(ctx: &Ctx, args: &Value) -> Res<Out> {
                 None => None,
             };
             let model = assigned.iter().find(|x| x.0 == a).map(|(_, id, n)| (crate::cells::type_label(id, &bundled_ids, &user), *n, model_of(id)));
-            // a row is this board's only after it first appeared and after every other board of the place was last seen:
-            // a board seen in between (a swap and back) makes an earlier row's owner unclear
-            let since = current.map(|b| boards.iter().filter(|o| o.address == a && o.id != b.id).map(|o| o.last_seen + 1).fold(b.first_seen, i64::max));
+            // a row is this board's from the start of its current stay (a reconfirmation does not move it); not known
+            // (a board from before it was kept) only where no other board was ever at the place, else unclear
+            let alone = !boards.iter().any(|o| o.address == a && Some(o.id) != current.map(|b| b.id));
+            let since = current.and_then(|b| b.occupied_since.or(alone.then_some(b.first_seen)));
             places.push(LimitsPlace { pack: a, model, snapshot, board_since: since });
         }
         (inst, places, expected)

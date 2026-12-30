@@ -7,7 +7,7 @@
 pub const HISTORY_USER_VERSION: i32 = 1;
 pub const HISTORY_MIGRATIONS: usize = 5;
 /// `maintenance.sqlite`: migrations count in `user_version`.
-pub const MAINT_USER_VERSION: i64 = 17;
+pub const MAINT_USER_VERSION: i64 = 18;
 
 /// Fixed file names below the data root.
 pub const HISTORY_FILE: &str = "history.sqlite";

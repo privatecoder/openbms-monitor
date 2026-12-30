@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS bootloader_pending(id INTEGER PRIMARY KEY, endpoint T
 ";
 
 /// Migrations after SCHEMA, in order. The SQL is frozen as it was written: later changes are new steps.
-const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings, firmware_evidence, flash_outcome];
+const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings, firmware_evidence, flash_outcome, occupancy_start];
 
 /// 1: the tables of installations that own their data.
 fn installation_data(db: &Connection) -> rusqlite::Result<()> {
@@ -245,6 +245,17 @@ fn flash_outcome(db: &Connection) -> rusqlite::Result<()> {
            recheck_charge INTEGER);
          CREATE INDEX IF NOT EXISTS flash_outcome_place ON flash_outcome(installation, address, log_at);",
     )
+}
+
+/// 18: when a board's current stay at its place began (`occupied_since`): set when it takes the place (new, or back
+/// after another board), never moved by a reconfirmation (`current_at` is). NULL for every board from before: unknown,
+/// so a reading of that place cannot be given to it by time alone. Added only where the table lacks it.
+fn occupancy_start(db: &Connection) -> rusqlite::Result<()> {
+    let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('boards') WHERE name = 'occupied_since')", [], |r| r.get(0))?;
+    if !has {
+        db.execute_batch("ALTER TABLE boards ADD COLUMN occupied_since INTEGER;")?;
+    }
+    Ok(())
 }
 
 /// A pack selection as the UI stores it: search, a count 1..=16 (addresses 0..n-1) or one address 0..=DIP_MAX.
@@ -1445,7 +1456,8 @@ impl Store {
                         if b.bms_serial != serial {
                             self.rename_board(&b, serial, now)?;
                         }
-                        self.db.execute("UPDATE boards SET last_seen = ?2, current_at = ?2, gone = NULL WHERE id = ?1", params![b.id, now]).map_err(e)?;
+                        // it takes the place again: a new stay begins
+                        self.db.execute("UPDATE boards SET last_seen = ?2, current_at = ?2, occupied_since = ?2, gone = NULL WHERE id = ?1", params![b.id, now]).map_err(e)?;
                         if let Some(bat) = battery {
                             self.db.execute("UPDATE boards SET battery_serial = ?2 WHERE id = ?1", params![b.id, bat]).map_err(e)?;
                         }
@@ -1453,7 +1465,7 @@ impl Store {
                     None => {
                         self.db
                             .execute(
-                                "INSERT INTO boards(installation, address, bms_serial, battery_serial, first_seen, last_seen, current_at, serial_canonical) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6)",
+                                "INSERT INTO boards(installation, address, bms_serial, battery_serial, first_seen, last_seen, current_at, serial_canonical, occupied_since) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?5)",
                                 params![inst, address, serial, battery.flatten(), now, canonical],
                             )
                             .map_err(e)?;
@@ -2603,7 +2615,7 @@ mod tests {
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), MIGRATIONS.len() as i64);
-        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-16".to_string(), "maintenance.sqlite.bak-17".to_string()]);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-16".to_string(), "maintenance.sqlite.bak-17".to_string(), "maintenance.sqlite.bak-18".to_string()]);
         let rows: Vec<(u8, Option<String>)> = s.db.prepare("SELECT pack, installation FROM bootloader_pending").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
         assert_eq!(rows, vec![(3, None)], "every row kept, a legacy record unowned");
         firmware_evidence(&s.db).unwrap();
@@ -2612,7 +2624,7 @@ mod tests {
         drop(Store::open(&fresh).unwrap());
         assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
         let s = Store::open(&path).unwrap();
-        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (MIGRATIONS.len() as i64, 2), "a second open runs nothing");
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (MIGRATIONS.len() as i64, 3), "a second open runs nothing");
     }
 
     /// A step that fails leaves the file as it was: no column, the version unchanged.
@@ -2645,8 +2657,8 @@ mod tests {
             std::fs::remove_file(path.with_file_name(f)).unwrap();
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(version(&s), 17);
-        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-17".to_string()]);
+        assert_eq!(version(&s), 18);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-17".to_string(), "maintenance.sqlite.bak-18".to_string()]);
         assert_eq!(s.db.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "every row kept");
         assert_eq!(s.db.query_row("SELECT COUNT(*) FROM flash_outcome", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no outcome is made up for an old log");
         flash_outcome(&s.db).unwrap();
@@ -2655,7 +2667,53 @@ mod tests {
         drop(Store::open(&fresh).unwrap());
         assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
         let s = Store::open(&path).unwrap();
-        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (17, 1), "a second open runs nothing");
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (18, 2), "a second open runs nothing");
+    }
+
+    /// A file at version 17: step 18 adds when a board's current stay at its place began (unknown for every board from
+    /// before), the same layout as a fresh file, idempotent; a second open does nothing.
+    #[test]
+    fn step_18_occupancy_start() {
+        let path = temp("step18");
+        {
+            let s = Store::open(&path).unwrap();
+            let a = s.create_installation("A", None, vec![]).unwrap();
+            s.board_seen(&a.id, 1, &SerialValue::Set { value: "SYN-1".into(), truncated: false }, &SerialValue::NoAnswer, 10).unwrap();
+            s.db.execute_batch("ALTER TABLE boards DROP COLUMN occupied_since; PRAGMA user_version = 17;").unwrap();
+        }
+        for f in crate::migrate::backups(&path) {
+            std::fs::remove_file(path.with_file_name(f)).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(version(&s), 18);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-18".to_string()]);
+        assert_eq!(s.db.query_row("SELECT occupied_since FROM boards", [], |r| r.get::<_, Option<i64>>(0)).unwrap(), None, "unknown for a board from before");
+        occupancy_start(&s.db).unwrap();
+        drop(s);
+        let fresh = temp("step18-fresh");
+        drop(Store::open(&fresh).unwrap());
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        let s = Store::open(&path).unwrap();
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (18, 1), "a second open runs nothing");
+    }
+
+    /// The start of a board's stay moves when it becomes current at its place (new, or back after another board), never
+    /// on a reconfirmation (review B).
+    #[test]
+    fn a_boards_stay_begins_when_it_takes_the_place_not_when_reconfirmed() {
+        let s = Store::open(&temp("occupancy")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let seen = |serial: &str, at: i64| {
+            s.board_seen(&a.id, 1, &SerialValue::Set { value: serial.into(), truncated: false }, &SerialValue::NoAnswer, at).unwrap();
+        };
+        let since = |serial: &str| s.db.query_row("SELECT occupied_since FROM boards WHERE bms_serial = ?1", [serial], |r| r.get::<_, Option<i64>>(0)).unwrap();
+        seen("SYN-A", 10);
+        seen("SYN-A", 15);
+        assert_eq!(since("SYN-A"), Some(10), "a reconfirmation keeps the start");
+        seen("SYN-B", 20);
+        assert_eq!(since("SYN-B"), Some(20));
+        seen("SYN-A", 30);
+        assert_eq!(since("SYN-A"), Some(30), "back after another board: a new stay");
     }
 
     #[test]
