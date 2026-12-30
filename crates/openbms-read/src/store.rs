@@ -1,6 +1,7 @@
 //! Narrow read queries on `maintenance.sqlite`. Nothing of the app's `Store` is reused, and every query selects only
-//! allowed columns, so names, endpoints, links, `control`, `legacy`, the master serial, MQTT, wiring, diagnosis,
-//! notifications and file names can never be fetched by accident (`QUERIES` is checked against a column allow list).
+//! allowed columns, so names, endpoints, links, `control`, `legacy`, the master serial, MQTT and file names can never be
+//! fetched by accident (`QUERIES` is checked against a column allow list). The JSON settings (diagnosis, devices,
+//! notifications, pack selection, wiring) are read only into their strict parsers (`stored.rs`).
 //! Every query binds the installation as a parameter, also for direct ids.
 
 use crate::error::{OrFail, Res};
@@ -11,6 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub const QUERIES: &[&str] = &[
     Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
     Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG, Q_MASTER_READ, Q_PATCH_PROOF, Q_HARD_STOP, Q_EXPECTED, Q_FIRMWARE_SEEN, Q_SNAPSHOT_PATCH, Q_PENDING,
+    Q_DIAGNOSIS,
 ];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
@@ -26,8 +28,11 @@ pub const MAX_BOARDS: usize = 500;
 /// few KiB. Bounds count bytes (`length(CAST(x AS BLOB))`): `length` of a text counts characters up to a NUL.
 pub const MAX_CELL_TYPE: i64 = 4096;
 pub const MAX_DEVICES: i64 = 1024 * 1024;
+/// The diagnosis setting: offsets and at most a few dozen measurements, far below this.
+pub const MAX_DIAGNOSIS: i64 = 1024 * 1024;
 const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installation = ?1 AND length(CAST(cell_type AS BLOB)) <= ?2 ORDER BY address";
 const Q_LAYOUT: &str = "SELECT groups, pairs FROM layout WHERE installation = ?1";
+const Q_DIAGNOSIS: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END FROM diagnosis WHERE installation = ?1";
 const Q_DEVICES: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END FROM devices WHERE installation = ?1";
 const Q_SNAPSHOTS: &str = "SELECT id, address, bms_serial, at, kind FROM param_snapshots WHERE installation = ?1 AND (?2 IS NULL OR address = ?2)
   AND (at < ?3 OR (at = ?3 AND id < ?4)) AND id <= ?5 ORDER BY at DESC, id DESC LIMIT ?6";
@@ -211,6 +216,17 @@ pub fn devices(c: &Connection, inst: &str) -> Res<serde_json::Value> {
         Some((false, _)) => Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 88)),
         Some((true, t)) => Ok(t.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()),
         None => Ok(serde_json::Value::Null),
+    }
+}
+
+/// The stored diagnosis setting as its text (bounded in SQL; `range_too_large` beyond), None: none stored. The text
+/// never leaves the reader: `stored::diagnosis` takes numbers only, and its hash seals a cursor.
+pub fn diagnosis(c: &Connection, inst: &str) -> Res<Option<String>> {
+    let row: Option<(bool, Option<String>)> = c.query_row(Q_DIAGNOSIS, params![inst, MAX_DIAGNOSIS], |r| Ok((r.get(0)?, r.get(1)?))).optional().or_fail()?;
+    match row {
+        Some((false, _)) => Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 142)),
+        Some((true, t)) => Ok(t),
+        None => Ok(None),
     }
 }
 
@@ -629,7 +645,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The only tables and columns any query may name. Everything else (names, endpoints, links, control, legacy,
-    /// master serial, MQTT, wiring, diagnosis, notifications, file names, pack selection) must never appear.
+    /// master serial, MQTT, file names) must never appear; JSON settings only for their strict parsers.
     const ALLOWED: &[(&str, &[&str])] = &[
         ("installations", &["id", "created", "archived"]),
         ("boards", &["id", "installation", "address", "bms_serial", "battery_serial", "first_seen", "last_seen", "gone", "current_at"]),
@@ -637,6 +653,7 @@ mod tests {
         ("place", &["installation", "address", "cell_type"]),
         ("layout", &["installation", "groups", "pairs"]),
         ("devices", &["installation", "data"]),
+        ("diagnosis", &["installation", "data"]),
         ("param_snapshots", &["id", "installation", "address", "bms_serial", "at", "kind", "block"]),
         ("bms_records", &["id", "installation", "address", "record", "read_at"]),
         ("logs", &["id", "installation", "address", "at", "kind", "release", "result"]),

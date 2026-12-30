@@ -20,6 +20,7 @@ pub mod sanitize;
 pub mod schema;
 pub mod sql;
 pub mod store;
+pub mod stored;
 
 #[cfg(any(test, feature = "test-harness"))]
 pub mod fixture;

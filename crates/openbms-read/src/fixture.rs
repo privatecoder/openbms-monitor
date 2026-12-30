@@ -207,7 +207,7 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
            (1, 'inst-a', 0, 'SYN123456789', 'BATT98765432', 1, {now}, 1), (2, 'inst-a', 1, 'SYN4', NULL, 1, {now}, 1), (3, 'inst-a', 2, 'S03', NULL, 1, {now}, 1);
          INSERT INTO place VALUES('inst-a', 0, '{{\"cell\":\"eve-lf280k-rev-b-2021\",\"parallel\":1}}'), ('inst-a', 1, '{{\"cell\":\"user-private-model\",\"parallel\":2}}');
          INSERT INTO layout VALUES('inst-a', '[{{\"name\":\"Private Group Name\",\"packs\":[0,1]}}]', '[{{\"plus\":0,\"minus\":1}}]');
-         INSERT INTO diagnosis VALUES('inst-a', '{{\"note\":\"Private diagnosis text\"}}');
+         INSERT INTO diagnosis VALUES('inst-a', '{{\"note\":\"Private diagnosis text\",\"offsets\":{{\"0\":{{\"inner\":0.01,\"outer\":0.02,\"label\":\"Private Name\"}}}},\"zeroAt\":1,\"snapshots\":[{{\"at\":2,\"point\":\"bus\",\"refs\":{{\"bus\":53.1,\"perPair\":{{}}}},\"rows\":{{\"0\":{{\"current\":10,\"inner\":2.5,\"outer\":1.5}}}},\"note\":\"Private diagnosis note\"}}]}}');
          INSERT INTO notifications VALUES('inst-a', '{{\"text\":\"Private notification text\"}}');
          INSERT INTO devices VALUES('inst-a', '{{\"defs\":[{{\"id\":\"private-device-id\",\"name\":\"Private Device Name\",\"kind\":\"active-balancer\",\"revs\":[{{\"from\":0,\"trigger_mv\":10,\"when\":\"always\"}}]}}],\"assign\":{{\"1\":[{{\"from\":0,\"device\":\"private-device-id\"}}]}}}}');
          INSERT INTO wiring VALUES('inst-a', '{{\"secret\":\"Private wiring\"}}');

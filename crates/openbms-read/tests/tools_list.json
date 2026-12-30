@@ -833,6 +833,47 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
+      "description": "The saved resistance diagnosis: zero offsets per pack (mV, with their time) and the stored measurements newest first (current, inner and outer resistance in mΩ, the resolution bound).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Continuation from the previous page",
+            "type": "string"
+          },
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 30,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pack": {
+            "maximum": 15,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "diagnosis_history",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
       "description": "Cell models: the bundled database and the user's own (numbers only), capacity, voltage limits, rates, charge derating.",
       "inputSchema": {
         "additionalProperties": false,
