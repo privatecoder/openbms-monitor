@@ -645,10 +645,21 @@ impl Generation {
             list.remove(0);
         }
         // the check as the dashboard runs it on every new answer, with the last result as its hysteresis
+        self.pairs.last = self.pair_checks(now);
+    }
+
+    /// The check over the answers in the window as of `now`, with the last result as its hysteresis.
+    fn pair_checks(&self, now: Instant) -> Vec<crate::derive::pairs::Check> {
         let means = self.pair_means(now);
         let soc = |a: u8| self.packs.get(&a).filter(|p| p.telemetry.fresh(now, p.interval)).and_then(|p| p.telemetry.value.as_ref()).map(|t| t.soc);
-        let checks = pairs::check_pairs(&self.valid_pairs(), |a| means.get(&a).map(|m| m.0), &self.pairs.last, soc, |a| means.get(&a).map(|m| m.1));
-        self.pairs.last = checks;
+        crate::derive::pairs::check_pairs(&self.valid_pairs(), |a| means.get(&a).map(|m| m.0), &self.pairs.last, soc, |a| means.get(&a).map(|m| m.1))
+    }
+
+    /// A pack whose answers no longer belong to this pair check (it left the polling set, its board changed): its
+    /// answers and every result of a pair with it go.
+    pub fn forget_pair_member(&mut self, address: u8) {
+        self.pairs.samples.remove(&address);
+        self.pairs.last.retain(|c| c.plus != address && c.minus != address);
     }
 
     /// The layout's pairs of packs this link lists (`validPairs`).
@@ -1092,13 +1103,13 @@ fn bank_summary(g: &Generation, now: Instant, view: SummaryView) -> Value {
 /// The dashboard's live pair check (`pairs.ts`): the last result of each pair of the layout whose packs still have paired
 /// answers in the window (a result whose answers left it is not shown).
 fn live_pairs(g: &Generation, now: Instant) -> Value {
+    // every figure from the answers in the window now (the stored last result only as the hysteresis), so an answer
+    // leaving the window or a pair just added shows at once
     let means = g.pair_means(now);
-    let valid = g.valid_pairs();
     let out: Vec<Value> = g
-        .pairs
-        .last
+        .pair_checks(now)
         .iter()
-        .filter(|c| means.contains_key(&c.plus) && valid.contains(&(c.plus, c.minus)))
+        .filter(|c| means.contains_key(&c.plus))
         .map(|c| {
             json!({ "plus": c.plus, "minus": c.minus, "samples": means.get(&c.plus).map(|m| m.2), "total_a": out::f(Some(c.total), 2), "share_pct": out::f(Some(c.share * 100.0), 1),
                 "judged": c.judged, "opposite": c.opposite, "weak": c.weak, "low_total": c.low_total,
@@ -1546,6 +1557,34 @@ pub(crate) mod tests {
         // a layout of another installation is not this link's
         g.layout = Some(Layout { installation: "b".into(), groups: vec![vec![0, 1, 2, 3]], pairs: vec![] });
         assert_eq!(snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"]["groups"], json!([]));
+    }
+
+    /// Every field of a pair comes from the answers in the window now: when an answer leaves it, the figures follow
+    /// without a new arrival, and a pair added to the layout gets its figures from the answers already there (review
+    /// C8).
+    #[test]
+    fn the_pair_figures_are_the_windows_now() {
+        let t0 = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![1, 2];
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![] });
+        for (k, minus) in [0.0, 40.0, 40.0, 40.0].into_iter().enumerate() {
+            let ms = k as i64 * 10_000;
+            for (a, i) in [(1u8, -40.0), (2, -minus)] {
+                let mut t = telemetry(i);
+                t.address = a;
+                let at = t0 + Duration::from_millis(ms as u64);
+                g.packs.entry(a).or_default().telemetry.attempt(at, Some(t.clone()));
+                g.pair_answer(a, &t, 1_000_000 + ms, None, at);
+            }
+        }
+        // added after the answers: figures at once
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![], pairs: vec![(1, 2)] });
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(30_000));
+        assert_eq!((s["pairs"][0]["samples"].clone(), s["pairs"][0]["total_a"].clone()), (json!(4), json!(-70.0)));
+        // the first answers left the window: three samples, and the figures are theirs
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, t0 + Duration::from_millis(61_000));
+        assert_eq!((s["pairs"][0]["samples"].clone(), s["pairs"][0]["total_a"].clone(), s["pairs"][0]["share_pct"].clone()), (json!(3), json!(-80.0), json!(100.0)));
     }
 
     /// Under a restricted share the bank summary says nothing a hidden master's marker or slave count would give away:
