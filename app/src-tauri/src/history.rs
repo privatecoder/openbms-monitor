@@ -1105,8 +1105,10 @@ impl PackState {
             None => Some(0),
         };
         PackState {
+            // an import without it (an older export) leaves it unknown: the readers' contents rule decides
             res: match tm.get("res") {
                 Some(v) => v.as_i64(),
+                None if import => None,
                 None => Some(i64::from(merged)),
             },
             sw: counts("switches", ["dis", "chg", "lim", "heat"], [0x01, 0x02, 0x04, 0x08], "switch_state"),
@@ -1133,10 +1135,11 @@ fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Valu
         return Ok(false);
     }
     // step 5: an export carries its counts (`res`, `dvl_n`, `flags`); a live answer is one row (without the flags: count
-    // 0); an import without them (an older export) leaves them unknown, a row of it on the minute a minute row
+    // 0); an import without them (an older export) leaves them unknown
     let res = match v.get("res") {
         Some(x) => x.as_i64(),
-        None => Some(i64::from(keep_existing && t % MINUTE_MS == 0)),
+        None if keep_existing => None,
+        None => Some(0),
     };
     let dvl = scaled(&v["discharge_voltage_limit"], 100.0);
     let dvl_n = match v.get("dvl_n") {
@@ -3336,9 +3339,23 @@ mod tests {
         let lines = [json!({ "t": 5 * MINUTE_MS, "pack": minute }), json!({ "t": 6 * MINUTE_MS + 1, "pack": raw }), json!({ "t": 7 * MINUTE_MS, "system": system_update(2.0) })];
         std::fs::write(&old, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
         h.import(&old, "inst-old").unwrap();
-        let unknown = vec![None; PACK_NEW.len() - 1];
-        assert_eq!(state_rows(&path, "inst-old"), vec![(5 * MINUTE_MS, [vec![Some(1)], unknown.clone()].concat()), (6 * MINUTE_MS + 1, [vec![Some(0)], unknown].concat())]);
-        assert_eq!(system_state_rows(&path, "inst-old"), vec![(7 * MINUTE_MS, vec![Some(1), None, None, None, None, None, None])]);
+        // nothing of step 5 is known of an older export's rows, their resolution neither: the readers' contents rule
+        // decides, as for the source's own rows from before the update (review M1 / C10)
+        let unknown = vec![None; PACK_NEW.len()];
+        assert_eq!(state_rows(&path, "inst-old"), vec![(5 * MINUTE_MS, unknown.clone()), (6 * MINUTE_MS + 1, unknown)]);
+        assert_eq!(system_state_rows(&path, "inst-old"), vec![(7 * MINUTE_MS, vec![None; SYSTEM_NEW.len()])]);
+        // the export just before step 5: a single answer on the full minute (one sample, equal ranges) stays raw
+        let mut single = pack_update(6, 1.0, &[3.30, 3.32], &[]);
+        single["status"] = Value::Null;
+        for (k, v) in [("samples", json!(1)), ("spread_lo_mv", json!(20)), ("spread_hi_mv", json!(20)), ("current_lo", json!(1.0)), ("current_hi", json!(1.0)), ("balancing_n", json!(1))] {
+            single["telemetry"][k] = v;
+        }
+        let one = dir.join("old-single.jsonl");
+        std::fs::write(&one, format!("{}
+", json!({ "t": 8 * MINUTE_MS, "pack": single }))).unwrap();
+        h.import(&one, "inst-one").unwrap();
+        let raw: bool = reader(&path).unwrap().query_row(&format!("SELECT {} FROM pack WHERE site = (SELECT id FROM sites WHERE site = 'inst-one')", openbms_read::query::cell_analysis::RAW_SQL), [], |r| r.get(0)).unwrap();
+        assert!(raw, "one answer by its contents");
         // an export carries the counts and the import keeps them as they are
         let out = dir.join("state.jsonl");
         export(&reader(&path).unwrap(), "gw", 0, 10_000, &[6], true, Format::Jsonl, &out).unwrap();
