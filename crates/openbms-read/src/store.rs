@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 /// Every SQL text of this module, for the column allow-list test.
 pub const QUERIES: &[&str] = &[
-    Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
+    Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACE_BEFORE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
     Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG, Q_MASTER_READ, Q_PATCH_PROOF, Q_HARD_STOP, Q_EXPECTED, Q_FIRMWARE_SEEN, Q_SNAPSHOT_PATCH, Q_PENDING,
     Q_DIAGNOSIS, Q_LATEST_LOGS, Q_OUTCOME, Q_NOTIFICATIONS, Q_PACKS, Q_WIRING, Q_BOARD_ID, Q_MASTER_SERIAL, Q_LAST_CONNECT,
 ];
@@ -56,6 +56,8 @@ const Q_SNAPSHOTS: &str = "SELECT id, address, bms_serial, at, kind FROM param_s
 const Q_SNAPSHOT: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE id = ?1 AND installation = ?2";
 const Q_SNAPSHOT_PLACE: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
   ORDER BY at DESC, id DESC LIMIT 5000";
+const Q_SNAPSHOT_PLACE_BEFORE: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
+  AND (at < ?3 OR (at = ?3 AND id < ?4)) ORDER BY at DESC, id DESC LIMIT 1000";
 const Q_SNAPSHOT_PLACES: &str = "SELECT DISTINCT address FROM param_snapshots WHERE installation = ?1 ORDER BY address";
 /// The newest read or written block of a board (its String 2 or an alias), whatever else the place holds.
 const Q_SHOWN_OF: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE installation = ?1 AND address = ?2
@@ -190,6 +192,18 @@ pub fn board_id_of(c: &Connection, inst: &str, address: u8, serial: Option<&str>
     Ok(id.filter(|_| n == 1))
 }
 
+/// Which board of the place `address` a stored item was read from, both public fields from one unique id: "current" /
+/// "previous" with its reference, or "unclear" and none (no serial, none or several boards with it).
+pub fn attribution(c: &Connection, inst: &str, address: u8, serial: Option<&str>, boards: &[Board]) -> Res<(&'static str, Option<String>)> {
+    let id = board_id_of(c, inst, address, serial)?;
+    let current = boards.iter().find(|b| b.address == address && b.current).map(|b| b.id);
+    Ok(match id {
+        Some(i) if Some(i) == current => ("current", board_ref(boards, id)),
+        Some(_) => ("previous", board_ref(boards, id)),
+        None => ("unclear", None),
+    })
+}
+
 /// The neutral reference of a board: `b<n>` by the order its rows were made in the installation.
 pub fn board_ref(boards: &[Board], id: Option<i64>) -> Option<String> {
     let id = id?;
@@ -221,24 +235,30 @@ pub fn last_connect(c: &Connection, inst: &str) -> Res<Option<i64>> {
 /// The last write at a block's place as the app shows it (`Store::last_write` without an expected board): the newest
 /// written block of the current board (or of an unclear one), and the newest read before it, cleared by a refusal
 /// before (older than) it; another board's blocks do not count.
-pub fn last_write(c: &Connection, inst: &str, address: u8, current: Option<&Board>) -> Res<Option<(Snap, Option<Snap>)>> {
-    let mut rows = vec![];
-    for s in place_snapshots(c, inst, address)? {
-        if matches!(board_of(c, inst, s.bms_serial.as_deref(), current)?, "current" | "unclear") {
-            rows.push(s);
+pub fn last_write(c: &Connection, inst: &str, address: u8, current: Option<&Board>, check: &dyn Fn() -> Res<()>) -> Res<Option<(Snap, Option<Snap>)>> {
+    // the whole history newest first, in bounded batches (never a cut list), until the scan is decided
+    let mut st = c.prepare_cached(Q_SNAPSHOT_PLACE_BEFORE).or_fail()?;
+    let (mut before, mut written, mut previous): ((i64, i64), Option<Snap>, Option<Snap>) = ((i64::MAX, i64::MAX), None, None);
+    loop {
+        check()?;
+        let batch: Vec<Snap> = st.query_map(params![inst, address, before.0, before.1], snap_row).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+        let Some(last) = batch.last() else { break };
+        before = (last.at, last.id);
+        for s in batch {
+            if !matches!(board_of(c, inst, s.bms_serial.as_deref(), current)?, "current" | "unclear") {
+                continue;
+            }
+            match (&written, s.kind.as_str()) {
+                (None, "written") => written = Some(s),
+                (None, _) => {}
+                (Some(_), "read") if previous.is_none() => previous = Some(s),
+                (Some(_), "refused") => previous = None,
+                (Some(w), "written") => return Ok(Some((w.clone(), previous))),
+                _ => {}
+            }
         }
     }
-    let Some(w) = rows.iter().position(|x| x.kind == "written") else { return Ok(None) };
-    let mut previous = None;
-    for x in &rows[w + 1..] {
-        match x.kind.as_str() {
-            "read" if previous.is_none() => previous = Some(x.clone()),
-            "refused" => previous = None,
-            "written" => break,
-            _ => {}
-        }
-    }
-    Ok(Some((rows[w].clone(), previous)))
+    Ok(written.map(|w| (w, previous)))
 }
 
 /// The cell model id of each place: the app stores an assignment (`{"cell": <id>, "parallel": n}`, `packCheck.ts`);

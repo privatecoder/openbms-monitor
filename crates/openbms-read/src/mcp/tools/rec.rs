@@ -491,11 +491,21 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
         None => None,
     };
     let todo: Vec<u8> = packs.into_iter().filter(|p| after.is_none_or(|a| *p > a)).collect();
-    let mut st = h.conn.prepare(&format!("SELECT key, severity, start, end FROM events WHERE {sessions} AND id <= ?5 AND pack = ?6 ORDER BY start, id LIMIT ?7")).or_fail()?;
+    // an open event lasts as far as its session was recorded, never past now
+    let mut st = h
+        .conn
+        .prepare(&format!("SELECT key, severity, start, end, (SELECT last FROM sessions s WHERE s.id = events.session) FROM events WHERE {sessions} AND id <= ?5 AND pack = ?6 ORDER BY start, id LIMIT ?7"))
+        .or_fail()?;
+    let now = chrono::Utc::now().timestamp_millis();
     let mut budget = Budget::new(1024);
     let (mut items, mut next): (Vec<Value>, Option<String>) = (vec![], None);
     for (i, pack) in todo.iter().enumerate() {
         ctx.deadline.check()?;
+        // the page ends before the next pack is read: its size never fails this page
+        if i == limit {
+            next = Some(Cursor { tool: "events_summary".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter, key: vec![todo[i - 1] as i64], hwm }.encode());
+            break;
+        }
         let mut per: Intervals = Default::default();
         let mut rows = st.query(params![inst.id, from, to, severity, hwm, pack, MAX_SUMMARY_EVENTS as i64 + 1]).or_fail()?;
         let mut n = 0;
@@ -504,9 +514,11 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
             if n > MAX_SUMMARY_EVENTS {
                 return Err(Fail::new(Code::RangeTooLarge, 147));
             }
-            let (key, sev, start, end): (String, String, i64, Option<i64>) = (r.get(0).or_fail()?, r.get(1).or_fail()?, r.get(2).or_fail()?, r.get(3).or_fail()?);
+            let (key, sev, start, end, last): (String, String, i64, Option<i64>, Option<i64>) = (r.get(0).or_fail()?, r.get(1).or_fail()?, r.get(2).or_fail()?, r.get(3).or_fail()?, r.get(4).or_fail()?);
+            // still open at the end of what is known of it
             let open = end.is_none_or(|e| e > to);
-            per.entry((catalog::alarm_key(&key), catalog::known(Some(&sev), catalog::SEVERITIES))).or_default().push((start.max(from), end.unwrap_or(to).min(to), open));
+            let until = end.unwrap_or_else(|| last.unwrap_or(now).min(now)).min(to).max(start);
+            per.entry((catalog::alarm_key(&key), catalog::known(Some(&sev), catalog::SEVERITIES))).or_default().push((start.max(from), until, open));
         }
         let keys: Vec<Value> = per
             .into_iter()
@@ -529,7 +541,7 @@ pub fn events_summary(ctx: &Ctx, args: &Value) -> Res<Out> {
             })
             .collect();
         let item = json!({ "pack": pack, "keys": keys });
-        if i == limit || !budget.take(&item) {
+        if !budget.take(&item) {
             if i == 0 {
                 return Err(Fail::new(Code::RangeTooLarge, 148));
             }

@@ -99,20 +99,19 @@ pub fn device_history(ctx: &Ctx, args: &Value) -> Res<Out> {
         return Err(Fail::new(Code::DataChanged, 145));
     }
     let h = text.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()).map(|v| stored::devices(&v)).unwrap_or_default();
-    let devices: Vec<Value> = match resume {
-        None => h.devices.iter().enumerate().map(|(i, end)| json!({ "device": device_ref(i + 1), "label": crate::sanitize::device_label(i + 1), "deleted_t": out::t_opt(*end), "deleted_t_ms": end })).collect(),
-        Some(_) => vec![],
-    };
-    let entries = h.revisions.iter().map(|r| {
+    // one list under one budget and cursor: the definitions, their revisions, the assignments
+    let entries = h.devices.iter().enumerate().map(|(i, end)| {
+        ("device", json!({ "device": device_ref(i + 1), "label": crate::sanitize::device_label(i + 1), "deleted_t": out::t_opt(*end), "deleted_t_ms": end }))
+    }).chain(h.revisions.iter().map(|r| {
         ("revision", json!({ "device": device_ref(r.device), "from_t": out::t(r.from), "from_t_ms": r.from, "to_t": out::t_opt(r.to), "to_t_ms": r.to,
             "start_mv": out::mv_f(r.start_mv), "stop_mv": out::mv_f(r.stop_mv), "stop_cell_mv": out::mv_f(r.stop_cell_mv), "trigger_mv": out::mv_f(Some(r.trigger_mv)),
             "max_a": out::f(r.max_a, 2), "condition": r.condition }))
-    }).chain(h.assignments.iter().map(|a| {
+    })).chain(h.assignments.iter().map(|a| {
         ("assignment", json!({ "pack": a.pack, "from_t": out::t(a.from), "from_t_ms": a.from, "to_t": out::t_opt(a.to), "to_t_ms": a.to, "device": a.device.map(device_ref) }))
     }));
     let start = resume.as_ref().map_or(0, |c| c.key[0].max(0) as usize);
-    let (mut revisions, mut assignments, mut next) = (vec![], vec![], None);
-    let mut budget = Budget::new(2048 + out::cost(&json!(devices)).0);
+    let (mut devices, mut revisions, mut assignments, mut next) = (vec![], vec![], vec![], None);
+    let mut budget = Budget::new(2048);
     for (i, (kind, item)) in entries.enumerate().skip(start) {
         ctx.deadline.check()?;
         if i - start == limit || !budget.take(&item) {
@@ -122,7 +121,11 @@ pub fn device_history(ctx: &Ctx, args: &Value) -> Res<Out> {
             next = Some(Cursor { tool: "device_history".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter: 0, key: vec![i as i64, rev], hwm: 0 }.encode());
             break;
         }
-        if kind == "revision" { revisions.push(item) } else { assignments.push(item) }
+        match kind {
+            "device" => devices.push(item),
+            "revision" => revisions.push(item),
+            _ => assignments.push(item),
+        }
     }
     Ok(Out::of(json!({ "devices": devices, "revisions": revisions, "assignments": assignments, "cursor": next, "help_id": "topic.balancers" }), vec![inst.id]))
 }
@@ -375,14 +378,14 @@ mod tests {
         let (mut n, mut pages) = (0, 0);
         loop {
             let v = device_history(&c, &args).unwrap().value;
-            n += v["revisions"].as_array().unwrap().len() + v["assignments"].as_array().unwrap().len();
+            n += v["devices"].as_array().unwrap().len() + v["revisions"].as_array().unwrap().len() + v["assignments"].as_array().unwrap().len();
             pages += 1;
             match v["cursor"].as_str() {
                 Some(cur) => args["cursor"] = json!(cur),
                 None => break,
             }
         }
-        assert_eq!((n, pages), (10, 5));
+        assert_eq!((n, pages), (12, 6), "two devices, four revisions, six assignments");
         let first = device_history(&c, &json!({ "installation": "inst-a", "limit": 2 })).unwrap().value;
         let mut d = devices();
         d["defs"][0]["revs"].as_array_mut().unwrap().push(json!({ "from": 900, "trigger_mv": 3 }));
@@ -559,7 +562,7 @@ mod tests {
         }
         let v = super::super::inst::parameter_snapshots(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
         let got: Vec<(Value, Value)> = v["snapshots"].as_array().unwrap().iter().map(|s| (s["board"].clone(), s["board_ref"].clone())).collect();
-        assert_eq!(got, vec![(json!("current"), json!("b1")), (json!("previous"), json!("b4")), (json!("current"), json!("b1")), (json!("current"), Value::Null)]);
+        assert_eq!(got, vec![(json!("current"), json!("b1")), (json!("previous"), json!("b4")), (json!("current"), json!("b1")), (json!("unclear"), Value::Null)], "a shared alias names no board");
         // the archive: each record with its board and its raw event bytes
         m.execute("UPDATE bms_records SET bms_serial = 'OTHER0006789' WHERE read_at = (SELECT MAX(read_at) FROM bms_records)", []).unwrap();
         let a = super::super::inst::bms_history(&ctx(&dir), &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value;
@@ -567,6 +570,12 @@ mod tests {
         assert_eq!((r[0]["board"].as_str(), r[0]["board_ref"].as_str(), r[1]["board"].as_str(), r[1]["board_ref"].as_str()), (Some("current"), Some("b1"), Some("previous"), Some("b4")));
         assert_eq!(r[0]["event_raw"].as_array().map(Vec::len), Some(8));
         assert!(!a.to_string().contains("OTHER") && !v.to_string().contains("ALIAS"));
+        // the same in the archive: a shared alias and a serial of no board are unclear in both fields
+        for serial in ["ALIAS-BOTH", "SYN-NOWHERE"] {
+            m.execute("UPDATE bms_records SET bms_serial = ?1 WHERE read_at = (SELECT MAX(read_at) FROM bms_records)", [serial]).unwrap();
+            let a = super::super::inst::bms_history(&ctx(&dir), &json!({ "installation": "inst-a", "pack": 0 })).unwrap().value;
+            assert_eq!((a["records"][1]["board"].as_str(), a["records"][1]["board_ref"].is_null()), (Some("unclear"), true), "{serial}");
+        }
     }
 
     /// The last write of the snapshot's place as the app shows it: the newest written block of the current (or an
@@ -591,5 +600,67 @@ mod tests {
         m.execute("UPDATE param_snapshots SET at = 35 WHERE at = 20", []).unwrap();
         let v = super::super::inst::parameter_snapshot(&ctx(&dir), &json!({ "installation": "inst-a", "id": newest })).unwrap().value;
         assert_eq!((v["last_write"]["t_ms"].as_i64(), v["last_write"]["previous"].is_null()), (Some(40), true));
+    }
+
+    /// The last write is found beyond any row bound, as the app finds it on the whole history.
+    #[test]
+    fn the_last_write_is_found_across_five_thousand_reads() {
+        let (dir, m) = fixture("ctx-last-write-long");
+        m.execute("DELETE FROM param_snapshots", []).unwrap();
+        let block = crate::fixture::param_block(0, [0; 8]);
+        let tx = m.unchecked_transaction().unwrap();
+        tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES ('inst-a', 0, 'SYN123456789', 5, 'read', ?1)", [&block]).unwrap();
+        tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES ('inst-a', 0, 'SYN123456789', 10, 'written', ?1)", [&block]).unwrap();
+        for i in 0..5001i64 {
+            tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block) VALUES ('inst-a', 0, 'SYN123456789', ?1, 'read', ?2)", rusqlite::params![100 + i, block]).unwrap();
+        }
+        tx.commit().unwrap();
+        let list = super::super::inst::parameter_snapshots(&ctx(&dir), &json!({ "installation": "inst-a", "address": 0, "limit": 1 })).unwrap().value;
+        let v = super::super::inst::parameter_snapshot(&ctx(&dir), &json!({ "installation": "inst-a", "id": list["snapshots"][0]["id"] })).unwrap().value;
+        assert_eq!((v["last_write"]["t_ms"].as_i64(), v["last_write"]["previous"]["t_ms"].as_i64()), (Some(10), Some(5)));
+    }
+
+    /// 1 500 short definitions fit the setting's bound: every one of them is reached through small pages.
+    #[test]
+    fn device_history_pages_through_many_definitions() {
+        let (dir, m) = fixture("ctx-devices-many");
+        let defs: Vec<Value> = (0..1500).map(|i| json!({ "id": format!("x{i}"), "kind": "active-balancer", "revs": [{ "from": i, "trigger_mv": 5 }] })).collect();
+        set_devices(&m, &json!({ "defs": defs, "assign": {} }));
+        let c = ctx(&dir);
+        let mut args = json!({ "installation": "inst-a", "limit": 100 });
+        let (mut devices, mut revisions) = (0, 0);
+        loop {
+            let v = device_history(&c, &args).unwrap().value;
+            crate::mcp::size::assert_fits("device_history", &v);
+            devices += v["devices"].as_array().unwrap().len();
+            revisions += v["revisions"].as_array().unwrap().len();
+            match v["cursor"].as_str() {
+                Some(cur) => args["cursor"] = json!(cur),
+                None => break,
+            }
+        }
+        assert_eq!((devices, revisions), (1500, 1500));
+    }
+
+    /// A definition of a kind the app does not know is no device: neither numbered nor assigned (`parseDevices`).
+    #[test]
+    fn an_unsupported_device_kind_is_no_device() {
+        let (dir, m) = fixture("ctx-devices-kind");
+        set_devices(&m, &json!({ "defs": [{ "id": "other", "kind": "Private kind", "revs": [{ "from": 1 }] }, { "id": "bal", "kind": "active-balancer", "revs": [{ "from": 1 }] }],
+            "assign": { "1": [{ "from": 1, "device": "other" }], "2": [{ "from": 1, "device": "bal" }] } }));
+        let v = device_history(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
+        assert_eq!(v["devices"].as_array().unwrap().len(), 1);
+        assert_eq!((v["revisions"][0]["device"].as_str(), v["assignments"][0]["pack"].as_u64(), v["assignments"][0]["device"].clone()), (Some("d1"), Some(1), Value::Null));
+        let o = overview(&dir);
+        assert_eq!((o["places"][1]["device"].clone(), o["places"][2]["device"]["label"].as_str()), (Value::Null, Some("Device 1")));
+    }
+
+    /// The overview does not fail on a devices setting beyond its bound: no device is named.
+    #[test]
+    fn the_overview_survives_an_oversized_devices_setting() {
+        let (dir, m) = fixture("ctx-devices-huge");
+        m.execute("UPDATE devices SET data = '[' || replace(hex(zeroblob(?1)), '00', 'x') || ']' WHERE installation = 'inst-a'", [crate::store::MAX_DEVICES]).unwrap();
+        let o = overview(&dir);
+        assert!(o["places"][1]["device"].is_null());
     }
 }

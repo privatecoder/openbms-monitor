@@ -6,6 +6,7 @@ import { hardStopChoice } from "./access";
 import { socView } from "./remoteDiag";
 import { resolutionMilliohm } from "./diag/calc";
 import { parseDiag } from "./diag/store";
+import { assignedNow, parseDevices } from "./devices";
 
 // The MCP server's Rust mirrors of UI rules (crates/openbms-read/src/derive/vectors.rs): the TS originals over the same
 // inputs give the same results, so neither side can change alone.
@@ -50,6 +51,15 @@ describe("the MCP server's mirrors match the UI's rules", () => {
       const d = parseDiag(c.input);
       const offsets = Object.fromEntries(Object.entries(d.offsets).map(([a, o]) => [a, [o.inner ?? null, o.outer?.bus ?? null, o.outer?.switch ?? null]]));
       expect({ offsets, snapshots: d.snapshots.length }, JSON.stringify(c.input)).toEqual({ offsets: c.offsets, snapshots: c.snapshots });
+    }
+  });
+
+  it("reads the devices like parseDevices and assignedNow", () => {
+    expect(VECTORS.devices.length).toBe(3);
+    for (const c of VECTORS.devices) {
+      const d = parseDevices(c.input);
+      const now = Array.from({ length: 16 }, (_, p) => { const x = assignedNow(d, p); return x ? d.defs.indexOf(x) + 1 : null; });
+      expect({ devices: d.defs.length, now }, JSON.stringify(c.input)).toEqual({ devices: c.devices, now: c.now });
     }
   });
 });

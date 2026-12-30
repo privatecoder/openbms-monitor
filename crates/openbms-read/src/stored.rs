@@ -188,7 +188,8 @@ fn in_time<T>(mut v: Vec<(i64, usize, T)>) -> Vec<(i64, T)> {
 /// after it never applied), an assignment until the next, and one of a deleted device ends with it (none after). Ids
 /// and names are dropped: a device is its number.
 pub fn devices(v: &Value) -> DeviceHistory {
-    let defs: Vec<&Value> = v["defs"].as_array().into_iter().flatten().filter(|d| d["id"].is_string()).collect();
+    // `parseDevices`: only an active balancer with an id is a device
+    let defs: Vec<&Value> = v["defs"].as_array().into_iter().flatten().filter(|d| d["id"].is_string() && d["kind"] == "active-balancer").collect();
     let ids: Vec<&str> = defs.iter().filter_map(|d| d["id"].as_str()).collect();
     let mut h = DeviceHistory { devices: defs.iter().map(|d| ms(&d["to"])).collect(), ..Default::default() };
     for (n, d) in defs.iter().enumerate() {

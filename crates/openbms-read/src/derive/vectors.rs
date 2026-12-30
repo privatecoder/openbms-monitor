@@ -89,6 +89,27 @@ fn diag_parses() -> Value {
     json!(cases)
 }
 
+/// `devices.ts` `parseDevices` and `assignedNow`: how many devices there are (an unsupported kind before a valid one is
+/// none) and which one each pack has now (its number in the list, or null).
+fn device_parses() -> Value {
+    let inputs = [
+        json!(null),
+        json!({ "defs": [{ "id": "o", "kind": "other", "revs": [{ "from": 1 }] }, { "id": "b", "kind": "active-balancer", "revs": [{ "from": 1 }] }],
+            "assign": { "1": [{ "from": 1, "device": "o" }], "2": [{ "from": 1, "device": "b" }] } }),
+        json!({ "defs": [{ "id": "a", "kind": "active-balancer", "revs": [], "to": 50 }, { "kind": "active-balancer" }, { "id": "c", "kind": "active-balancer", "revs": [{ "from": 1 }] }],
+            "assign": { "3": [{ "from": 1, "device": "a" }], "4": [{ "from": 1, "device": "c" }, { "from": 9, "device": null }], "5": [{ "from": 2, "device": "c" }, { "from": 2, "device": "a" }] } }),
+    ];
+    let cases: Vec<Value> = inputs
+        .iter()
+        .map(|v| {
+            let h = crate::stored::devices(v);
+            let now: Vec<Value> = (0..16u8).map(|p| json!(h.now(p))).collect();
+            json!({ "input": v, "devices": h.devices.len(), "now": now })
+        })
+        .collect();
+    json!(cases)
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let resolutions: Vec<Value> = [3.0f64, -3.0, 0.5, 10.0, -123.4, 400.0].iter().map(|i| json!([i, crate::stored::resolution_mohm(*i)])).collect();
@@ -103,6 +124,7 @@ fn the_mcp_vectors_are_current() {
         // `diag/calc.ts` `resolutionMilliohm`: [current, mΩ]
         "diag_resolution": resolutions,
         "diag_parse": diag_parses(),
+        "devices": device_parses(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");

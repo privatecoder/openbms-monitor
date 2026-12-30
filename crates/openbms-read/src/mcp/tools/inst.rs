@@ -146,7 +146,12 @@ pub fn installation_overview(ctx: &Ctx, args: &Value) -> Res<Out> {
         let inst = ctx.resolve(&m, id)?;
         let boards = store::boards(&m.conn, &inst.id)?;
         let types = store::cell_types(&m.conn, &inst.id)?;
-        let devices = crate::stored::devices(&store::devices(&m.conn, &inst.id)?);
+        // a devices setting beyond its bound names no device here (`device_history` answers range_too_large for it)
+        let devices = match store::devices(&m.conn, &inst.id) {
+            Ok(v) => crate::stored::devices(&v),
+            Err(f) if f.code == Code::RangeTooLarge => Default::default(),
+            Err(f) => return Err(f),
+        };
         let latest: Vec<store::Snap> = store::latest_per_place(&m.conn, &inst.id, &boards)?.into_iter().map(|x| x.0).collect();
         let mut addresses: BTreeSet<u8> =
             boards.iter().map(|b| b.address).chain(types.iter().map(|t| t.0)).chain(latest.iter().map(|s| s.address)).chain(devices.assignments.iter().map(|a| a.pack)).collect();
@@ -237,11 +242,10 @@ pub fn parameter_snapshots(ctx: &Ctx, args: &Value) -> Res<Out> {
     let mut budget = Budget::new(2304);
     for (i, s) in rows.iter().enumerate() {
         m.deadline.check()?;
-        let current = boards.iter().find(|b| b.address == s.address && b.current);
+        let attribution = store::attribution(&m.conn, &inst.id, s.address, s.bms_serial.as_deref(), &boards)?;
         let unconfirmed = shown.iter().find(|x| x.0 == s.id).map(|x| x.1);
         let item = json!({ "id": snapshot_ref(ctx, &inst.id, s.id), "address": s.address, "t": out::t(s.at), "t_ms": s.at, "kind": catalog::known(Some(&s.kind), catalog::SNAPSHOT_KINDS),
-            "board": store::board_of(&m.conn, &inst.id, s.bms_serial.as_deref(), current)?,
-            "board_ref": store::board_ref(&boards, store::board_id_of(&m.conn, &inst.id, s.address, s.bms_serial.as_deref())?), "switches_unconfirmed": unconfirmed,
+            "board": attribution.0, "board_ref": attribution.1, "switches_unconfirmed": unconfirmed,
             "read_under": read_under(store::snapshot_patch(&m.conn, &inst.id, s.id)?) });
         if i == limit || !budget.take(&item) {
             if i == 0 {
@@ -284,7 +288,7 @@ pub fn parameter_snapshot(ctx: &Ctx, args: &Value) -> Res<Out> {
     // the last write at the block's place, apart from the unconfirmed-switch rule
     let boards = store::boards(&m.conn, &inst.id)?;
     let current = boards.iter().find(|b| b.address == snap.address && b.current);
-    let last_write = store::last_write(&m.conn, &inst.id, snap.address, current)?.map(|(w, prev)| {
+    let last_write = store::last_write(&m.conn, &inst.id, snap.address, current, &|| m.deadline.check())?.map(|(w, prev)| {
         json!({ "id": snapshot_ref(ctx, &inst.id, w.id), "t": out::t(w.at), "t_ms": w.at,
             "previous": prev.map(|p| json!({ "id": snapshot_ref(ctx, &inst.id, p.id), "t": out::t(p.at), "t_ms": p.at })) })
     });
@@ -329,11 +333,9 @@ pub fn bms_history(ctx: &Ctx, args: &Value) -> Res<Out> {
     let rows = store::archive(&m.conn, &inst.id, pack, after, hwm, limit + 1)?;
     // each record's board by the String 2 checked for its read (the serial stays here)
     let boards = store::boards(&m.conn, &inst.id)?;
-    let current = boards.iter().find(|b| b.address == pack && b.current);
     let mut attributed = vec![];
     for (_, _, _, serial) in &rows {
-        let board = store::board_of(&m.conn, &inst.id, serial.as_deref(), current)?;
-        attributed.push((board, store::board_ref(&boards, store::board_id_of(&m.conn, &inst.id, pack, serial.as_deref())?)));
+        attributed.push(store::attribution(&m.conn, &inst.id, pack, serial.as_deref(), &boards)?);
     }
     drop(m);
     let mut budget = Budget::new(2048);
