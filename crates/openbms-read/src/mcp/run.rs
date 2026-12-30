@@ -146,6 +146,7 @@ fn publish(env: &Env, before: &Policy, out: Out, shown: &[String], expert: bool)
     }
     if out.live {
         crate::live::narrow(&mut v, &now);
+        crate::live::published(&mut v);
     }
     if before.full_serials && !now.full_serials {
         remask(&mut v, shown);

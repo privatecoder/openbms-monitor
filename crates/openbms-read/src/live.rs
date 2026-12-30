@@ -807,6 +807,10 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     if !policy.scope.restricted() {
         return;
     }
+    // the bank's totals without what this share may not see (built by the app beside the full ones)
+    if let Some(r) = v.as_object_mut().and_then(|o| o.remove(RESTRICTED_SUMMARY)) {
+        v["bank_summary"] = r;
+    }
     // a section answer of an address the verdict does not cover answers like one never read
     if let Some(s) = v.get("section").and_then(Value::as_str).and_then(crate::diag::Section::parse) {
         if v["covered"] != true {
@@ -846,6 +850,14 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
                 *r = json!(format!("unlisted-{}", n + 1));
             }
         }
+    }
+}
+
+/// What leaves the server: the restricted form of the bank summary is kept until publication (a share restricted between
+/// admission and publication takes it), then dropped.
+pub fn published(v: &mut Value) {
+    if let Some(o) = v.as_object_mut() {
+        o.remove(RESTRICTED_SUMMARY);
     }
 }
 
@@ -939,13 +951,21 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["firmware"] = firmware(g, now);
     head["master"] = master(g, now);
     head["feed"] = feed(g, now);
+    // the bank's totals as this share may see them: a restricted one without the master's evidence where its address is
+    // not covered and without the feed's packs the bank check does not cover; a full reply carries the restricted form
+    // too, so narrowing it at publication gives what the app would have built (`narrow`)
+    let restricted_view = SummaryView { master: covered(g, 0), announced: false };
+    let restricted = policy.scope.restricted();
+    head["bank_summary"] = bank_summary(g, now, if restricted { restricted_view } else { SummaryView { master: true, announced: true } });
     narrow(&mut head, policy);
+    if !restricted {
+        head[RESTRICTED_SUMMARY] = bank_summary(g, now, restricted_view);
+    }
     head["recording"] = recording(g);
     head["pending_bootloader"] = pending(g);
     head["notifications"] = notify(g);
     head["link_timing"] = timing(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
-    head["bank_summary"] = bank_summary(g, now);
     head["pairs"] = live_pairs(g, now);
     head["system"] = match &g.system.value {
         Some(s) => {
@@ -981,12 +1001,29 @@ fn finite(x: f64, digits: i32) -> Value {
     out::f(x.is_finite().then_some(x), digits)
 }
 
+/// The bank summary of a restricted share, carried beside the full one until publication (`narrow`).
+const RESTRICTED_SUMMARY: &str = "bank_summary_restricted";
+
+/// What a bank summary may use: the master's evidence (its marker and slave count), and the packs only a feed's
+/// metadata names (no values, so the bank check does not cover them).
+#[derive(Clone, Copy)]
+struct SummaryView {
+    master: bool,
+    announced: bool,
+}
+
 /// The dashboard's bank totals (`bankTotals.ts`): from the master's fresh values or the sum of the fresh packs, which
 /// packs are fresh, old or silent, what the master's values cover (its profile), whether the fresh packs are its bank
 /// (by its exact roster, else the 3 % capacity heuristic) and the totals per group of the layout.
-fn bank_summary(g: &Generation, now: Instant) -> Value {
+fn bank_summary(g: &Generation, now: Instant, view: SummaryView) -> Value {
     use crate::derive::bank;
-    let list = listed(g);
+    let mut list = listed(g);
+    // a feed's metadata names every pack of the bank (`store.ts`), also one that sent no values yet
+    let announced: Vec<u8> = match (&g.feed, view.announced) {
+        (Some(f), true) => f.packs.iter().map(|p| p.address).filter(|a| !list.contains(a)).collect(),
+        _ => vec![],
+    };
+    list.extend(&announced);
     let fresh = fresh_packs(g, now);
     let s = fresh_system(g, now);
     let live: Vec<&Telemetry> = fresh.iter().map(|(_, t)| *t).collect();
@@ -999,7 +1036,7 @@ fn bank_summary(g: &Generation, now: Instant) -> Value {
             missing.push(*a);
         }
     }
-    let profile = g.master.marker.as_ref().and_then(|m| m.value.as_ref().ok()).map(|m| (m.slaves, m.marker));
+    let profile = g.master.marker.as_ref().filter(|_| view.master).and_then(|m| m.value.as_ref().ok()).map(|m| (m.slaves, m.marker));
     let source = match t.source {
         bank::Source::Master => json!({ "kind": "master" }),
         bank::Source::Sum { fresh, of } => json!({ "kind": "sum", "fresh": fresh, "of": of }),
@@ -1046,7 +1083,7 @@ fn bank_summary(g: &Generation, now: Instant) -> Value {
                 .collect()
         }
     };
-    json!({ "source": source, "fresh": fresh.iter().map(|(a, _)| a).collect::<Vec<_>>(), "stale": stale, "missing": missing,
+    json!({ "source": source, "fresh": fresh.iter().map(|(a, _)| a).collect::<Vec<_>>(), "stale": stale, "missing": missing, "announced": announced,
         "voltage_v": finite(t.voltage, 2), "current_a": finite(t.current, 2), "power_kw": finite((t.voltage * t.current).abs() / 1000.0, 2), "soc_pct": finite(t.soc, 1),
         "full_ah": finite(t.full_ah, 1), "remaining_ah": finite(t.remain_ah, 1), "state": bank::bank_state(s, t.current, !fresh.is_empty()),
         "master_coverage": coverage, "comparable": comparable, "groups": groups })
@@ -1509,6 +1546,61 @@ pub(crate) mod tests {
         // a layout of another installation is not this link's
         g.layout = Some(Layout { installation: "b".into(), groups: vec![vec![0, 1, 2, 3]], pairs: vec![] });
         assert_eq!(snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"]["groups"], json!([]));
+    }
+
+    /// Under a restricted share the bank summary says nothing a hidden master's marker or slave count would give away:
+    /// built so by the app, and the same after narrowing a full reply at publication (review C1).
+    #[test]
+    fn a_hidden_master_leaves_no_trace_in_the_bank_summary() {
+        let now = Instant::now();
+        let restricted = Policy { enabled: true, scope: Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        let gen = |marker: Option<&'static str>, slaves: Option<u8>| {
+            let mut g = gen_with(Some("a"), Bank::Unverifiable);
+            g.roster = vec![1];
+            let mut p = PackState::default();
+            p.telemetry.attempt(now, Some(telemetry(-3.0)));
+            g.packs.insert(1, p);
+            g.system.attempt(now, Some(crate::mcp::size::worst_system()));
+            g.master.marker = Some(Obs::new(MarkerFacts { marker, slaves, polling: None }, Ticket { link: 7, poll: None, address: 0, board_rev: 0, seq: 1 }, ObsSource::MarkerRead, now, 0));
+            g
+        };
+        let (on, off) = (gen(Some("on"), Some(0)), gen(Some("off"), Some(2)));
+        let a = snapshot(&on, &restricted, now)["bank_summary"].clone();
+        let b = snapshot(&off, &restricted, now)["bank_summary"].clone();
+        assert_eq!(a["master_coverage"], Value::Null);
+        assert_eq!(a, b, "the hidden marker changes nothing");
+        // a full reply narrowed at publication gives the same
+        let mut full = snapshot(&off, &Policy { enabled: true, ..Policy::default() }, now);
+        assert_eq!(full["bank_summary"]["master_coverage"]["kind"], "whole");
+        narrow(&mut full, &restricted);
+        assert_eq!(full["bank_summary"], b);
+        assert!(full.get("bank_summary_restricted").is_none());
+        let mut unrestricted = snapshot(&off, &Policy { enabled: true, ..Policy::default() }, now);
+        narrow(&mut unrestricted, &Policy { enabled: true, ..Policy::default() });
+        assert!(unrestricted.get("bank_summary_restricted").is_some(), "kept for a publication under a narrower share");
+        published(&mut unrestricted);
+        assert!(unrestricted.get("bank_summary_restricted").is_none(), "never published");
+    }
+
+    /// A pack the feed's metadata names but which sent no values counts as missing, as on the dashboard; under a
+    /// restricted share (the bank check does not cover it) it is not part of the summary (review C9).
+    #[test]
+    fn a_feed_pack_without_values_is_missing_from_the_bank() {
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![];
+        g.source_kind = Some("mqtt");
+        let mut p = PackState::default();
+        p.telemetry.attempt(now, Some(telemetry(-3.0)));
+        g.packs.insert(0, p);
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![vec![2]], pairs: vec![] });
+        g.feed = Some(FeedLive { state: "live", packs: [0u8, 2].iter().map(|a| FeedPack { address: *a, ..Default::default() }).collect(), ..Default::default() });
+        let b = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"].clone();
+        assert_eq!((b["source"].clone(), b["missing"].clone(), b["announced"].clone()), (json!({ "kind": "sum", "fresh": 1, "of": 2 }), json!([2]), json!([2])));
+        assert_eq!(b["groups"][0]["packs"], json!([2]));
+        let restricted = Policy { enabled: true, scope: Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        let r = snapshot(&g, &restricted, now)["bank_summary"].clone();
+        assert_eq!((r["source"].clone(), r["missing"].clone()), (json!({ "kind": "sum", "fresh": 1, "of": 1 }), json!([])));
     }
 
     /// The live pair check: time-paired answers only (a delayed answer of the partner is left out), the hysteresis of the
