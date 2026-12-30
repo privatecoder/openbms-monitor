@@ -305,8 +305,9 @@ fn feed(g: &Generation, now: Instant) -> Value {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NotifyLive {
     pub enabled: Option<bool>,
-    pub can_unchecked: bool,
-    pub none_confirmed: bool,
+    /// None until the bank published its part for this link
+    pub can_unchecked: Option<bool>,
+    pub none_confirmed: Option<bool>,
 }
 
 /// Whether notifications fire for this link now; null without an installation.
@@ -316,7 +317,11 @@ fn notify(g: &Generation) -> Value {
     }
     let n = &g.notify;
     json!({ "enabled": n.enabled, "can_unchecked": n.can_unchecked, "none_confirmed": n.none_confirmed,
-        "eligible": n.enabled == Some(true) && !n.can_unchecked && !n.none_confirmed, "help_id": "topic.notifications" })
+        // unknown until both the switch and the bank's part are known
+        "eligible": match (n.enabled, n.can_unchecked, n.none_confirmed) {
+            (Some(e), Some(c), Some(none)) => json!(e && !c && !none),
+            _ => Value::Null,
+        }, "help_id": "topic.notifications" })
 }
 
 /// A pack of this link's installation that may hang in its bootloader: a record an installation-bound flash wrote
@@ -743,6 +748,14 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     if v.get("master").is_some_and(|m| m.is_object() && m["covered"] != true) {
         v["master"] = Value::Null;
     }
+    // a board whose address the verdict does not cover (or whose board changed without a new binding) says nothing
+    if let Some(list) = v.get_mut("packs").and_then(Value::as_array_mut) {
+        for p in list.iter_mut() {
+            if p.get("board").is_some_and(|b| b.is_object() && b["covered"] != true) {
+                p["board"] = Value::Null;
+            }
+        }
+    }
     if let Some(list) = v.get_mut("feed").and_then(|f| f.get_mut("packs")).and_then(Value::as_array_mut) {
         list.retain(|p| p["covered"] == true);
     }
@@ -830,7 +843,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
             "telemetry_fresh": tf, "telemetry_age_s": p.telemetry.age_s(now), "status_fresh": sf, "status_age_s": p.status.age_s(now),
             "interval_s": p.interval.map(|i| out::f(Some(i.as_secs_f64()), 1)), "values": p.telemetry.value.as_ref().map(telemetry_values),
             "protection_state_known": sf,
-            "board": g.boards.get(a).map(|b| json!({ "verdict": b.verdict, "why": b.why, "serial_state": b.serial_state, "canonical": b.canonical })) });
+            "board": g.boards.get(a).map(|b| json!({ "verdict": b.verdict, "why": b.why, "serial_state": b.serial_state, "canonical": b.canonical, "covered": covered(g, *a) })) });
         match p.status.value.as_ref().filter(|_| sf) {
             Some(s) => {
                 if let (Value::Object(o), Value::Object(add)) = (&mut v, status_values(s)) {

@@ -233,6 +233,9 @@ pub(crate) struct BankState {
     can_conflict: bool,
     /// unconfirmed packs whose String 2 came as canonical raw bytes: „Übernehmen“ records them with that provenance
     canonical: BTreeMap<u8, bool>,
+    /// per pack the String 2 its last decided note was about (None: none read then): the live board state names a
+    /// verdict only while it is about the board read last there
+    classified: BTreeMap<u8, Option<String>>,
     /// CAN socket: the firmware profile found on this connection's endpoint (`profile.rs`); None: not determined
     profile: Option<crate::profile::Profile>,
     /// CAN socket: per pack whether String 2 came over the binary service (true), was refused with 0x81 (false);
@@ -319,6 +322,10 @@ fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical
                 return;
             }
             b.note(address, seen);
+            if !failed {
+                let read_last = b.boards_read.get(&address).cloned();
+                b.classified.insert(address, read_last);
+            }
             // a failed read keeps what was decided and changes nothing else, not the provenance either
             if let Some(c) = canonical.filter(|_| !failed) {
                 b.canonical.insert(address, c);
@@ -503,6 +510,8 @@ pub(crate) fn board_read(state: &AppState, gen: u64, address: u8, serial: String
     }
     drop(b);
     // A failed probe can leave the replacement unidentified. Remove the previous board's flags from the UI as well.
+    // the board states follow at once (the verdict about the old board no longer shows)
+    crate::ai_live_refresh(state, gen);
     if let Some(app) = state.app.get() {
         if had_live {
             let unknown = openbms_flash::maint::policy::PackFinding::Undecided;
@@ -603,10 +612,8 @@ pub(crate) fn refresh_live(state: &AppState, gen: u64) {
     let Ok(b) = state.bank.lock() else { return };
     let Some((packs, rev)) = state.ai_live.packs_of(gen) else { return };
     let v = verdict_of(&b, gen, &packs);
-    state.ai_live.set_bank(gen, rev, v);
-    // the notification status as the settings show it (`notify_status`), from the same rules
-    state.ai_live.notify_bank(gen, rev, unchecked_can(&b, gen), confirmed_none(&b, gen));
-    state.ai_live.board_states(gen, rev, board_states(&b, gen));
+    // with the notification status as the settings show it (`notify_status`, the same rules) and the board states
+    state.ai_live.bank_publish(gen, rev, v, (unchecked_can(&b, gen), confirmed_none(&b, gen)), board_states(&b, gen));
 }
 
 /// What the bank decided about each board of connection `gen`, without its serial (`openbms_read::live::BoardLive`).
@@ -614,6 +621,8 @@ fn board_states(b: &BankState, gen: u64) -> BTreeMap<u8, openbms_read::live::Boa
     let Some(b) = b.current(gen) else { return BTreeMap::new() };
     b.packs
         .iter()
+        // only a verdict about the board read last there: another String 2 since needs its own classification
+        .filter(|(a, _)| b.classified.get(a).is_some_and(|c| c.as_ref() == b.boards_read.get(a)))
         .map(|(a, seen)| {
             let (verdict, why) = match seen {
                 Seen::Known => ("known", None),
@@ -1321,6 +1330,38 @@ mod tests {
         assert!(notify_check(&state, gen, 0) == Check::Waiting && !can_master_unread(&state, gen), "answered: not asked again");
     }
 
+    struct NotifyFlags {
+        can_unchecked: bool,
+        none_confirmed: bool,
+    }
+
+    /// Another real String 2 at an address ends the verdict about the board before: until a classification of the new
+    /// board, the live state names none; and under a restricted scope an address whose board changed shows none.
+    #[test]
+    fn a_replacement_board_inherits_no_verdict() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = link_now(&state).gen;
+        begin(&state, gen, true, None);
+        state.ai_live.roster(gen, &[1]);
+        board_read(&state, gen, 1, String2::Real("SYN-ONE"));
+        note(&state, gen, 1, Seen::Known);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let board = |p: &openbms_read::policy::Policy| openbms_read::live::snapshot(&state.ai_live.copy(), p, std::time::Instant::now())["packs"][0]["board"].clone();
+        assert_eq!(board(&all)["verdict"], "known");
+        // a full-detection read sees another board; nothing classified it yet
+        board_read(&state, gen, 1, String2::Real("SYN-TWO"));
+        crate::ai_live_refresh(&state, gen);
+        assert!(board(&all).is_null(), "{}", board(&all));
+        note(&state, gen, 1, held(Why::New, NONE));
+        assert_eq!(board(&all)["verdict"], "unconfirmed");
+        // a board changed without a new binding is not shown under a restricted scope, also once narrowed after the copy
+        let only = openbms_read::policy::Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Default::default() };
+        let mut v = openbms_read::live::snapshot(&state.ai_live.copy(), &all, std::time::Instant::now());
+        openbms_read::live::narrow(&mut v, &only);
+        assert!(v["packs"][0]["board"].is_null());
+    }
+
     /// Each answering pack's board in the live state: the bank's verdict and why, and the String 2 state, no serial.
     #[test]
     fn the_live_board_state_is_the_banks_verdict_without_the_serial() {
@@ -1349,7 +1390,11 @@ mod tests {
         let state = AppState::default();
         crate::new_link(&state, Some("a".into()));
         let gen = link_now(&state).gen;
-        let live = |state: &AppState| state.ai_live.copy().notify;
+        let live = |state: &AppState| {
+            let n = state.ai_live.copy().notify;
+            openbms_read::live::NotifyLive { can_unchecked: n.can_unchecked, none_confirmed: n.none_confirmed, ..Default::default() }
+        };
+        let live = |state: &AppState| { let n = live(state); NotifyFlags { can_unchecked: n.can_unchecked.unwrap_or(true), none_confirmed: n.none_confirmed.unwrap_or(true) } };
         begin(&state, gen, true, None);
         state.ai_live.roster(gen, &[1, 2]);
         note(&state, gen, 1, held(Why::New, NONE));
