@@ -1011,11 +1011,14 @@ fn insert_pack(db: &Connection, site: i64, session: i64, t: i64, address: u8, up
         None if merged && tm.get("balancing").is_some() => None,
         None => own,
     };
+    let v = PackState::of(tm, &update["status"], merged, keep_existing).values();
     let changed = db
         .prepare_cached(&format!(
             "INSERT OR {} INTO pack(pack, t, session, n, current, soc, voltage, remaining, cycles, cell_max, cell_min,
-               temp_max, temp_min, ambient, mosfet, cells, temps, site, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n)
-               VALUES(?1, ?2, ?3, ?25, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+               temp_max, temp_min, ambient, mosfet, cells, temps, site, spread_lo, spread_hi, i_lo, i_hi, balancing, bal_rows, bal_n,
+               res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last)
+               VALUES(?1, ?2, ?3, ?25, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+               ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42)",
             if keep_existing { "IGNORE" } else { "REPLACE" }
         ))?
         .execute(params![
@@ -1044,8 +1047,79 @@ fn insert_pack(db: &Connection, site: i64, session: i64, t: i64, address: u8, up
         bal("balancing_rows", balancing.map(|b| i64::from(b != 0))),
         bal("balancing_n", balancing.map(|_| 1)),
         n,
+        v[0],
+        v[1],
+        v[2],
+        v[3],
+        v[4],
+        v[5],
+        v[6],
+        v[7],
+        v[8],
+        v[9],
+        v[10],
+        v[11],
+        v[12],
+        v[13],
+        v[14],
+        v[15],
+        v[16],
     ])?;
     Ok(changed > 0)
+}
+
+/// The step 5 columns of a pack row (see `pack_state_columns`).
+struct PackState {
+    res: Option<i64>,
+    sw: (Option<i64>, [Option<i64>; 4]),
+    st: (Option<i64>, [Option<i64>; 4]),
+    port: (Option<i64>, Option<i64>),
+    last: [Option<i64>; 4],
+}
+
+impl PackState {
+    /// From a row's telemetry (`tm`) and status: an export carries its counts (`switches`, `states`, `port_n`, `res`) and
+    /// they are taken as they are; a live answer is one row with its status's bits (none without a status: count 0); an
+    /// import without them (an older export) leaves them unknown. `merged`: the row stands for several answers.
+    fn of(tm: &Value, status: &Value, merged: bool, import: bool) -> PackState {
+        let counts = |key: &str, names: [&str; 4], bits: [i64; 4], field: &str| -> (Option<i64>, [Option<i64>; 4]) {
+            match tm.get(key) {
+                Some(v) if v.is_object() => (v["n"].as_i64(), names.map(|k| v[k].as_i64())),
+                _ => match status.get(field).and_then(Value::as_i64) {
+                    Some(x) => (Some(1), bits.map(|b| Some(i64::from(x & b != 0)))),
+                    None if import => (None, [None; 4]),
+                    None => (Some(0), [None; 4]),
+                },
+            }
+        };
+        let port = scaled(&tm["port_voltage"], 100.0);
+        let port_n = match tm.get("port_n") {
+            Some(v) => v.as_i64(),
+            None if port.is_some() => Some(1),
+            None if import => None,
+            None => Some(0),
+        };
+        PackState {
+            res: match tm.get("res") {
+                Some(v) => v.as_i64(),
+                None => Some(i64::from(merged)),
+            },
+            sw: counts("switches", ["dis", "chg", "lim", "heat"], [0x01, 0x02, 0x04, 0x08], "switch_state"),
+            st: counts("states", ["dis", "chg", "standby", "off"], [0x01, 0x02, 0x10, 0x20], "system_status"),
+            port: (port, port_n),
+            last: [scaled(&tm["full_capacity_ah"], 100.0), scaled(&tm["soh"], 10.0), scaled(&tm["energy_charged_kwh"], 10.0), scaled(&tm["energy_discharged_kwh"], 10.0)],
+        }
+    }
+
+    /// res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off, port_v, port_n, full_last,
+    /// soh_last, e_chg_last, e_dis_last
+    fn values(&self) -> [Option<i64>; 17] {
+        let (sw, st) = (self.sw.1, self.st.1);
+        [
+            self.res, self.sw.0, sw[0], sw[1], sw[2], sw[3], self.st.0, st[0], st[1], st[2], st[3], self.port.0, self.port.1, self.last[0], self.last[1], self.last[2],
+            self.last[3],
+        ]
+    }
 }
 
 fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Value, keep_existing: bool) -> rusqlite::Result<bool> {
@@ -1053,10 +1127,30 @@ fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Valu
     if !v.is_object() {
         return Ok(false);
     }
+    // step 5: an export carries its counts (`res`, `dvl_n`, `flags`); a live answer is one row (without the flags: count
+    // 0); an import without them (an older export) leaves them unknown, a row of it on the minute a minute row
+    let res = match v.get("res") {
+        Some(x) => x.as_i64(),
+        None => Some(i64::from(keep_existing && t % MINUTE_MS == 0)),
+    };
+    let dvl = scaled(&v["discharge_voltage_limit"], 100.0);
+    let dvl_n = match v.get("dvl_n") {
+        Some(x) => x.as_i64(),
+        None if dvl.is_some() => Some(1),
+        None if keep_existing => None,
+        None => Some(0),
+    };
+    let flag = |k: &str| v[k].as_bool().map(i64::from);
+    let (sf_n, sf) = match v.get("flags") {
+        Some(f) if f.is_object() => (f["n"].as_i64(), [f["chg_ok"].as_i64(), f["dis_ok"].as_i64(), f["fault"].as_i64()]),
+        _ if v["charge_allowed"].is_boolean() => (Some(1), [flag("charge_allowed"), flag("discharge_allowed"), flag("pack_communication_fault")]),
+        _ if keep_existing => (None, [None; 3]),
+        _ => (Some(0), [None; 3]),
+    };
     let changed = db
         .prepare_cached(&format!(
-            "INSERT OR {} INTO system(t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, site)
-             VALUES(?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT OR {} INTO system(t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, site, res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault)
+             VALUES(?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             if keep_existing { "IGNORE" } else { "REPLACE" }
         ))?
         .execute(params![
@@ -1071,6 +1165,13 @@ fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Valu
         scaled(&v["highest_cell_voltage"], 1000.0),
         scaled(&v["lowest_cell_voltage"], 1000.0),
         site,
+        res,
+        dvl,
+        dvl_n,
+        sf_n,
+        sf[0],
+        sf[1],
+        sf[2],
     ])?;
     Ok(changed > 0)
 }
@@ -1514,6 +1615,16 @@ fn f(v: Option<i64>, scale: f64) -> Value {
     v.map_or(Value::Null, |v| json!(v as f64 / scale))
 }
 
+/// A count column (at `at`) and the four after it as `{n, <names>}`; null when the count is unknown.
+fn counts(r: &rusqlite::Row, at: usize, names: [&str; 4]) -> rusqlite::Result<Value> {
+    let Some(n) = r.get::<_, Option<i64>>(at)? else { return Ok(Value::Null) };
+    let mut v = json!({ "n": n });
+    for (i, k) in names.iter().enumerate() {
+        v[*k] = json!(r.get::<_, Option<i64>>(at + 1 + i)?);
+    }
+    Ok(v)
+}
+
 /// The CSV files of an export: the packs' file (`None` without packs) and the master's (`None` without its rows).
 /// Without packs the master's rows go into the chosen file itself; with both, the master's file is `<stem>_master.csv`
 /// next to it. The save dialog asked only about the chosen file, so a companion that already exists is never
@@ -1554,13 +1665,15 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
     let mut ps = db
         .prepare(&format!(
             "SELECT t, pack, current, soc, voltage, remaining, cycles, ambient, mosfet, cells, temps, n, spread_lo, spread_hi, i_lo, i_hi,
-               balancing, bal_rows, bal_n, cell_max, cell_min FROM pack
+               balancing, bal_rows, bal_n, cell_max, cell_min, res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off,
+               port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last FROM pack
              WHERE {in_site} AND pack IN ({pack_list}) AND t >= ?2 AND t <= ?3 ORDER BY t, pack"
         ))
         .map_err(e2s)?;
     let mut ss = db
         .prepare(&format!(
-            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min FROM system WHERE {in_site} AND ?4 AND t >= ?2 AND t <= ?3 ORDER BY t"
+            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault FROM system
+             WHERE {in_site} AND ?4 AND t >= ?2 AND t <= ?3 ORDER BY t"
         ))
         .map_err(e2s)?;
 
@@ -1582,6 +1695,11 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             "balancing": r.get::<_, Option<i64>>(16)?, "balancing_rows": r.get::<_, Option<i64>>(17)?, "balancing_n": r.get::<_, Option<i64>>(18)?,
             // the extremes as stored: a minute row's are the minute's, not those of its averaged cells
             "cell_max": f(r.get(19)?, 1000.0), "cell_min": f(r.get(20)?, 1000.0),
+            // step 5 as stored (null: unknown), so an import keeps a minute row's counts and last values
+            "res": r.get::<_, Option<i64>>(21)?,
+            "switches": counts(r, 22, ["dis", "chg", "lim", "heat"])?, "states": counts(r, 27, ["dis", "chg", "standby", "off"])?,
+            "port_voltage": f(r.get(32)?, 100.0), "port_n": r.get::<_, Option<i64>>(33)?,
+            "full_capacity_ah": f(r.get(34)?, 100.0), "soh": f(r.get(35)?, 10.0), "energy_charged_kwh": f(r.get(36)?, 10.0), "energy_discharged_kwh": f(r.get(37)?, 10.0),
         });
         Ok((t, json!({ "t": t, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
     };
@@ -1591,6 +1709,11 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             "current": f(r.get(1)?, 1000.0), "soc": f(r.get(2)?, 10.0), "voltage": f(r.get(3)?, 100.0),
             "charge_current_limit": f(r.get(4)?, 1000.0), "discharge_current_limit": f(r.get(5)?, 1000.0),
             "charge_voltage_limit": f(r.get(6)?, 100.0), "highest_cell_voltage": f(r.get(7)?, 1000.0), "lowest_cell_voltage": f(r.get(8)?, 1000.0),
+            "res": r.get::<_, Option<i64>>(9)?, "discharge_voltage_limit": f(r.get(10)?, 100.0), "dvl_n": r.get::<_, Option<i64>>(11)?,
+            "flags": match r.get::<_, Option<i64>>(12)? {
+                Some(n) => json!({ "n": n, "chg_ok": r.get::<_, Option<i64>>(13)?, "dis_ok": r.get::<_, Option<i64>>(14)?, "fault": r.get::<_, Option<i64>>(15)? }),
+                None => Value::Null,
+            },
         });
         Ok((t, json!({ "t": t, "system": { "values": v, "error": null } })))
     };
@@ -2999,6 +3122,103 @@ mod tests {
 
     const PACK_NEW: [&str; 17] = ["res", "sw_n", "sw_dis", "sw_chg", "sw_lim", "sw_heat", "st_n", "st_dis", "st_chg", "st_standby", "st_off", "port_v", "port_n", "full_last", "soh_last", "e_chg_last", "e_dis_last"];
     const SYSTEM_NEW: [&str; 7] = ["res", "dvl", "dvl_n", "sf_n", "sf_chg_ok", "sf_dis_ok", "sf_fault"];
+
+    /// The step 5 columns of every pack row (by time), in `PACK_NEW` order.
+    fn state_rows(path: &Path, site: &str) -> Vec<(i64, Vec<Option<i64>>)> {
+        reader(path)
+            .unwrap()
+            .prepare(&format!("SELECT t, {} FROM pack WHERE site = (SELECT id FROM sites WHERE site = ?1) ORDER BY t", PACK_NEW.join(", ")))
+            .unwrap()
+            .query_map([site], |r| Ok((r.get(0)?, (1..=PACK_NEW.len()).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>()?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// The step 5 columns of every system row (by time), in `SYSTEM_NEW` order.
+    fn system_state_rows(path: &Path, site: &str) -> Vec<(i64, Vec<Option<i64>>)> {
+        reader(path)
+            .unwrap()
+            .prepare(&format!("SELECT t, {} FROM system WHERE site = (SELECT id FROM sites WHERE site = ?1) ORDER BY t", SYSTEM_NEW.join(", ")))
+            .unwrap()
+            .query_map([site], |r| Ok((r.get(0)?, (1..=SYSTEM_NEW.len()).map(|i| r.get(i)).collect::<rusqlite::Result<Vec<Option<i64>>>>()?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A pack answer with switches, operating state and the telemetry's port voltage, full capacity, SOH and energy.
+    fn state_update(switches: Option<u8>, state: u8, port: f64, full: f64, soh: f64, energy: Option<(f64, f64)>) -> Value {
+        let mut u = pack_update(6, -5.0, &[3.30, 3.31], &[]);
+        match switches {
+            Some(s) => {
+                u["status"]["switch_state"] = json!(s);
+                u["status"]["system_status"] = json!(state);
+            }
+            None => u["status"] = Value::Null,
+        }
+        let tm = &mut u["telemetry"];
+        tm["port_voltage"] = json!(port);
+        tm["full_capacity_ah"] = json!(full);
+        tm["soh"] = json!(soh);
+        tm["energy_charged_kwh"] = json!(energy.map(|e| e.0));
+        tm["energy_discharged_kwh"] = json!(energy.map(|e| e.1));
+        u
+    }
+
+    fn system_state(dvl: Option<f64>, flags: Option<(bool, bool, bool)>) -> Value {
+        let mut u = system_update(-5.0);
+        if let Some(d) = dvl {
+            u["values"]["discharge_voltage_limit"] = json!(d);
+        }
+        if let Some((c, d, f)) = flags {
+            u["values"]["charge_allowed"] = json!(c);
+            u["values"]["discharge_allowed"] = json!(d);
+            u["values"]["pack_communication_fault"] = json!(f);
+        }
+        u
+    }
+
+    /// Both ingestion paths write the step 5 columns: a live answer is one raw row with its switches, states and values
+    /// (no status: counts 0, bits NULL); an imported minute row of an older export (one sample on the minute) is a
+    /// minute row whose counts are unknown; the master's flags and DVL likewise, an exported row's counts kept.
+    #[test]
+    fn the_writers_fill_the_state_columns() {
+        let (path, mut h) = temp_db("state-writers");
+        h.set_settings(Settings { enabled: true, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        h.pack(1_001, 6, &state_update(Some(0b0101), 0x11, 53.217, 280.5, 99.5, Some((1234.5, 1200.0))));
+        h.pack(2_001, 6, &state_update(None, 0, 53.2, 280.0, 99.0, None));
+        h.system(1_500, &system_state(Some(44.8), Some((true, false, true))));
+        h.system(2_500, &system_state(None, None));
+        assert_eq!(state_rows(&path, "gw"), vec![
+            (1_001, vec![Some(0), Some(1), Some(1), Some(0), Some(1), Some(0), Some(1), Some(1), Some(0), Some(1), Some(0), Some(5322), Some(1), Some(28050), Some(995), Some(12345), Some(12000)]),
+            (2_001, vec![Some(0), Some(0), None, None, None, None, Some(0), None, None, None, None, Some(5320), Some(1), Some(28000), Some(990), None, None]),
+        ]);
+        assert_eq!(system_state_rows(&path, "gw"), vec![
+            (1_500, vec![Some(0), Some(4480), Some(1), Some(1), Some(1), Some(0), Some(1)]),
+            (2_500, vec![Some(0), None, Some(0), Some(0), None, None, None]),
+        ]);
+        // an older export: a minute row with one sample on the minute, a raw row; no counts in either
+        let dir = path.parent().unwrap();
+        let old = dir.join("old-state.jsonl");
+        let mut minute = pack_update(6, 1.0, &[3.30, 3.32], &[]);
+        minute["status"] = Value::Null;
+        let mut raw = minute.clone();
+        raw["telemetry"]["samples"] = json!(1);
+        let lines = [json!({ "t": 5 * MINUTE_MS, "pack": minute }), json!({ "t": 6 * MINUTE_MS + 1, "pack": raw }), json!({ "t": 7 * MINUTE_MS, "system": system_update(2.0) })];
+        std::fs::write(&old, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        h.import(&old, "inst-old").unwrap();
+        let unknown = vec![None; PACK_NEW.len() - 1];
+        assert_eq!(state_rows(&path, "inst-old"), vec![(5 * MINUTE_MS, [vec![Some(1)], unknown.clone()].concat()), (6 * MINUTE_MS + 1, [vec![Some(0)], unknown].concat())]);
+        assert_eq!(system_state_rows(&path, "inst-old"), vec![(7 * MINUTE_MS, vec![Some(1), None, None, None, None, None, None])]);
+        // an export carries the counts and the import keeps them as they are
+        let out = dir.join("state.jsonl");
+        export(&reader(&path).unwrap(), "gw", 0, 10_000, &[6], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-copy").unwrap();
+        assert_eq!(state_rows(&path, "inst-copy"), state_rows(&path, "gw"));
+        assert_eq!(system_state_rows(&path, "inst-copy"), system_state_rows(&path, "gw"));
+    }
 
     /// Step 5 adds the state columns to `pack` and `system` (the fresh layout has the same), keeps every row with the new
     /// columns NULL, copies the file first, counts in `meta.migration` with `user_version` 1, runs once and is safe to
