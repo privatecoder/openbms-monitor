@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS bootloader_pending(id INTEGER PRIMARY KEY, endpoint T
 ";
 
 /// Migrations after SCHEMA, in order. The SQL is frozen as it was written: later changes are new steps.
-const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings, firmware_evidence];
+const MIGRATIONS: &[crate::migrate::Step] = &[installation_data, moved_data, board_currency, notification_settings, pack_port_first, device_settings, pending_serial, board_provenance, patch_proof, hard_stop_seen, snapshot_patch, wiring_settings, bms_records, mqtt_settings, pack_settings, firmware_evidence, flash_outcome];
 
 /// 1: the tables of installations that own their data.
 fn installation_data(db: &Connection) -> rusqlite::Result<()> {
@@ -228,6 +228,21 @@ fn firmware_evidence(db: &Connection) -> rusqlite::Result<()> {
         db.execute_batch("ALTER TABLE bootloader_pending ADD COLUMN installation TEXT;")?;
     }
     Ok(())
+}
+
+/// 17: what came of an installation-bound flash (`flash_outcome`, keyed by its log row): erase sent, transfer finished,
+/// the post-flash check (identity, board, verdict, changed parameter indices and switch bits, charge, SOC/full/cycle
+/// deltas, proof), the series it belonged to and the stop it caused, and a later recheck apart. Only typed values and
+/// numbers; it goes with its log (delete, merge, emptying). Nothing is made up for an earlier log.
+fn flash_outcome(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS flash_outcome(log INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, log_at INTEGER NOT NULL,
+           attempt INTEGER NOT NULL, run INTEGER, run_stop TEXT, erase_sent INTEGER NOT NULL, transfer_ok INTEGER NOT NULL, stage TEXT, pending INTEGER NOT NULL,
+           identity TEXT NOT NULL, board TEXT NOT NULL, verdict TEXT, params TEXT, switches TEXT, charge INTEGER, soc_delta INTEGER, full_delta INTEGER,
+           cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_identity TEXT, recheck_params TEXT, recheck_switches TEXT,
+           recheck_charge INTEGER);
+         CREATE INDEX IF NOT EXISTS flash_outcome_place ON flash_outcome(installation, address, log_at);",
+    )
 }
 
 /// A pack selection as the UI stores it: search, a count 1..=16 (addresses 0..n-1) or one address 0..=DIP_MAX.
@@ -574,13 +589,15 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|e| e.to_string())
     }
 
-    /// Emptying the data folder (`storage.rs`), the database part in one transaction: the collected data goes, the
+    /// Emptying the data folder (`storage.rs`), the database part in one transaction: the collected data (with the flash
+    /// outcomes of the logs) goes, the
     /// installations, their boards, places, layout, wiring, notifications, devices, the BMS archive and every pack's
     /// safety state stay; open imports stay.
     pub fn empty_data(&self) -> Result<(), String> {
         let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.execute_batch(
             "DELETE FROM param_snapshots;
+             DELETE FROM flash_outcome;
              DELETE FROM logs;
              DELETE FROM import_status WHERE completed IS NOT NULL;
              DELETE FROM legacy_sources;
@@ -700,7 +717,8 @@ impl Store {
                 "UPDATE bootloader_pending SET installation = NULL WHERE installation = ?1",
                 // its completed imports (an open one refused the delete): the same files can restore it later
                 "DELETE FROM import_status WHERE installation = ?1",
-                // the files stay; without their installation they are listed as „ohne Anlage“
+                // the files stay; without their installation they are listed as „ohne Anlage“, and what came of them goes
+                "DELETE FROM flash_outcome WHERE installation = ?1",
                 "UPDATE logs SET installation = NULL WHERE installation = ?1",
                 "DELETE FROM installations WHERE id = ?1",
             ] {
@@ -1787,7 +1805,8 @@ impl Store {
             }
             let kept = s.add_settings(target, &s.settings(source)?)?;
             let mut moved = serde_json::Map::new();
-            for table in ["boards", "param_snapshots", "logs", "import_status"] {
+            // the outcomes of the source's flashes move with their logs
+            for table in ["boards", "param_snapshots", "logs", "flash_outcome", "import_status"] {
                 let n = s.db.execute(&format!("UPDATE {table} SET installation = ?2 WHERE installation = ?1"), params![source, target]).map_err(e)?;
                 moved.insert(table.into(), n.into());
             }
@@ -2453,14 +2472,14 @@ mod tests {
             let s = Store::open(&path).unwrap();
             s.add_pending("serial:/dev/p", 3, "16.06.13", Some("SYN-3"), 2).unwrap();
             // back to the layout of version 15
-            s.db.execute_batch("DROP TABLE firmware_seen; ALTER TABLE bootloader_pending DROP COLUMN installation; PRAGMA user_version = 15;").unwrap();
+            s.db.execute_batch("DROP TABLE firmware_seen; DROP TABLE flash_outcome; ALTER TABLE bootloader_pending DROP COLUMN installation; PRAGMA user_version = 15;").unwrap();
         }
         for f in crate::migrate::backups(&path) {
             std::fs::remove_file(path.with_file_name(f)).unwrap();
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(version(&s), 16);
-        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-16".to_string()]);
+        assert_eq!(version(&s), MIGRATIONS.len() as i64);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-16".to_string(), "maintenance.sqlite.bak-17".to_string()]);
         let rows: Vec<(u8, Option<String>)> = s.db.prepare("SELECT pack, installation FROM bootloader_pending").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
         assert_eq!(rows, vec![(3, None)], "every row kept, a legacy record unowned");
         firmware_evidence(&s.db).unwrap();
@@ -2469,7 +2488,7 @@ mod tests {
         drop(Store::open(&fresh).unwrap());
         assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
         let s = Store::open(&path).unwrap();
-        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (16, 1), "a second open runs nothing");
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (MIGRATIONS.len() as i64, 2), "a second open runs nothing");
     }
 
     /// A step that fails leaves the file as it was: no column, the version unchanged.
@@ -2485,6 +2504,87 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 15);
         assert!(db.prepare("SELECT installation FROM bootloader_pending").is_err());
+    }
+
+    /// A file at version 16 with logs: step 17 runs once after its copy, keeps every row, gives the same layout as a
+    /// fresh file, runs again without change, and a second open does nothing.
+    #[test]
+    fn step_17_flash_outcome() {
+        let path = temp("step17");
+        {
+            let s = Store::open(&path).unwrap();
+            let a = s.create_installation("A", None, vec![]).unwrap();
+            s.add_log(Some(&a.id), Some(1), "flash", Some("16.06.13"), "a.log", 5).unwrap();
+            s.db.execute_batch("DROP TABLE IF EXISTS flash_outcome; PRAGMA user_version = 16;").unwrap();
+        }
+        for f in crate::migrate::backups(&path) {
+            std::fs::remove_file(path.with_file_name(f)).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(version(&s), 17);
+        assert_eq!(crate::migrate::backups(&path), vec!["maintenance.sqlite.bak-17".to_string()]);
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "every row kept");
+        assert_eq!(s.db.query_row("SELECT COUNT(*) FROM flash_outcome", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "no outcome is made up for an old log");
+        flash_outcome(&s.db).unwrap();
+        drop(s);
+        let fresh = temp("step17-fresh");
+        drop(Store::open(&fresh).unwrap());
+        assert_eq!(crate::migrate::layout_of(&path), crate::migrate::layout_of(&fresh));
+        let s = Store::open(&path).unwrap();
+        assert_eq!((version(&s), crate::migrate::backups(&path).len()), (17, 1), "a second open runs nothing");
+    }
+
+    #[test]
+    fn a_failing_step_17_rolls_back() {
+        let path = temp("step17-fail");
+        {
+            let s = Store::open(&path).unwrap();
+            // a table of that name in another layout: its index cannot be made
+            s.db.execute_batch("DROP TABLE IF EXISTS flash_outcome; CREATE TABLE flash_outcome(x INTEGER); PRAGMA user_version = 16;").unwrap();
+        }
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 16);
+        assert!(db.prepare("SELECT log FROM flash_outcome").is_err());
+    }
+
+    fn outcome_row(s: &Store, log: i64, inst: &str) {
+        s.db.execute(
+            "INSERT INTO flash_outcome(log, installation, address, log_at, attempt, erase_sent, transfer_ok, pending, identity, board) VALUES (?1, ?2, 1, 5, 1, 1, 1, 0, 'match', 'same')",
+            params![log, inst],
+        )
+        .unwrap();
+    }
+
+    fn outcomes(s: &Store) -> Vec<(i64, String)> {
+        s.db.prepare("SELECT log, installation FROM flash_outcome ORDER BY log").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// An outcome lives and goes with its log: deleted with the installation (whose logs are detached), moved by a
+    /// merge, deleted when the data folder is emptied, so a log row id used again never finds an old outcome.
+    #[test]
+    fn a_flash_outcome_follows_its_log() {
+        let s = Store::open(&temp("outcome-life")).unwrap();
+        let a = s.create_installation("A", None, vec![]).unwrap();
+        let b = s.create_installation("B", None, vec![]).unwrap();
+        let c = s.create_installation("C", None, vec![]).unwrap();
+        let la = s.add_log(Some(&a.id), Some(1), "flash", None, "a.log", 5).unwrap();
+        let lb = s.add_log(Some(&b.id), Some(1), "flash", None, "b.log", 5).unwrap();
+        let lc = s.add_log(Some(&c.id), Some(1), "flash", None, "c.log", 5).unwrap();
+        for (l, i) in [(la, &a.id), (lb, &b.id), (lc, &c.id)] {
+            outcome_row(&s, l, i);
+        }
+        s.delete_installation(&a.id).unwrap();
+        let detached: Option<String> = s.db.query_row("SELECT installation FROM logs WHERE id = ?1", [la], |r| r.get(0)).unwrap();
+        assert_eq!(detached, None, "the log stays, detached");
+        assert_eq!(outcomes(&s), vec![(lb, b.id.clone()), (lc, c.id.clone())], "its outcome is gone");
+        s.merge(&b.id, &c.id, serde_json::json!({}), 6).unwrap();
+        assert_eq!(outcomes(&s), vec![(lb, c.id.clone()), (lc, c.id.clone())], "moved with the logs");
+        s.empty_data().unwrap();
+        assert!(outcomes(&s).is_empty());
+        let reused = s.add_log(Some(&c.id), Some(1), "flash", None, "d.log", 7).unwrap();
+        assert!(reused <= lc, "the row id is used again");
+        assert!(outcomes(&s).is_empty(), "and finds no outcome");
     }
 
     #[test]

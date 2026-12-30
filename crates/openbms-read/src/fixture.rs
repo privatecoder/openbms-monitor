@@ -68,6 +68,12 @@ CREATE TABLE firmware_seen(id INTEGER PRIMARY KEY, installation TEXT NOT NULL, a
   ext_state TEXT, ext_format INTEGER, base_major INTEGER, base_minor INTEGER, base_rev INTEGER, patch_major INTEGER, patch_minor INTEGER,
   patch_rev INTEGER, build_id TEXT, image_flags INTEGER, read_caps INTEGER, ext_at INTEGER, ext_seq INTEGER, ext_source TEXT, image_at INTEGER);
 CREATE UNIQUE INDEX firmware_seen_place ON firmware_seen(installation, address, board);
+CREATE TABLE flash_outcome(log INTEGER PRIMARY KEY, installation TEXT NOT NULL, address INTEGER NOT NULL, log_at INTEGER NOT NULL,
+  attempt INTEGER NOT NULL, run INTEGER, run_stop TEXT, erase_sent INTEGER NOT NULL, transfer_ok INTEGER NOT NULL, stage TEXT, pending INTEGER NOT NULL,
+  identity TEXT NOT NULL, board TEXT NOT NULL, verdict TEXT, params TEXT, switches TEXT, charge INTEGER, soc_delta INTEGER, full_delta INTEGER,
+  cycles_delta INTEGER, proof TEXT, recheck_at INTEGER, recheck_verdict TEXT, recheck_identity TEXT, recheck_params TEXT, recheck_switches TEXT,
+  recheck_charge INTEGER);
+CREATE INDEX flash_outcome_place ON flash_outcome(installation, address, log_at);
 ";
 
 /// A fresh `history.sqlite` at `path` (folder created), in WAL mode like the app's.
