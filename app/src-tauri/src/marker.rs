@@ -166,12 +166,25 @@ fn found_of(c: &mut openbms_transport::Connection, clock: &SystemClock, address:
     Found { kind, info, state, trusted: kind == "patched", master }
 }
 
+/// What a read at the master showed of its marker, for the live cache under `t` (None: the build shows none here).
+fn live_marker(state: &AppState, t: &crate::ai_live::Ticket, f: &Found, polling: Option<&'static str>, source: crate::ai_live::ObsSource) {
+    if let Some(s) = f.state {
+        let facts = crate::ai_live::MarkerFacts { marker: Some(marker_name(s.marker())), slaves: Some(s.effective_slaves), polling };
+        state.ai_live.master_marker(t, facts, source, std::time::Instant::now(), crate::ai_live::wall_ms());
+    }
+}
+
 /// Read the board's identity and marker (changes nothing).
 #[tauri::command]
 pub async fn marker_read(state: State<'_, AppState>, address: u8, installation: Option<String>) -> Result<MarkerView, String> {
     let _guard = reserve_pack_wait(&state, address, "marker")?;
     let (link, can) = bound(&state, installation.as_deref(), address)?;
+    // only the master's marker is a master fact: the live cache's ticket before the read, at address 0 only
+    let t = (address == 0).then(|| state.ai_live.ticket(link.gen, None, 0)).flatten();
     let f = read(&state, &link, address, can)?;
+    if let Some(t) = t {
+        live_marker(&state, &t, &f, None, crate::ai_live::ObsSource::MarkerRead);
+    }
     // the installation's master: the banner follows what this read showed
     // (only for its own master: a read of another bank is shown, never kept under this installation)
     if let Some(i) = link.installation.as_deref().filter(|_| address == 0) {
@@ -227,6 +240,7 @@ pub async fn marker_set(state: State<'_, AppState>, address: u8, installation: O
     if let Some(i) = inst.as_deref() {
         right_bank(&state, &link, i, address, can)?;
     }
+    let t = (address == 0).then(|| state.ai_live.ticket(link.gen, None, 0)).flatten();
     let before = read(&state, &link, address, can)?;
     let offered = if on { before.may_set(can) } else { before.may_clear() };
     if !offered {
@@ -287,6 +301,15 @@ pub async fn marker_set(state: State<'_, AppState>, address: u8, installation: O
         if f.marker() == Some(MarkerWord::Off) {
             with_store(&state, |s| s.clear_expected_slaves(i)).map_err(text)?;
         }
+    }
+    if let Some(t) = t {
+        // after a release: N = 0 has no slaves to poll, an unread count leaves the polling unverified
+        let polling = match (&r, on) {
+            (Ok(Some(0)), false) => Some("no-slaves"),
+            (Ok(None), false) => Some("unverified"),
+            _ => None,
+        };
+        live_marker(&state, &t, &f, polling, crate::ai_live::ObsSource::MarkerSet);
     }
     let n = r.map_err(|e| e.to_string())?;
     let mut v = view(link.gen, address, can, &f);

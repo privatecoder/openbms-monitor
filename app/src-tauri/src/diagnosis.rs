@@ -2,7 +2,9 @@
 //! the CAN socket, at any pack's own address. It reads the stored parameter and SOC copies straight from flash and
 //! changes nothing, so it needs no installation and no release.
 
+use crate::ai_live::{Diag, Section};
 use crate::bms_memory::on_bus;
+use openbms_read::diag::reason;
 use crate::control::PackAction;
 use crate::{with_link, AppState};
 use openbms_proto::access::Action;
@@ -46,8 +48,25 @@ fn supported_bits(info: &openbms_proto::ExtInfo) -> Option<ImageBits> {
 #[tauri::command]
 pub async fn pack_diagnosis(state: State<'_, AppState>, address: u8) -> Result<MemoryDiagnosis, String> {
     let PackAction { guard: _guard, link, bus } = PackAction::read(&state, address, "diagnosis")?;
-    on_bus(Action::ReadDiagnosis, bus)?;
-    with_link(&state.conn, &state.flashing, &state.link, &link, |c| c.memory_diagnosis(address))
+    // the live cache's ticket before the read; the failure kept as its kind, captured before it becomes a text
+    let t = state.ai_live.ticket(link.gen, None, address);
+    on_bus(Action::ReadDiagnosis, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::Memory, reason::BUS))?;
+    let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(c.memory_diagnosis(address)))?;
+    keep(&state, t, Section::Memory, r.as_ref().map(|m| Diag::Memory(*m)));
+    r.map_err(crate::error_text)
+}
+
+/// A read's value or its typed failure for the live cache (a link error read nothing and changes nothing).
+fn keep(state: &AppState, t: Option<crate::ai_live::Ticket>, section: Section, r: Result<Diag, &openbms_transport::Error>) {
+    let Some(t) = t else { return };
+    let value = match r {
+        Ok(d) => Ok(d),
+        Err(e) => match crate::ai_live::fail_kind(e) {
+            Some(k) => Err(k),
+            None => return,
+        },
+    };
+    state.ai_live.diag(section, crate::ai_live::obs(t, value, None, None, crate::ai_live::ObsSource::Read));
 }
 
 /// The read-capability mask of the pack at `address` from its own fresh 0x64/03 (EXT05): 0 for an older or an
@@ -71,19 +90,39 @@ pub struct CalPageRead {
 #[tauri::command]
 pub async fn pack_calibration(state: State<'_, AppState>, address: u8) -> Result<Vec<CalPageRead>, String> {
     let PackAction { guard: _guard, link, bus } = PackAction::read(&state, address, "cal_read")?;
-    on_bus(Action::ReadCalibration, bus)?;
-    with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
+    let t = state.ai_live.ticket(link.gen, None, address);
+    on_bus(Action::ReadCalibration, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::Calibration, reason::BUS))?;
+    let pages = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         if read_caps(c, address) & (1 << CAP_CALIBRATION) == 0 {
-            return Ok(Err(NO_CAP.to_string()));
+            return Ok(None);
         }
-        Ok(Ok([CalPage::Active, CalPage::Primary, CalPage::Backup]
-            .into_iter()
-            .map(|page| match c.calibration_page(address, page) {
-                Ok(v) => CalPageRead { page, value: Some(v), error: None },
-                Err(e) => CalPageRead { page, value: None, error: Some(e.to_string()) },
-            })
-            .collect()))
-    })?
+        Ok(Some([CalPage::Active, CalPage::Primary, CalPage::Backup].map(|page| (page, c.calibration_page(address, page)))))
+    })?;
+    let Some(pages) = pages else {
+        state.ai_live.unsupported(t, Section::Calibration, reason::CAPABILITY);
+        return Err(NO_CAP.to_string());
+    };
+    if let Some(t) = t {
+        state.ai_live.diag(Section::Calibration, crate::ai_live::obs(t, Ok(calibration_diag(&pages)), None, None, crate::ai_live::ObsSource::Read));
+    }
+    Ok(pages
+        .into_iter()
+        .map(|(page, r)| match r {
+            Ok(v) => CalPageRead { page, value: Some(v), error: None },
+            Err(e) => CalPageRead { page, value: None, error: Some(e.to_string()) },
+        })
+        .collect())
+}
+
+/// The three pages for the live cache: each its value without the raw record bytes, or its own failure kind (a link
+/// error there counts as silence: nothing came).
+fn calibration_diag(pages: &[(CalPage, openbms_transport::Result<CalibrationPage>); 3]) -> Diag {
+    let one = |r: &openbms_transport::Result<CalibrationPage>| match r {
+        Ok(CalibrationPage::Stored(s)) => Ok(CalibrationPage::Stored(openbms_proto::remote::StoredCalibration { raw: String::new(), ..s.clone() })),
+        Ok(p) => Ok(p.clone()),
+        Err(e) => Err(crate::ai_live::fail_kind(e).unwrap_or(crate::ai_live::FailKind::Silent)),
+    };
+    Diag::Calibration(openbms_read::diag::Calibration { pages: [one(&pages[0].1), one(&pages[1].1), one(&pages[2].1)] })
 }
 
 /// What 0x64/06 gave, with the bits that say which part of it the build vouches for, and whether a planned restart
@@ -99,12 +138,17 @@ pub struct SocStoreRead {
 }
 
 fn soc_store_read(c: &mut openbms_transport::Connection, address: u8) -> Result<SocStoreRead, String> {
+    soc_store_typed(c, address).map_err(|e| e.map_or_else(|| NO_CAP.into(), |e| e.to_string()))
+}
+
+/// `soc_store_read` with its failure typed: None no capability, else the read's error.
+fn soc_store_typed(c: &mut openbms_transport::Connection, address: u8) -> Result<SocStoreRead, Option<openbms_transport::Error>> {
     let info = c.maint_info(address).ok().filter(|i| i.supported());
     let caps = info.map_or(0, |i| i.read_caps);
     if caps & ((1 << CAP_SOC_STORE) | (1 << CAP_ENERGY)) == 0 {
-        return Err(NO_CAP.into());
+        return Err(None);
     }
-    let store = c.soc_store(address).map_err(|e| e.to_string())?;
+    let store = c.soc_store(address).map_err(Some)?;
     Ok(SocStoreRead {
         store,
         records: caps & (1 << CAP_SOC_STORE) != 0,
@@ -118,8 +162,21 @@ fn soc_store_read(c: &mut openbms_transport::Connection, address: u8) -> Result<
 #[tauri::command]
 pub async fn pack_soc_store(state: State<'_, AppState>, address: u8) -> Result<SocStoreRead, String> {
     let PackAction { guard: _guard, link, bus } = PackAction::read(&state, address, "soc_store")?;
-    on_bus(Action::ReadSocStore, bus)?;
-    with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(soc_store_read(c, address)))?
+    let t = state.ai_live.ticket(link.gen, None, address);
+    on_bus(Action::ReadSocStore, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::SocStore, reason::BUS))?;
+    let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(soc_store_typed(c, address)))?;
+    match &r {
+        Err(None) => state.ai_live.unsupported(t, Section::SocStore, reason::CAPABILITY),
+        Err(Some(e)) => keep(&state, t, Section::SocStore, Err(e)),
+        Ok(s) => keep(&state, t, Section::SocStore, Ok(soc_store_diag(s))),
+    }
+    r.map_err(|e| e.map_or_else(|| NO_CAP.into(), |e| e.to_string()))
+}
+
+/// The stored state for the live cache, without the raw records.
+fn soc_store_diag(s: &SocStoreRead) -> Diag {
+    let store = openbms_proto::SocStore { raw: [String::new(), String::new()], ..s.store.clone() };
+    Diag::SocStore(openbms_read::diag::SocStore { store, records: s.records, energy: s.energy, checkpoint: s.checkpoint })
 }
 
 /// The same read on the flash target (port and address of the firmware view, not the monitor's connection), while the

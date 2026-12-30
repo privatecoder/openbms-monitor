@@ -7,6 +7,7 @@
 //! other exchange; meanwhile `memory_busy` pauses polling, so the bus serves the read alone. Between two frames a
 //! disconnect, a reconnect or a flash can still take the connection; the read then stops with that error.
 
+use crate::ai_live::{Diag, Section};
 use crate::bank::{check_target, Written};
 use crate::history::{now_ms, SnapshotKind};
 use crate::control::PackAction;
@@ -199,9 +200,50 @@ pub fn read_all(
 #[tauri::command]
 pub async fn bms_clock(state: State<'_, AppState>, address: u8) -> Result<BmsTime, String> {
     let link = link_now(&state);
-    match crate::power::way(Action::ReadClock, bus_of(&state, &link)?)? {
-        crate::power::Way::Power => crate::power::clock(&state, &link, address),
-        crate::power::Way::Ascii => with_link(&state.conn, &state.flashing, &state.link, &link, |c| c.clock(address)),
+    // the live cache's ticket before the read (the clock is the OEM's: it stays over an identity change)
+    let t = state.ai_live.ticket(link.gen, None, address);
+    let way = crate::power::way(Action::ReadClock, bus_of(&state, &link)?).inspect_err(|_| state.ai_live.unsupported(t, Section::Clock, openbms_read::diag::reason::BUS))?;
+    let r = match way {
+        crate::power::Way::Power => {
+            let r = crate::power::clock(&state, &link, address);
+            if let Err(e) = &r {
+                // the build without the power and clock service: named by its word; anything else stays a text
+                if crate::ai_live::unverified(e, &["power-unsupported"]) {
+                    state.ai_live.unsupported(t, Section::Clock, openbms_read::diag::reason::CAPABILITY);
+                }
+            }
+            r
+        }
+        crate::power::Way::Ascii => {
+            let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| Ok(c.clock(address)))?;
+            if let (Some(t), Err(e)) = (t, &r) {
+                if let Some(k) = crate::ai_live::fail_kind(e) {
+                    state.ai_live.diag(Section::Clock, crate::ai_live::obs(t, Err(k), None, None, crate::ai_live::ObsSource::Read));
+                }
+            }
+            r.map_err(crate::error_text)
+        }
+    };
+    if let (Some(t), Ok(time)) = (t, &r) {
+        state.ai_live.diag(Section::Clock, crate::ai_live::obs(t, Ok(Diag::Clock(openbms_read::diag::Clock { time: *time })), None, None, crate::ai_live::ObsSource::Read));
+    }
+    r
+}
+
+/// The live cache after a clock set under `t`: the read-back is the clock now; a set that may have applied without one
+/// leaves the section stale (a refusal before anything went out changes nothing).
+fn clock_written(state: &AppState, t: Option<crate::ai_live::Ticket>, r: &Result<BmsTime, String>, sent: bool) {
+    let Some(t) = t else { return };
+    match r {
+        Ok(time) => {
+            let c = Diag::Clock(openbms_read::diag::Clock { time: *time });
+            let fresh = c.clone();
+            state.ai_live.diag_written(&t, Section::Clock, |d| *d = c, || Some(fresh), std::time::Instant::now(), crate::ai_live::wall_ms());
+        }
+        Err(_) if sent => {
+            state.ai_live.diag_unverified(&t, Section::Clock);
+        }
+        Err(_) => {}
     }
 }
 
@@ -210,18 +252,28 @@ pub async fn bms_clock(state: State<'_, AppState>, address: u8) -> Result<BmsTim
 #[tauri::command]
 pub async fn set_bms_clock(state: State<'_, AppState>, address: u8, installation: Option<String>, time: BmsTime) -> Result<Written<BmsTime>, String> {
     let PackAction { guard: _guard, link, bus } = PackAction::write(&state, installation.as_deref(), address, "clock")?;
+    let t = state.ai_live.ticket(link.gen, None, address);
     if crate::power::way(Action::SetClock, bus)? == crate::power::Way::Power {
-        return match crate::power::run(&state, &link, address, crate::power::Act::SetClock(time))? {
-            crate::power::Done::Clock(value) => Ok(Written { value, unchecked: false }),
+        let r = crate::power::run(&state, &link, address, crate::power::Act::SetClock(time)).and_then(|d| match d {
+            crate::power::Done::Clock(value) => Ok(value),
             _ => Err("no result".into()),
-        };
+        });
+        // a refusal before the port session sent nothing; anything later may have set the clock
+        let sent = r.as_ref().is_err_and(|e| !crate::ai_live::unverified(e, &["not-ready", "no-board", "write-locked", "power-unsupported", "board-changed", "unchecked"]));
+        clock_written(&state, t, &r, sent);
+        return r.map(|value| Written { value, unchecked: false });
     }
     let checked = check_target(&state, &link, address)?;
-    let value = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        c.set_clock(address, time)?;
+    let mut sent = false;
+    let r = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
+        let set = c.set_clock(address, time);
+        // an RTN refused it; silence or a broken answer leaves it open
+        sent = !matches!(set, Err(openbms_transport::Error::Proto(openbms_proto::Error::Rtn(_))) | Err(openbms_transport::Error::Refused(_)));
+        set?;
         c.clock(address)
-    })?;
-    Ok(Written { value, unchecked: checked.unchecked })
+    });
+    clock_written(&state, t, &r, sent);
+    Ok(Written { value: r?, unchecked: checked.unchecked })
 }
 
 /// A write the BMS answered with RTN 06/04, as JSON for the UI (`refusal` in calibration.ts):
@@ -515,6 +567,8 @@ pub async fn write_parameters(state: State<'_, AppState>, address: u8, installat
     // fresh read, write and read-back belong together: no restart or other control of this pack in between
     // the path by the bus of this very link, so a reconnect meanwhile cannot send ASCII over the CAN socket
     let PackAction { guard: _guard, link, bus } = PackAction::write(&state, installation.as_deref(), address, "params")?;
+    // the live cache's ticket before the write: the groups it read back belong to the board then
+    let t = state.ai_live.ticket(link.gen, None, address);
     let r = match ParamPath::of(Some(bus)) {
         ParamPath::Ascii => (|| {
             // the right bank before anything else, also before the fresh 0x47 and its snapshot
@@ -527,7 +581,14 @@ pub async fn write_parameters(state: State<'_, AppState>, address: u8, installat
         ParamPath::Uart1(bus) => crate::uart1_id::write(&state, &link, bus, address, serial.as_deref(), base, edited, restore, hard_stop.unwrap_or(false)),
     };
     // a write to the master: the release bits the profile shows follow it (on both paths)
-    crate::profile::after_master_write(&state, &link, address, r.as_ref().ok().map(|w| &w.value));
+    crate::profile::after_master_write(&state, &link, address, r.as_ref().ok().map(|w| &w.value), t);
+    // the groups the write leaves, as far as its result shows them; else open
+    if let Some(t) = t {
+        match crate::profile::groups_after(r.as_ref().ok().map(|w| &w.value)) {
+            Some((g0, g7)) => state.ai_live.groups(&t, g0, Some(g7), crate::ai_live::ObsSource::ReadBack),
+            None => state.ai_live.groups_unverified(&t),
+        };
+    }
     r
 }
 

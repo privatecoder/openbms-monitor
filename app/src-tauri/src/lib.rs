@@ -595,6 +595,7 @@ async fn connect(state: State<'_, AppState>, endpoint: EndpointArg, installation
     if can {
         if let Some(t) = state.ai_live.ticket(gen, None, 0) {
             state.ai_live.identity(&t, ai_live::master_seen(&found.master), ai_live::ObsSource::MasterProfile, std::time::Instant::now(), ai_live::wall_ms());
+            profile::master_live(&state.ai_live, &t, &found);
         }
     }
     notifications::begin(&state, gen, installation.as_deref());
@@ -868,10 +869,17 @@ fn read_parameters(state: &AppState, address: u8) -> Result<uart1_id::ParamRead,
     let _guard = control::reserve_pack_wait(state, address, "read")?;
     let link = link_now(state);
     let bus = bms_memory::bus_of(state, &link)?;
-    match bms_memory::on_bus(openbms_proto::access::Action::ReadParameters, bus)? {
+    let channel = bms_memory::on_bus(openbms_proto::access::Action::ReadParameters, bus)?;
+    // the live cache's ticket before the read: its Group0/Group7 belong to the board at the address then
+    let t = state.ai_live.ticket(link.gen, None, address);
+    let r = match channel {
         openbms_proto::access::Channel::Uart1 => uart1_id::read(state, &link, bus, address),
         _ => read_parameters_ascii(state, &link, address),
+    };
+    if let (Some(t), Ok(p)) = (t, &r) {
+        state.ai_live.groups(&t, p.parameters.function_switches[0], Some(p.parameters.function_switches[7]), ai_live::ObsSource::Read);
     }
+    r
 }
 
 fn read_parameters_ascii(state: &AppState, before: &Link, address: u8) -> Result<uart1_id::ParamRead, String> {
@@ -1050,6 +1058,10 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 // the hard stop as the pack's own behaviour shows it (waiting for recharge, charge MOSFET off)
                 if let Ok(st) = status.as_ref() {
                     profile::observe_hard_stop(&state, &Link { gen, installation: link_now(&state).installation }, address, st);
+                    // the live cache keeps the sighting of this link apart (never a decision of its own)
+                    if profile::hard_stop_observation(st) {
+                        state.ai_live.hard_stop_seen(gen, poll, address, ai_live::wall_ms());
+                    }
                 }
                 let read_at = telemetry.is_ok().then_some(read_at);
                 let update = PackUpdate { address, telemetry: telemetry.ok(), status: status.ok(), error, read_at, sent_at: None };

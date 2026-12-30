@@ -10,8 +10,9 @@
 
 use openbms_proto::{Status, SystemValues, Telemetry};
 use openbms_read::catalog::ExtSeen;
-pub use openbms_read::live::{ObsSource, Slot, Ticket};
-use openbms_read::live::{Bank, BoardRev, Generation, Obs, PackMeta};
+pub use openbms_read::diag::{Diag, DiagObs, Section};
+pub use openbms_read::live::{FailKind, Gates, MarkerFacts, MasterProfile, ObsSource, Slot, Ticket};
+use openbms_read::live::{Bank, BoardRev, Generation, Groups, Obs, PackMeta};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -115,13 +116,17 @@ impl Cache {
             bank: Bank::Unconfirmed,
             roster: addresses.to_vec(),
             system: kept.system,
+            // the master's facts stay while address 0 stays in the set
+            master: if addresses.contains(&0) { kept.master } else { Default::default() },
             // what was observed about an address that stays in the set stays; an address that leaves keeps only its
             // board revision, moved on (a ticket taken before can never be accepted again) and unbound
             meta: kept
                 .meta
                 .into_iter()
-                .map(|(a, m)| {
+                .map(|(a, mut m)| {
                     if addresses.contains(&a) {
+                        // the roster's coverage changed: the access decisions were made under the old one
+                        mark_stale(&mut m, Section::Access, openbms_read::diag::stale::INPUTS_CHANGED);
                         (a, m)
                     } else {
                         (a, PackMeta { board: BoardRev { rev: m.board.rev + 1, bound: None, changed: true, token: m.board.token }, ..Default::default() })
@@ -197,9 +202,191 @@ impl Cache {
     pub fn identity(&self, t: &Ticket, seen: ExtSeen, source: ObsSource, at: Instant, at_ms: i64) -> bool {
         self.observe(t, |m| {
             if newer(m.firmware.ext.as_ref(), t) {
+                let before = m.firmware.ext.as_ref().and_then(|o| o.value.ok());
+                let now = proven(&seen);
+                match before {
+                    Some(b) if b == seen => {}
+                    // another build tuple, other capabilities or another state: everything read under the old one goes
+                    Some(_) => {
+                        m.diag.retain(|s, _| !s.build_keyed());
+                        m.groups = None;
+                    }
+                    // the first identity on this board: only what was read under another build goes
+                    None => {
+                        m.diag.retain(|s, d| !s.build_keyed() || d.build.is_none_or(|b| Some(b) == now));
+                        if m.groups.as_ref().and_then(|g| g.value.as_ref().ok()).is_some_and(|g| g.build.is_some_and(|b| Some(b) != now)) {
+                            m.groups = None;
+                        }
+                    }
+                }
                 m.firmware.ext = Some(Obs::new(seen, *t, source, at, at_ms));
             }
         })
+    }
+
+    /// A diagnostic section's observation `d` (D1/D2): applied only while its ticket is accepted and newer than the one
+    /// in the slot. A lighter snapshot keeps the detail of an earlier session of the same board, and the section turns
+    /// stale when the new snapshot's evaluated mode contradicts that detail's setting.
+    pub fn diag(&self, section: Section, mut d: DiagObs) -> bool {
+        let t = d.obs.ticket;
+        self.observe(&t, |m| {
+            let old = m.diag.get(&section);
+            if old.is_some_and(|o| o.obs.ticket.seq >= t.seq) {
+                return;
+            }
+            // a read that names no build of its own was made under the identity known then
+            if d.build.is_none() && d.obs.value.is_ok() {
+                d.build = m.firmware.ext.as_ref().and_then(|o| o.value.as_ref().ok()).and_then(proven);
+            }
+            if let (Ok(Diag::SocSnapshot(new)), Some(Ok(Diag::SocSnapshot(prev)))) = (&mut d.obs.value, old.map(|o| &o.obs.value)) {
+                if new.detail.is_none() {
+                    new.detail = prev.detail.clone();
+                    if new.detail.as_ref().and_then(|x| x.policy.as_ref()).is_some_and(|p| openbms_read::diag::contradicts(&new.snapshot, p)) {
+                        d.stale = Some(openbms_read::diag::stale::NEWER_SNAPSHOT);
+                    }
+                }
+            }
+            m.diag.insert(section, d);
+        })
+    }
+
+    /// A command's result for its section under `t` (taken before its session): a value through `ok` (dropping serials and
+    /// raw records), a failure by its fixed refusal word (`fail_of`); an error that read nothing (a link error, the
+    /// reservation) changes nothing.
+    pub fn capture<T>(&self, t: Option<Ticket>, section: Section, r: &Result<T, String>, ok: impl FnOnce(&T) -> (Diag, Option<openbms_proto::ExtInfo>)) {
+        let Some(t) = t else { return };
+        match r {
+            Ok(v) => {
+                let (d, build) = ok(v);
+                self.diag(section, obs(t, Ok(d), build, None, ObsSource::Read));
+            }
+            Err(e) => {
+                if let Some((k, reason)) = fail_of(e) {
+                    self.diag(section, obs(t, Err(k), None, reason, ObsSource::Read));
+                }
+            }
+        }
+    }
+
+    /// The source withdrew the section's value on link `link` (the feed's master step gone in the same boot).
+    pub fn withdraw(&self, link: u64, address: u8, section: Section) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link {
+                if let Some(m) = g.meta.get_mut(&address) {
+                    m.diag.remove(&section);
+                }
+            }
+        }
+    }
+
+    /// The bus of the connection cannot carry the section's read (`reason`), decided before anything was sent.
+    pub fn unsupported(&self, t: Option<Ticket>, section: Section, reason: &'static str) {
+        if let Some(t) = t {
+            self.diag(section, obs(t, Err(FailKind::Unsupported), None, Some(reason), ObsSource::Read));
+        }
+    }
+
+    /// A write under `t` may have applied but was not verified: the section's value stays, marked stale.
+    pub fn diag_unverified(&self, t: &Ticket, section: Section) -> bool {
+        self.observe(t, |m| {
+            if m.diag.get(&section).is_some_and(|o| o.obs.ticket.seq < t.seq) {
+                mark_stale(m, section, openbms_read::diag::stale::WRITE_UNVERIFIED);
+            }
+        })
+    }
+
+    /// A write's verified read-back under `t`: `update` changes the reread fields of the section's value; a section never
+    /// read (or failed) gets `fresh`, under the identity known now.
+    pub fn diag_written(&self, t: &Ticket, section: Section, update: impl FnOnce(&mut Diag), fresh: impl FnOnce() -> Option<Diag>, at: Instant, at_ms: i64) -> bool {
+        self.observe(t, |m| {
+            if m.diag.get(&section).is_some_and(|o| o.obs.ticket.seq >= t.seq) {
+                return;
+            }
+            match m.diag.get_mut(&section) {
+                Some(d) if d.obs.value.is_ok() => {
+                    if let Ok(v) = d.obs.value.as_mut() {
+                        update(v);
+                    }
+                    (d.obs.ticket, d.obs.at, d.obs.at_ms, d.obs.source, d.stale) = (*t, at, at_ms, ObsSource::ReadBack, None);
+                }
+                _ => {
+                    if let Some(v) = fresh() {
+                        let build = m.firmware.ext.as_ref().and_then(|o| o.value.as_ref().ok()).and_then(proven);
+                        m.diag.insert(section, DiagObs { obs: Obs::new(v, *t, ObsSource::ReadBack, at, at_ms), build, reason: None, stale: None });
+                    }
+                }
+            }
+        })
+    }
+
+    /// Group0/Group7 of a parameter read or a write's read-back under `t`. The access decisions of the address were made
+    /// under the groups before.
+    /// The build is the identity the cache has for the address then: an identity of another build later drops them.
+    pub fn groups(&self, t: &Ticket, group0: u8, group7: Option<u8>, source: ObsSource) -> bool {
+        let (at, at_ms) = (Instant::now(), wall_ms());
+        self.observe(t, |m| {
+            if newer(m.groups.as_ref(), t) {
+                let build = m.firmware.ext.as_ref().and_then(|o| o.value.as_ref().ok()).and_then(proven);
+                let changed = m.groups.as_ref().and_then(|g| g.value.as_ref().ok()).is_none_or(|g| g.group0 != group0 || g.group7 != group7);
+                m.groups = Some(Obs::new(Groups { group0, group7, build, stale: false }, *t, source, at, at_ms));
+                if changed {
+                    mark_stale(m, Section::Access, openbms_read::diag::stale::INPUTS_CHANGED);
+                }
+            }
+        })
+    }
+
+    /// A group write under `t` whose outcome is open: the groups read before may be old.
+    pub fn groups_unverified(&self, t: &Ticket) -> bool {
+        self.observe(t, |m| {
+            if let Some(Ok(g)) = m.groups.as_mut().map(|o| o.value.as_mut()) {
+                g.stale = true;
+            }
+            mark_stale(m, Section::Access, openbms_read::diag::stale::GROUP0_WRITE);
+            mark_stale(m, Section::FullDetection, openbms_read::diag::stale::GROUP0_WRITE);
+        })
+    }
+
+    /// The poll thread saw the hard-stop behaviour in a fresh status of `address` (its polling set `poll`).
+    pub fn hard_stop_seen(&self, link: u64, poll: u64, address: u8, at_ms: i64) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link && g.poll == poll && g.roster.contains(&address) {
+                g.meta.entry(address).or_default().hard_stop_seen = Some(at_ms);
+            }
+        }
+    }
+
+    /// The master's profile (address 0 only) under `t`. Its gates are an input of every access decision.
+    pub fn master_profile(&self, t: &Ticket, p: MasterProfile, source: ObsSource, at: Instant, at_ms: i64) -> bool {
+        self.master_fact(t, |g| {
+            if newer(g.master.profile.as_ref(), t) {
+                g.master.profile = Some(Obs::new(p, *t, source, at, at_ms));
+            }
+        })
+    }
+
+    /// The master's marker (a 64/02 at address 0 only) under `t`.
+    pub fn master_marker(&self, t: &Ticket, f: MarkerFacts, source: ObsSource, at: Instant, at_ms: i64) -> bool {
+        self.master_fact(t, |g| {
+            if newer(g.master.marker.as_ref(), t) {
+                g.master.marker = Some(Obs::new(f, *t, source, at, at_ms));
+            }
+        })
+    }
+
+    fn master_fact(&self, t: &Ticket, f: impl FnOnce(&mut Generation)) -> bool {
+        let Ok(mut g) = self.gen.write() else { return false };
+        if t.address != 0 || !g.accepts(t) {
+            return false;
+        }
+        let before = g.master.clone();
+        f(&mut g);
+        if g.master != before {
+            for m in g.meta.values_mut() {
+                mark_stale(m, Section::Access, openbms_read::diag::stale::INPUTS_CHANGED);
+            }
+        }
+        true
     }
 
     /// The board at `address` changed on link `link` (another, blank or unreadable String 2 after a real one, or a
@@ -216,12 +403,18 @@ impl Cache {
         let first = first && m.board.rev == 0;
         m.board = BoardRev { rev: m.board.rev + 1, bound: None, changed: !first, token };
         if first {
+            // the 0x51 numbers stay, unbound; everything read under the identity goes
             m.firmware.ext = None;
+            m.diag.clear();
+            m.groups = None;
         } else {
-            m.firmware = Default::default();
-            if address == 0 {
-                g.system = Default::default();
-            }
+            m.clear_board();
+        }
+        if address == 0 && !first {
+            g.system = Default::default();
+        }
+        if address == 0 {
+            g.master = Default::default();
         }
     }
 
@@ -461,6 +654,64 @@ pub fn wall_ms() -> i64 {
 /// An observation under `t` is newer than the one in its slot (a late read-back with an older seq is dropped).
 fn newer<T>(old: Option<&Obs<T>>, t: &Ticket) -> bool {
     old.is_none_or(|o| o.ticket.seq < t.seq)
+}
+
+/// A section with a value turns stale (`why`); one without a value stays as it is.
+fn mark_stale(m: &mut PackMeta, section: Section, why: &'static str) {
+    if let Some(d) = m.diag.get_mut(&section).filter(|d| d.obs.value.is_ok()) {
+        d.stale = Some(why);
+    }
+}
+
+/// The fixed refusal word of a command's error (`{"kind":"uart1","error":<word>}`, built where the command decides),
+/// as the section's failure: the capability absent (or no supported identity) is `unsupported`, silence `silent`, an
+/// RTN `refused`, an undecodable answer `malformed`. Any other error read nothing: None. No text of it is kept.
+pub fn fail_of(err: &str) -> Option<(FailKind, Option<&'static str>)> {
+    let word = refusal_word(err)?;
+    let unsupported = Some((FailKind::Unsupported, Some(openbms_read::diag::reason::CAPABILITY)));
+    match word.as_str() {
+        "fd-no-cap" | "ccl-no-cap" | "fd-id-refused" | "fd-id-unknown" | "no-cap" => unsupported,
+        "fd-silent" | "fd-no-answer" | "ccl-silent" | "ccl-no-answer" | "no-answer" => Some((FailKind::Silent, None)),
+        "fd-read-refused" | "ccl-read-refused" | "refused" => Some((FailKind::Refused, None)),
+        "fd-malformed" | "ccl-malformed" | "malformed" => Some((FailKind::Malformed, None)),
+        _ => None,
+    }
+}
+
+/// A transport error of a read as the section's failure, typed before it becomes a text: silence (timeout, cut off),
+/// a refusal (RTN), an undecodable answer. A link error or a refused bus read nothing: None.
+pub fn fail_kind(e: &openbms_transport::Error) -> Option<FailKind> {
+    use openbms_transport::Error as E;
+    match e {
+        E::Timeout(_) | E::Incomplete => Some(FailKind::Silent),
+        E::Proto(openbms_proto::Error::Rtn(_)) => Some(FailKind::Refused),
+        E::Proto(_) => Some(FailKind::Malformed),
+        _ => None,
+    }
+}
+
+/// Whether a write's error is one of `words`: those where the set may have applied and nothing verified it.
+pub fn unverified(err: &str, words: &[&str]) -> bool {
+    refusal_word(err).is_some_and(|w| words.contains(&w.as_str()))
+}
+
+fn refusal_word(err: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(err).ok()?;
+    (v["kind"] == "uart1").then(|| v["error"].as_str().map(str::to_string)).flatten()
+}
+
+/// The identity of a proven build, which a section read under it names.
+pub fn proven(seen: &ExtSeen) -> Option<openbms_proto::ExtInfo> {
+    match seen {
+        ExtSeen::Proven(i) => Some(*i),
+        _ => None,
+    }
+}
+
+/// A section's observation from a producer: its ticket (taken before the exchange), the value or its failure, the build
+/// it was read under and why it is unsupported.
+pub fn obs(t: Ticket, value: Result<Diag, FailKind>, build: Option<openbms_proto::ExtInfo>, reason: Option<&'static str>, source: ObsSource) -> DiagObs {
+    DiagObs { obs: Obs { value, ticket: t, at: Instant::now(), at_ms: wall_ms(), source, stored_seq: None }, build, reason, stale: None }
 }
 
 /// The words a bus gives the source.
@@ -747,9 +998,9 @@ fn serve_pipe(file: std::fs::File, cache: &Arc<Cache>, data: &std::path::Path, r
     let (tx, rx) = std::sync::mpsc::channel::<Instant>();
     let stop = abort.clone();
     let worker = std::thread::spawn(move || {
-        pipe_exchange(file, read_until, &stop, |write_until| {
+        pipe_exchange(file, read_until, &stop, |write_until, line| {
             let _ = tx.send(write_until);
-            if rate_full(&recent) { "{\"error\":\"busy\"}".to_string() } else { response(&cache, &data) }
+            answer_line(&cache, &data, &recent, line)
         });
     });
     // The channel closes when the worker exits. The worker supplies the absolute end of
@@ -762,7 +1013,7 @@ fn serve_pipe(file: std::fs::File, cache: &Arc<Cache>, data: &std::path::Path, r
 
 /// The worker checks the same absolute phase ends even when the supervisor has not run.
 #[cfg(any(windows, test))]
-fn pipe_exchange(mut f: impl std::io::Read + std::io::Write, read_until: Instant, abort: &std::sync::atomic::AtomicBool, body: impl FnOnce(Instant) -> String) {
+fn pipe_exchange(mut f: impl std::io::Read + std::io::Write, read_until: Instant, abort: &std::sync::atomic::AtomicBool, body: impl FnOnce(Instant, &[u8]) -> Option<String>) {
     let open = |end: Instant| !abort.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < end;
     let mut buf = vec![];
     let mut chunk = [0u8; 64];
@@ -775,11 +1026,9 @@ fn pipe_exchange(mut f: impl std::io::Read + std::io::Write, read_until: Instant
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
-    if !open(read_until) || buf.strip_suffix(b"\n") != Some(openbms_read::live::REQUEST.as_bytes()) {
-        return;
-    }
+    let Some(line) = buf.strip_suffix(b"\n").filter(|_| open(read_until)) else { return };
     let write_until = Instant::now() + std::time::Duration::from_secs(2);
-    let response = body(write_until);
+    let Some(response) = body(write_until, line) else { return };
     let mut rest = response.as_bytes();
     while !rest.is_empty() && open(write_until) {
         match f.write(rest) {
@@ -870,11 +1119,7 @@ fn handle(mut conn: std::os::unix::net::UnixStream, cache: &Cache, data: &std::p
             break;
         }
     }
-    if buf.strip_suffix(b"\n").unwrap_or(&buf) != openbms_read::live::REQUEST.as_bytes() {
-        return Ok(());
-    }
-    let limited = rate_full(recent);
-    let body = if limited { "{\"error\":\"busy\"}".to_string() } else { response(cache, data) };
+    let Some(body) = answer_line(cache, data, recent, buf.strip_suffix(b"\n").unwrap_or(&buf)) else { return Ok(()) };
     let write_until = Instant::now() + Duration::from_secs(2);
     let mut rest = body.as_bytes();
     while !rest.is_empty() {
@@ -892,10 +1137,21 @@ fn handle(mut conn: std::os::unix::net::UnixStream, cache: &Cache, data: &std::p
     Ok(())
 }
 
-/// The response for the policy now: an error word when access is off, else the snapshot.
-pub fn response(cache: &Cache, data: &std::path::Path) -> String {
+/// The answer to one request line (None: no answer, the connection closes): the legacy line of protocol 1 gets the
+/// version alone, so its client says `restart_required`; a valid request of protocol 2 its answer, or `busy` above the
+/// rate; anything else nothing.
+fn answer_line(cache: &Cache, data: &std::path::Path, recent: &Mutex<std::collections::VecDeque<Instant>>, line: &[u8]) -> Option<String> {
+    match openbms_read::live::Request::classify(line) {
+        openbms_read::live::Line::Legacy => Some(openbms_read::live::legacy_answer()),
+        openbms_read::live::Line::Request(r) => Some(if rate_full(recent) { "{\"error\":\"busy\"}".to_string() } else { response(cache, data, r) }),
+        openbms_read::live::Line::Invalid => None,
+    }
+}
+
+/// The response for the policy now: an error word when access is off, else the snapshot or the section asked for.
+pub fn response(cache: &Cache, data: &std::path::Path, req: openbms_read::live::Request) -> String {
     let root = openbms_read::db::DataRoot::at(data);
-    respond(cache, || {
+    respond(cache, req, || {
         let p = openbms_read::policy::load(root.as_ref());
         if p.is_ok() {
             cache.sync_labels(data);
@@ -904,18 +1160,25 @@ pub fn response(cache: &Cache, data: &std::path::Path) -> String {
     })
 }
 
-/// `response` with the policy reads given: once before the copy, once before sending.
-fn respond(cache: &Cache, mut policy: impl FnMut() -> openbms_read::error::Res<openbms_read::policy::Policy>) -> String {
+/// `response` with the policy reads given: once before the copy, once before sending. The scope applies before anything
+/// of an address or section is looked up (`live::section`).
+fn respond(cache: &Cache, req: openbms_read::live::Request, mut policy: impl FnMut() -> openbms_read::error::Res<openbms_read::policy::Policy>) -> String {
+    use openbms_read::live::Request;
     let off = || "{\"error\":\"not_enabled\"}".to_string();
     let Ok(p) = policy() else { return off() };
     let g = cache.copy();
-    let body = openbms_read::live::snapshot(&g, &p, Instant::now()).to_string();
-    // the policy read again before sending: switched off or narrowed meanwhile, the snapshot is built again under it
+    let build = |p: &openbms_read::policy::Policy| match req {
+        Request::Snapshot => openbms_read::live::snapshot(&g, p, Instant::now()).to_string(),
+        Request::Pack { address, section } => openbms_read::live::section(&g, p, Instant::now(), address, section).to_string(),
+    };
+    let body = build(&p);
+    // the policy read again before sending: switched off or narrowed meanwhile, the answer is built again under it
     let body = match policy() {
         Err(_) => return off(),
         Ok(q) if q.scope.covers(&p.scope) => body,
-        Ok(q) => openbms_read::live::snapshot(&g, &q, Instant::now()).to_string(),
+        Ok(q) => build(&q),
     };
+
     if body.len() > openbms_read::live::MAX_RESPONSE { "{\"error\":\"too_large\"}".to_string() } else { body }
 }
 
@@ -982,7 +1245,7 @@ mod tests {
         impl std::io::Read for SlowRequest {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 std::thread::sleep(Duration::from_millis(10));
-                let line = format!("{}\n", openbms_read::live::REQUEST);
+                let line = format!("{}\n", openbms_read::live::Request::Snapshot.line());
                 buf[..line.len()].copy_from_slice(line.as_bytes());
                 Ok(line.len())
             }
@@ -991,7 +1254,7 @@ mod tests {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> { panic!("late write") }
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
-        pipe_exchange(SlowRequest, Instant::now() + Duration::from_millis(3), &Default::default(), |_| panic!("late response"));
+        pipe_exchange(SlowRequest, Instant::now() + Duration::from_millis(3), &Default::default(), |_, _| panic!("late response"));
     }
 
     #[test]
@@ -1380,7 +1643,7 @@ mod tests {
         openbms_read::live::narrow(&mut v, &only_a);
         assert!(addresses(&v).is_empty());
         let mut reads = vec![only_a.clone(), all.clone()];
-        let body: serde_json::Value = serde_json::from_str(&respond(&c, || Ok(reads.pop().unwrap()))).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&respond(&c, openbms_read::live::Request::Snapshot, || Ok(reads.pop().unwrap()))).unwrap();
         assert!(addresses(&body).is_empty(), "narrowed between copy and send");
         c.bound(1, 1, 7);
         assert_eq!(addresses(&openbms_read::live::snapshot(&c.copy(), &only_a, Instant::now())), vec![1]);
@@ -1406,12 +1669,12 @@ mod tests {
         let all = Policy { enabled: true, ..Policy::default() };
         let only_b = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["b".to_string()].into() }, ..Policy::default() };
         let mut reads = vec![only_b, all].into_iter().rev().collect::<Vec<_>>();
-        let body = respond(&c, || Ok(reads.pop().unwrap()));
+        let body = respond(&c, openbms_read::live::Request::Snapshot, || Ok(reads.pop().unwrap()));
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["live"], "out_of_scope");
         let mut reads = vec![Policy { enabled: true, ..Policy::default() }];
         let mut first = true;
-        let off = respond(&c, || if std::mem::take(&mut first) { Ok(reads.pop().unwrap()) } else { Err(openbms_read::error::Fail::new(openbms_read::error::Code::NotEnabled, 0)) });
+        let off = respond(&c, openbms_read::live::Request::Snapshot, || if std::mem::take(&mut first) { Ok(reads.pop().unwrap()) } else { Err(openbms_read::error::Fail::new(openbms_read::error::Code::NotEnabled, 0)) });
         assert_eq!(off, "{\"error\":\"not_enabled\"}", "switched off meanwhile");
     }
 
@@ -1422,14 +1685,14 @@ mod tests {
         c.roster(1, &[1, 2]);
         c.pack(1, None, "rs485", 1, Some(&telemetry(5.0)), None, None, Instant::now());
         let off = dir("off", &Policy::default());
-        assert_eq!(response(&c, &off), "{\"error\":\"not_enabled\"}");
+        assert_eq!(response(&c, &off, openbms_read::live::Request::Snapshot), "{\"error\":\"not_enabled\"}");
         let on = dir("on", &Policy { enabled: true, ..Policy::default() });
-        let v: serde_json::Value = serde_json::from_str(&response(&c, &on)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&response(&c, &on, openbms_read::live::Request::Snapshot)).unwrap();
         assert_eq!(v["installation_label"], "Installation 1");
         assert_eq!(v["packs"][1]["state"], "waiting");
         assert_eq!(v["packs"][0]["alarm_coverage"], "unknown", "the status read failed");
         let only_b = dir("only-b", &Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["b".to_string()].into() }, ..Policy::default() });
-        let v: serde_json::Value = serde_json::from_str(&response(&c, &only_b)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&response(&c, &only_b, openbms_read::live::Request::Snapshot)).unwrap();
         assert_eq!(v["live"], "out_of_scope");
         assert!(v.get("packs").is_none());
     }
@@ -1463,6 +1726,183 @@ mod tests {
         let only_a = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
         let narrowed = openbms_read::mcp::tools::live::live_state(&ctx(only_a), &serde_json::json!({})).unwrap();
         assert_eq!(addresses(&narrowed.value), vec![1]);
+        stop(r);
+    }
+
+    const LIGHT_157: [u8; 21] = [0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x05, 0x07, 0xB0, 0xB2, 0x89, 0x16, 0x22, 0xF8, 0xDB, 0x39, 0x3A, 0x00, 0x2F];
+
+    fn all() -> Policy {
+        Policy { enabled: true, ..Policy::default() }
+    }
+
+    fn master_profile(kind: &'static str) -> MasterProfile {
+        MasterProfile { kind, info: Some(openbms_proto::ExtInfo::parse(&FULL_168).unwrap()), gates: Some(Gates { write: Some(true), start: Some(false), power: None }), gates_stale: false }
+    }
+
+    /// The master's step at address 0 stands on its own (no system values needed); a slave's read is no master fact; a
+    /// master's board change drops it with the profile and the marker; the default 1 is never put in.
+    #[test]
+    fn the_masters_facts_live_at_address_0_only() {
+        let c = Cache::default();
+        let poll = linked(&c, &[0, 1]);
+        let snap = || openbms_read::live::snapshot(&c.copy(), &all(), Instant::now());
+        assert!(snap()["master"].is_null());
+        let t = c.ticket(1, None, 0).unwrap();
+        c.diag(Section::CclStep, obs(t, Ok(Diag::CclStep(openbms_proto::CclStep { down: 4, up: 1, min: 1, max: 20 })), None, None, ObsSource::Read));
+        assert_eq!(snap()["master"]["ccl"], serde_json::json!({ "status": "ok", "down_a": 4, "age_s": 0 }), "without any system sample");
+        assert!(c.copy().system.attempted.is_none());
+        // a marker read at a slave address is not the master's
+        let slave = c.ticket(1, None, 1).unwrap();
+        assert!(!c.master_marker(&slave, MarkerFacts { marker: Some("on"), slaves: Some(0), polling: None }, ObsSource::MarkerRead, Instant::now(), 0));
+        // the profile, then a newer marker read: each with its own source and age
+        let early = c.ticket(1, None, 0).unwrap();
+        let late = c.ticket(1, None, 0).unwrap();
+        assert!(c.master_marker(&late, MarkerFacts { marker: Some("off"), slaves: Some(2), polling: None }, ObsSource::MarkerRead, Instant::now(), 0));
+        c.master_profile(&early, master_profile("patched"), ObsSource::MasterProfile, Instant::now(), 0);
+        assert!(c.master_marker(&early, MarkerFacts { marker: Some("on"), slaves: Some(0), polling: None }, ObsSource::MasterProfile, Instant::now(), 0), "accepted, but older");
+        let m = snap()["master"].clone();
+        assert_eq!((m["kind"].as_str(), m["release"].as_str(), m["marker"].as_str(), m["slaves"].as_u64(), m["marker_source"].as_str()), (Some("patched"), Some("EMU1101-EXT Full 1.6.8"), Some("off"), Some(2), Some("marker_read")));
+        assert_eq!((m["gates"]["write"].as_bool(), m["gates"]["power"].is_null(), m["marker_retained"].as_bool()), (Some(true), true, Some(false)));
+        // a failed read of the step: its own status, no value; the master's board changes: everything of it goes
+        let t = c.ticket(1, None, 0).unwrap();
+        c.diag(Section::CclStep, obs(t, Err(FailKind::Silent), None, None, ObsSource::Read));
+        assert_eq!(snap()["master"]["ccl"], serde_json::json!({ "status": "read_failed", "down_a": null, "age_s": 0 }));
+        c.pack(1, Some(poll), "can", 0, Some(&telemetry(1.0)), None, None, Instant::now());
+        c.board_changed(1, 0, false, Some(9));
+        assert!(snap()["master"].is_null());
+        // the step at a slave address is no section
+        let v = openbms_read::live::section(&c.copy(), &all(), Instant::now(), 1, Section::CclStep);
+        assert_eq!((v["status"].as_str(), v["reason"].as_str()), (Some("unsupported"), Some("master_only")));
+    }
+
+    /// The hard stop by the build: fixed by the image flag without Group0; configurable only with a Group0 read under
+    /// the same build (inherited or explicit); a failed group write leaves it open; groups of another build go.
+    #[test]
+    fn the_hard_stop_follows_the_build_and_its_group0() {
+        let c = Cache::default();
+        let poll = linked(&c, &[1, 2]);
+        let fw = |a: u64| openbms_read::live::snapshot(&c.copy(), &all(), Instant::now())["firmware"].as_array().unwrap().iter().find(|e| e["address"] == a).cloned().unwrap();
+        let light = ExtSeen::Proven(openbms_proto::ExtInfo::parse(&LIGHT_157).unwrap());
+        let t = c.ticket(1, None, 2).unwrap();
+        c.identity(&t, light, ObsSource::PackProbe, Instant::now(), 0);
+        assert_eq!((fw(2)["hard_stop"]["fixed_by_build"].as_bool(), fw(2)["hard_stop"]["effective"].as_bool()), (Some(true), Some(false)));
+        let t = c.ticket(1, None, 1).unwrap();
+        c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0);
+        assert_eq!(fw(1)["hard_stop"]["effective"], "unknown", "configurable, no Group0 yet");
+        // Group0 with bit 7 (inherit): the build's default (Full 1.6.8: off)
+        let t = c.ticket(1, None, 1).unwrap();
+        c.groups(&t, 0x80, Some(0), ObsSource::Read);
+        let h = fw(1)["hard_stop"].clone();
+        assert_eq!((h["choice"]["inherited"].as_bool(), h["effective"].as_bool(), h["build_default"].as_bool()), (Some(true), Some(false), Some(false)));
+        // an explicit choice
+        let t = c.ticket(1, None, 1).unwrap();
+        c.groups(&t, 0x40, Some(0), ObsSource::ReadBack);
+        assert_eq!((fw(1)["hard_stop"]["choice"]["inherited"].as_bool(), fw(1)["hard_stop"]["effective"].as_bool()), (Some(false), Some(true)));
+        // a group write whose outcome is open
+        let t = c.ticket(1, None, 1).unwrap();
+        c.groups_unverified(&t);
+        assert_eq!(fw(1)["hard_stop"]["effective"], "unknown");
+        // read again, then another build: the groups go with it
+        let t = c.ticket(1, None, 1).unwrap();
+        c.groups(&t, 0x40, Some(0), ObsSource::Read);
+        let t = c.ticket(1, None, 1).unwrap();
+        c.identity(&t, ExtSeen::Proven(openbms_proto::ExtInfo::parse(&LIGHT_157).unwrap()), ObsSource::PackProbe, Instant::now(), 0);
+        assert!(c.copy().meta[&1].groups.is_none());
+        // the poll's own sighting, of this polling set only
+        c.hard_stop_seen(1, poll, 1, 42);
+        c.hard_stop_seen(1, poll + 1, 2, 43);
+        assert_eq!((fw(1)["hard_stop"]["observed_on_link_t_ms"].as_i64(), fw(2)["hard_stop"]["observed_on_link_t_ms"].is_null()), (Some(42), true));
+    }
+
+    fn access_obs(c: &Cache, address: u8) {
+        let facts = openbms_proto::access::Facts { patch: openbms_proto::access::Patch::Version([1, 6]), flags: Some(0xFE), caps: Some(0x7F), group0: None, group7: None, address, installation: true, marker: None, base: None, slaves: None };
+        let a = openbms_read::diag::Access { channel: Some("uart1"), decisions: openbms_proto::access::view(&facts), group0_known: false, group7_known: false, proof: "live" };
+        let t = c.ticket(1, None, address).unwrap();
+        c.diag(Section::Access, obs(t, Ok(Diag::Access(a)), None, None, ObsSource::Read));
+    }
+
+    /// The access decisions turn stale when one of their inputs changes: the address's groups, the master's marker or
+    /// gates, the roster; another proof (identity) ends them.
+    #[test]
+    fn the_access_section_turns_stale_with_its_inputs() {
+        let c = Cache::default();
+        linked(&c, &[0, 1]);
+        let status = |a: u8| openbms_read::live::section(&c.copy(), &all(), Instant::now(), a, Section::Access)["status"].as_str().map(String::from).unwrap();
+        access_obs(&c, 1);
+        assert_eq!(status(1), "ok");
+        let t = c.ticket(1, None, 1).unwrap();
+        c.groups(&t, 0x01, Some(0), ObsSource::Read);
+        assert_eq!(status(1), "stale");
+        access_obs(&c, 1);
+        let t = c.ticket(1, None, 0).unwrap();
+        c.master_marker(&t, MarkerFacts { marker: Some("on"), slaves: Some(0), polling: None }, ObsSource::MarkerRead, Instant::now(), 0);
+        assert_eq!(status(1), "stale", "the master's marker");
+        access_obs(&c, 1);
+        let t = c.ticket(1, None, 0).unwrap();
+        c.master_profile(&t, master_profile("patched"), ObsSource::MasterProfile, Instant::now(), 0);
+        assert_eq!(status(1), "stale", "the master's gates");
+        access_obs(&c, 1);
+        c.roster(1, &[0, 1, 2]);
+        assert_eq!(status(1), "stale", "the roster's coverage");
+        access_obs(&c, 1);
+        let t = c.ticket(1, None, 1).unwrap();
+        c.identity(&t, proven(), ObsSource::PackProbe, Instant::now(), 0);
+        let t = c.ticket(1, None, 1).unwrap();
+        c.identity(&t, ExtSeen::Negative(None), ObsSource::PackProbe, Instant::now(), 0);
+        assert_eq!(status(1), "not_read", "another proof");
+    }
+
+    /// The section answer, narrowed between copy and send: a restricted policy then answers like a section never read.
+    #[test]
+    fn a_section_answer_narrowed_between_copy_and_send() {
+        let c = Cache::default();
+        linked(&c, &[1]);
+        let (_, rev) = c.packs_of(1).unwrap();
+        c.set_bank(1, rev, Bank::Confirmed);
+        let t = c.ticket(1, None, 9).unwrap();
+        c.diag(Section::Clock, obs(t, Ok(Diag::Clock(openbms_read::diag::Clock { time: openbms_proto::BmsTime { year: 2030, month: 1, day: 1, hour: 1, minute: 1, second: 1 } })), None, None, ObsSource::Read));
+        let only_a = Policy { enabled: true, scope: openbms_read::policy::Scope::Only { installations: ["a".into()].into() }, ..Policy::default() };
+        let req = openbms_read::live::Request::Pack { address: 9, section: Section::Clock };
+        let full: serde_json::Value = serde_json::from_str(&respond(&c, req, || Ok(all()))).unwrap();
+        assert_eq!(full["status"], "ok");
+        let mut reads = vec![only_a, all()];
+        let body: serde_json::Value = serde_json::from_str(&respond(&c, req, || Ok(reads.pop().unwrap()))).unwrap();
+        assert_eq!((body["status"].as_str(), body.get("values").is_none()), (Some("not_read"), true));
+    }
+
+    /// Protocol 2 through the real socket handler: the legacy line gets the version alone, a section request its answer
+    /// (changing nothing: no exchange, no new token), a line outside the grammar no byte at all.
+    #[cfg(unix)]
+    #[test]
+    fn the_endpoint_speaks_protocol_2_and_answers_the_legacy_line_with_its_version() {
+        use std::io::{Read, Write};
+        let data = dir("proto2", &Policy { enabled: true, ..Policy::default() });
+        let ep = std::env::temp_dir().join(format!("oai-p2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ep);
+        let cache = Arc::new(Cache::default());
+        cache.begin(1, Some("a".into()), Some(1));
+        cache.roster(1, &[0, 1]);
+        let r = start(cache.clone(), data.clone(), Some(ep.clone())).unwrap();
+        let raw = |line: &str| {
+            let mut s = std::os::unix::net::UnixStream::connect(ep.join("live.sock")).unwrap();
+            s.write_all(line.as_bytes()).unwrap();
+            let mut out = vec![];
+            s.read_to_end(&mut out).unwrap();
+            out
+        };
+        let legacy: serde_json::Value = serde_json::from_slice(&raw(&format!("{}\n", openbms_read::live::LEGACY_REQUEST))).unwrap();
+        assert_eq!(legacy, serde_json::json!({ "app_version": openbms_read::live::APP_VERSION, "protocol": 2 }));
+        assert!(raw("{\"v\":2,\"get\":\"pack\",\"address\":1}\n").is_empty(), "outside the grammar: closed");
+        let before = cache.copy();
+        let d = || openbms_read::db::Deadline::after(Duration::from_secs(2));
+        for s in Section::ALL {
+            // within the endpoint's rate (4 a second)
+            std::thread::sleep(Duration::from_millis(260));
+            let v = openbms_read::live::fetch_request(Some(ep.clone()), &d(), openbms_read::live::Request::Pack { address: 1, section: s }).unwrap();
+            assert_eq!((v["address"].as_u64(), v["section"].as_str(), v["installation"].as_str()), (Some(1), Some(s.as_str()), Some("a")));
+        }
+        let after = cache.copy();
+        assert_eq!((before.token, before.seq, before.meta.len()), (after.token, after.seq, after.meta.len()), "a request takes no ticket and asks nothing");
         stop(r);
     }
 

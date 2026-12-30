@@ -19,6 +19,51 @@ fn can_protocols() -> Value {
     json!(cases)
 }
 
+/// `access.ts` `hardStopChoice` over every Group0 with the flag bytes of the builds (default on, off, and others).
+fn hard_stop_choices() -> Value {
+    let flags = [0x00u8, 0x01, 0x80, 0x81, 0xFE, 0xFF, 0x3A];
+    let cases: Vec<Value> = flags
+        .iter()
+        .flat_map(|f| (0u16..=255).map(move |g| (g as u8, *f)))
+        .map(|(g, f)| {
+            let c = openbms_proto::access::hard_stop_choice(g, f);
+            json!([g, f, c.enabled, c.inherited])
+        })
+        .collect();
+    json!(cases)
+}
+
+/// `remoteDiag.ts` `socView`: the boot choice, both classes, the capability bit and a full capacity of 0 or not; the
+/// input as the UI receives it (`SocStoreRead`), the output as stored SOC and delta in percentage points.
+fn soc_views() -> Value {
+    use openbms_proto::remote::SocRecord;
+    let rec = |remaining: f64, full: f64| SocRecord { remaining_ah: remaining, full_ah: full, charged_kwh: 1.0, discharged_kwh: 2.0, cycles: 3, soc_reference: 4.0, soc_decrease: 5.0 };
+    let mut cases = vec![];
+    for boot in ["primary", "backup", "fallback", "unknown"] {
+        for c0 in ["valid", "invalid", "erased", "unknown"] {
+            for c1 in ["valid", "invalid"] {
+                for records in [true, false] {
+                    for full in [0.0, 280.0] {
+                        let store = openbms_proto::SocStore {
+                            class: [c0, c1], compare: "unknown", crc_ok: [true, true], boot, live_p58_ah: 280.0, live_p59_ah: 140.0, live_charged_kwh: 0.0,
+                            live_discharged_kwh: 0.0, live_remaining_ah: 140.0, live_full_ah: 280.0, live_soc: 47.5, raw: [String::new(), String::new()],
+                            records: [(c0 == "valid").then(|| rec(126.0, full)), (c1 == "valid").then(|| rec(70.0, full))],
+                        };
+                        let s = crate::diag::SocStore { store, records, energy: false, checkpoint: false };
+                        let (record, stored, delta) = crate::diag::soc_view(&s);
+                        let records_json: Vec<Value> = s.store.records.iter().map(|r| r.as_ref().map_or(Value::Null, |r| json!({ "remaining_ah": r.remaining_ah, "full_ah": r.full_ah }))).collect();
+                        cases.push(json!({
+                            "read": { "store": { "boot": boot, "class": [c0, c1], "records": records_json, "live_soc": s.store.live_soc }, "records": records },
+                            "record": record.is_some(), "stored": stored, "delta": delta,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    json!(cases)
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let value = json!({
@@ -26,6 +71,9 @@ fn the_mcp_vectors_are_current() {
         "can_protocol": can_protocols(),
         // `api.ts` `packState` over every status byte (combined bits included)
         "pack_state": (0u16..=255).map(|b| json!([b, crate::live::operating_state(b)])).collect::<Vec<_>>(),
+        // `access.ts` `hardStopChoice`: [group0, flags, enabled, inherited]
+        "hard_stop_choice": hard_stop_choices(),
+        "soc_view": soc_views(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");

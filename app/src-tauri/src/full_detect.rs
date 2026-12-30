@@ -13,7 +13,9 @@
 //! reads it back. A refusal (RTN 04/05/08) is named; silence or any other answer leaves the outcome open and is never
 //! repeated. Nothing here runs on connect, reconnect, a pack change, a view load (a read only) or a role change.
 
+use crate::ai_live::{Diag, Section};
 use crate::bms_memory::{on_bus, uart1_error, uart1_refusal};
+use openbms_read::diag::reason;
 use crate::control::PackAction;
 use crate::uart1_id::{identity, Conn, Dev, Expected, Facts, Session};
 use crate::{with_link, AppState, Link};
@@ -99,11 +101,14 @@ pub struct PackIdentity {
     pub build_id: String,
     pub read_caps: u16,
     pub flags: u8,
+    /// the identity itself, for the live cache's section (`ai_live`): the build a value was read under
+    #[serde(skip)]
+    pub info: ExtInfo,
 }
 
 impl PackIdentity {
     fn of(i: &ExtInfo) -> Self {
-        Self { version: i.version(), build_id: i.build_id_hex(), read_caps: i.read_caps, flags: i.image_flags() }
+        Self { version: i.version(), build_id: i.build_id_hex(), read_caps: i.read_caps, flags: i.image_flags(), info: *i }
     }
 }
 
@@ -464,10 +469,14 @@ fn snapshot_command(state: &AppState, address: u8, detail: bool, gen: u64) -> Re
     crate::bms_io_allowed(state)?;
     let PackAction { guard: _guard, link, bus } = PackAction::read(state, address, "fd_snapshot")?;
     same_link(&link, gen)?;
-    let channel = on_bus(Action::ReadSocSnapshot, bus)?;
+    // the live cache's ticket before the session: a board changed meanwhile drops what it read
+    let t = state.ai_live.ticket(link.gen, None, address);
+    let channel = on_bus(Action::ReadSocSnapshot, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::SocSnapshot, reason::BUS))?;
     let s = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { snapshot_session(&mut Ascii { c }, address, detail) } else { snapshot_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, detail) })
-    })??;
+    })?;
+    state.ai_live.capture(t, Section::SocSnapshot, &s, snapshot_diag);
+    let s = s?;
     Ok(SnapshotRead { address, gen: link.gen, at_ms: s.at_ms, identity: s.identity, snapshot: s.snapshot, policy: s.policy, limits: s.limits, detail_at_ms: s.detail_at_ms })
 }
 
@@ -481,7 +490,8 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     crate::bms_io_allowed(state)?;
     let PackAction { guard: _guard, link, bus } = PackAction::read(state, address, "fd_read")?;
     same_link(&link, gen)?;
-    let channel = on_bus(Action::ReadFullDetect, bus)?;
+    let t = state.ai_live.ticket(link.gen, None, address);
+    let channel = on_bus(Action::ReadFullDetect, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::FullDetection, reason::BUS))?;
     let mut seen = crate::bank::String2Read::NoAnswer;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, address, link.gen, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen, &mut seen) })
@@ -492,7 +502,20 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     } else {
         crate::bank::board_read(state, link.gen, address, seen.as_read());
     }
+    state.ai_live.capture(t, Section::FullDetection, &read, read_diag);
     read
+}
+
+/// What the live cache keeps of a snapshot session: the snapshot, with its detail only where the session asked it.
+fn snapshot_diag(s: &SnapshotSession) -> (Diag, Option<ExtInfo>) {
+    let detail = s.detail_at_ms.map(|at_ms| openbms_read::diag::Detail { policy: s.policy, limits: s.limits, at_ms });
+    (Diag::SocSnapshot(openbms_read::diag::Snapshot { snapshot: s.snapshot, detail }), Some(s.identity.info))
+}
+
+/// What the live cache keeps of a read: the setting, limits, Group0 and violations; never the String 2.
+fn read_diag(r: &FdRead) -> (Diag, Option<ExtInfo>) {
+    let channel = if r.channel == Channel::Uart0 { "uart0" } else { "uart1" };
+    (Diag::FullDetection(openbms_read::diag::FullDetection { channel, policy: r.policy, limits: r.limits, group0: r.group0, violations: r.violations.clone() }), Some(r.identity.info))
 }
 
 /// „Speichern“: one explicit set of the pack's setting, read back separately. `expected`, `build_id` and `gen` are those
@@ -516,8 +539,33 @@ fn write_command(state: &AppState, installation: Option<&str>, address: u8, sett
         return Err(uart1_refusal("fd-stale"));
     }
     let channel = on_bus(Action::WriteFullDetect, bus)?;
-    let policy = run(state, &link, channel, address, &s, expected, build_id)?;
+    let t = state.ai_live.ticket(link.gen, None, address);
+    let r = run(state, &link, channel, address, &s, expected, build_id);
+    written(state, t, if channel == Channel::Uart0 { "uart0" } else { "uart1" }, &r);
+    let policy = r?;
     Ok(FdSaved { address, gen: link.gen, policy, serial: expected.to_string() })
+}
+
+/// The live cache after a write under `t`: a verified read-back updates the setting (its violations against the limits
+/// read before); a set that may have applied without a read-back leaves the section stale.
+fn written(state: &AppState, t: Option<crate::ai_live::Ticket>, channel: &'static str, r: &Result<Policy, String>) {
+    let Some(t) = t else { return };
+    let (now, now_ms) = (std::time::Instant::now(), crate::ai_live::wall_ms());
+    match r {
+        Ok(p) => {
+            let p = *p;
+            state.ai_live.diag_written(&t, Section::FullDetection, |d| {
+                if let Diag::FullDetection(f) = d {
+                    f.policy = p;
+                    f.violations = f.limits.map(|l| full_detect::check(&p.setting, &l)).unwrap_or_default();
+                }
+            }, || Some(Diag::FullDetection(openbms_read::diag::FullDetection { channel, policy: p, limits: None, group0: None, violations: vec![] })), now, now_ms);
+        }
+        Err(e) if crate::ai_live::unverified(e, &["fd-readback-failed", "fd-readback-differs", "fd-unknown"]) => {
+            state.ai_live.diag_unverified(&t, Section::FullDetection);
+        }
+        Err(_) => {}
+    }
 }
 
 #[cfg(test)]
@@ -862,6 +910,72 @@ mod tests {
         d.bank.strings2.insert(1, Some(raw("SYN-OTHER")));
         assert_eq!(write_session_uart0(&mut d, 1, "SYN-1", BUILD_168, &Setting::OEM), Err(uart1_refusal("board-changed")));
         assert_eq!(sets(&d), 0);
+    }
+
+    /// The live cache gets what the user's reads gave, under a ticket taken before the session: a UART1 read with its
+    /// build (never its String 2), a set without a read-back as stale, a verified read-back, a refusal by its word; an
+    /// old link and another build drop what no longer holds; a lighter snapshot keeps the detail of an earlier one.
+    #[test]
+    fn the_live_cache_follows_the_users_reads_and_writes() {
+        let state = AppState::default();
+        crate::new_link(&state, Some("a".into()));
+        let gen = crate::link_now(&state).gen;
+        let c = &state.ai_live;
+        c.roster(gen, &[1]);
+        let all = openbms_read::policy::Policy { enabled: true, ..Default::default() };
+        let get = |s: Section| openbms_read::live::section(&c.copy(), &all, std::time::Instant::now(), 1, s);
+        // the pack's own 64/03 seen before
+        let t0 = c.ticket(gen, None, 1).unwrap();
+        c.identity(&t0, openbms_read::catalog::ExtSeen::Proven(info(FULL_168)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), 0);
+        // a UART1 read
+        let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0101371E01"))]);
+        let t = c.ticket(gen, None, 1);
+        let r = read_session(&mut d, 1, gen);
+        c.capture(t, Section::FullDetection, &r, read_diag);
+        let v = get(Section::FullDetection);
+        assert_eq!((v["status"].as_str(), v["values"]["channel"].as_str(), v["release"].as_str()), (Some("ok"), Some("uart1"), Some("EMU1101-EXT Full 1.6.8")));
+        assert_eq!(v["values"]["setting"]["mode"], "monitor");
+        assert!(!v.to_string().contains("SYN-1"), "no serial: {v}");
+        // a set that may have applied without its read-back: stale, the value kept
+        let t = c.ticket(gen, None, 1);
+        written(&state, t, "uart1", &Err(refusal("fd-readback-failed", None, &[])));
+        let v = get(Section::FullDetection);
+        assert_eq!((v["status"].as_str(), v["stale_reason"].as_str(), v["values"]["setting"]["mode"].as_str()), (Some("stale"), Some("write_unverified"), Some("monitor")));
+        // a definite refusal changed nothing; a verified read-back updates the setting only
+        let t = c.ticket(gen, None, 1);
+        written(&state, t, "uart1", &Err(refusal("fd-denied", None, &[])));
+        assert_eq!(get(Section::FullDetection)["status"], "stale");
+        let t = c.ticket(gen, None, 1);
+        written(&state, t, "uart1", &Ok(pol("0102371E02")));
+        let v = get(Section::FullDetection);
+        assert_eq!((v["status"].as_str(), v["values"]["setting"]["mode"].as_str(), v["source"].as_str(), v["values"]["limits"]["cells"].as_u64()), (Some("ok"), Some("active"), Some("read_back"), Some(16)));
+        // a refusal of the read by its word, never its text
+        let t = c.ticket(gen, None, 1);
+        let mut d = bank(0x00, Ok(pol("0100000000")), vec![Err(E::Proto(openbms_proto::Error::Rtn(4)))]);
+        c.capture(t, Section::FullDetection, &read_session(&mut d, 1, gen), read_diag);
+        let v = get(Section::FullDetection);
+        assert_eq!((v["status"].as_str(), v["fail"].as_str(), v.get("values").is_none()), (Some("read_failed"), Some("refused"), true));
+        // the snapshot with detail, then a lighter one whose evaluated mode contradicts the detail's setting
+        let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0102371E02"))]);
+        let t = c.ticket(gen, None, 1);
+        c.capture(t, Section::SocSnapshot, &snapshot_session(&mut d, 1, true), snapshot_diag);
+        let v = get(Section::SocSnapshot);
+        assert_eq!((v["status"].as_str(), v["detail_t_ms"].is_i64()), (Some("ok"), true));
+        let t = c.ticket(gen, None, 1);
+        c.capture(t, Section::SocSnapshot, &snapshot_session(&mut d, 1, false), snapshot_diag);
+        let v = get(Section::SocSnapshot);
+        assert_eq!(v["values"]["detail"]["setting"]["mode"], "active", "the detail kept");
+        assert_eq!((v["status"].as_str(), v["stale_reason"].as_str()), (Some("stale"), Some("newer_snapshot")), "the reference snapshot's mode is OEM");
+        // another build at the address: both sections go
+        let t = c.ticket(gen, None, 1).unwrap();
+        c.identity(&t, openbms_read::catalog::ExtSeen::Proven(info(FULL_167)), crate::ai_live::ObsSource::PackProbe, std::time::Instant::now(), 0);
+        assert_eq!((get(Section::FullDetection)["status"].as_str(), get(Section::SocSnapshot)["status"].as_str()), (Some("not_read"), Some("not_read")));
+        // a read whose ticket is of the link before
+        let old = c.ticket(gen, None, 1);
+        crate::new_link(&state, Some("a".into()));
+        let mut d = bank(0x00, Ok(pol("0100000000")), vec![Ok(pol("0101371E01"))]);
+        c.capture(old, Section::FullDetection, &read_session(&mut d, 1, gen), read_diag);
+        assert!(c.copy().meta.is_empty());
     }
 
     #[test]

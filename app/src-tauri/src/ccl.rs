@@ -13,6 +13,7 @@
 //! silence or any other answer leaves the outcome open and is never repeated. Nothing here runs on connect, reconnect,
 //! a role change, a restore or a multi-pack write, and nothing halts a master.
 
+use crate::ai_live::{Diag, Section};
 use crate::bms_memory::{on_bus, uart1_error, uart1_refusal};
 use crate::control::PackAction;
 use crate::uart1_id::{identity, Conn, Dev, Expected, Facts, Session};
@@ -92,6 +93,9 @@ pub(crate) fn step_of(v: &serde_json::Value) -> Result<u8, String> {
 pub struct CclRead {
     pub step: CclStep,
     pub serial: Option<String>,
+    /// the master's fresh 64/03 of the same session, for the live cache's section (the build it was read under)
+    #[serde(skip)]
+    pub info: Option<ExtInfo>,
 }
 
 /// A saved setting: the separate read-back after the acknowledged set.
@@ -141,11 +145,11 @@ pub(crate) fn read_session(dev: &mut impl CclIo) -> Result<CclRead, String> {
 
 /// `read_session`, and what String 2 showed of the board in `seen`, also when the session is refused after it.
 pub(crate) fn read_session_seen(dev: &mut impl CclIo, seen: &mut crate::bank::String2Read) -> Result<CclRead, String> {
-    announces(dev)?;
+    let info = announces(dev)?;
     let (observed, serial) = dev.master_seen();
     *seen = observed;
     let step = dev.ccl_read(MASTER).map_err(|e| read_error(dev.channel(), e))?;
-    Ok(CclRead { step, serial })
+    Ok(CclRead { step, serial, info: Some(info) })
 }
 
 /// The access facts of the master from its fresh identity and switches.
@@ -300,7 +304,9 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     // over the add-on's feed the add-on owns the bus: its own reading is shown instead (feed `meta.packs[].ccl`)
     crate::bms_io_allowed(&state)?;
     let PackAction { guard: _guard, link, bus } = PackAction::read(&state, MASTER, "ccl_read")?;
-    let channel = on_bus(Action::ReadCclStep, bus)?;
+    // the live cache's ticket before the session: a master changed meanwhile drops what it read
+    let t = state.ai_live.ticket(link.gen, None, MASTER);
+    let channel = on_bus(Action::ReadCclStep, bus).inspect_err(|_| state.ai_live.unsupported(t, Section::CclStep, openbms_read::diag::reason::BUS))?;
     let mut seen = crate::bank::String2Read::NoAnswer;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, &mut seen) })
@@ -311,6 +317,7 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     } else {
         crate::bank::board_read(&state, link.gen, MASTER, seen.as_read());
     }
+    state.ai_live.capture(t, Section::CclStep, &read, |r| (Diag::CclStep(r.step), r.info));
     read
 }
 
@@ -326,7 +333,26 @@ fn write_command(state: &AppState, installation: Option<&str>, value: &serde_jso
     let value = step_of(value)?;
     let PackAction { guard: _guard, link, bus } = PackAction::write(state, installation, MASTER, "ccl_write")?;
     let channel = on_bus(Action::WriteCclStep, bus)?;
-    run(state, &link, channel, value, expected)
+    let t = state.ai_live.ticket(link.gen, None, MASTER);
+    let r = run(state, &link, channel, value, expected);
+    written(state, t, &r);
+    r
+}
+
+/// The live cache after a write under `t`: a verified read-back is the step now; a set that may have applied without a
+/// read-back leaves the section stale.
+fn written(state: &AppState, t: Option<crate::ai_live::Ticket>, r: &Result<CclSaved, String>) {
+    let Some(t) = t else { return };
+    match r {
+        Ok(s) => {
+            let step = s.step;
+            state.ai_live.diag_written(&t, Section::CclStep, |d| *d = Diag::CclStep(step), || Some(Diag::CclStep(step)), std::time::Instant::now(), crate::ai_live::wall_ms());
+        }
+        Err(e) if crate::ai_live::unverified(e, &["ccl-readback-failed", "ccl-readback-differs", "ccl-unknown"]) => {
+            state.ai_live.diag_unverified(&t, Section::CclStep);
+        }
+        Err(_) => {}
+    }
 }
 
 #[cfg(test)]
@@ -534,7 +560,7 @@ mod tests {
     #[test]
     fn a_read_shows_only_a_confirmed_value() {
         let mut d = script(0x00, Ok(step(1)), vec![Ok(step(7))]);
-        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(7), serial: Some("SYN-M".into()) }));
+        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(7), serial: Some("SYN-M".into()), info: Some(info(FULL_167)) }));
         assert_eq!(d.sent, ["64/03", "64/07"]);
         // silence, a malformed answer, a refusal: an error, never the default 1
         for (r, key) in [(E::Timeout(Duration::from_millis(1)), "ccl-no-answer"), (E::Proto(openbms_proto::Error::Layout("x")), "ccl-malformed"), (E::Proto(openbms_proto::Error::Rtn(4)), "ccl-read-refused")] {
@@ -647,7 +673,7 @@ mod tests {
         assert_eq!(d.sent.iter().filter(|s| s.starts_with("64/08")).count(), 1);
         // a confirmed read over RS485-1/2
         let mut d = uart0(Ok(step(1)), vec![Ok(step(4))]);
-        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(4), serial: Some("SYN-M".into()) }));
+        assert_eq!(read_session(&mut d), Ok(CclRead { step: step(4), serial: Some("SYN-M".into()), info: Some(info(FULL_167)) }));
     }
 
     #[test]

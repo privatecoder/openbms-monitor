@@ -12,11 +12,77 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL: u32 = 1;
-pub const REQUEST: &str = "{\"v\":1,\"get\":\"snapshot\"}";
+pub const PROTOCOL: u32 = 2;
+/// The one line a client of protocol 1 sends. The app answers it with its version alone (`legacy_answer`), which that
+/// client's decoder maps to `restart_required`.
+pub const LEGACY_REQUEST: &str = "{\"v\":1,\"get\":\"snapshot\"}";
 pub const MAX_REQUEST: usize = 1024;
 pub const MAX_RESPONSE: usize = 256 * 1024;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A request of protocol 2: the snapshot, or one diagnostic section of one pack address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Snapshot,
+    Pack { address: u8, section: crate::diag::Section },
+}
+
+/// What a request line is: the legacy line, a valid request, or nothing the app answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    Legacy,
+    Request(Request),
+    Invalid,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wire {
+    v: u32,
+    get: String,
+    #[serde(default)]
+    address: Option<u8>,
+    #[serde(default)]
+    section: Option<String>,
+}
+
+impl Request {
+    /// The line the client sends (without its newline).
+    pub fn line(&self) -> String {
+        match self {
+            Request::Snapshot => json!({ "v": PROTOCOL, "get": "snapshot" }).to_string(),
+            Request::Pack { address, section } => json!({ "v": PROTOCOL, "get": "pack", "address": address, "section": section.as_str() }).to_string(),
+        }
+    }
+
+    /// The strict grammar: at most `MAX_REQUEST` bytes, no unknown or repeated field, `v` 2, a snapshot without address
+    /// or section, a pack with an address 0..=15 and a known section. The legacy line only byte for byte.
+    pub fn classify(line: &[u8]) -> Line {
+        if line == LEGACY_REQUEST.as_bytes() {
+            return Line::Legacy;
+        }
+        if line.len() > MAX_REQUEST {
+            return Line::Invalid;
+        }
+        let Ok(w) = serde_json::from_slice::<Wire>(line) else { return Line::Invalid };
+        if w.v != PROTOCOL {
+            return Line::Invalid;
+        }
+        match (w.get.as_str(), w.address, w.section.as_deref()) {
+            ("snapshot", None, None) => Line::Request(Request::Snapshot),
+            ("pack", Some(address), Some(s)) if address <= 15 => match crate::diag::Section::parse(s) {
+                Some(section) => Line::Request(Request::Pack { address, section }),
+                None => Line::Invalid,
+            },
+            _ => Line::Invalid,
+        }
+    }
+}
+
+/// The app's answer to the legacy line: its version and protocol, no data.
+pub fn legacy_answer() -> String {
+    json!({ "app_version": APP_VERSION, "protocol": PROTOCOL }).to_string()
+}
 
 /// The UI's freshness rule (`freshness.ts`): two polling rounds, never below 5 s; 30 s without a learned interval.
 const STALE_MIN: Duration = Duration::from_secs(5);
@@ -139,6 +205,56 @@ pub struct Generation {
     pub oem_asked: std::collections::BTreeSet<(u8, u64)>,
     /// Verified serial renames on this link map new tokens to the board's original 0x51 reservation key.
     pub oem_aliases: BTreeMap<(u8, u64), u64>,
+    /// the master's profile and marker as this link read them (address 0 only)
+    pub master: MasterLive,
+}
+
+/// What this link read of the master (address 0): its profile (identity kind, release gates) and its marker, each with
+/// its own ticket and time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MasterLive {
+    pub profile: Option<Obs<MasterProfile>>,
+    pub marker: Option<Obs<MarkerFacts>>,
+}
+
+/// The master's profile as the app decided it: "patched" | "unknown_patch" | "no_0x64" | "unknown", its identity, the
+/// release bits of its Group0 (each only where the build has it) and whether a write since left them open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MasterProfile {
+    pub kind: &'static str,
+    pub info: Option<openbms_proto::ExtInfo>,
+    pub gates: Option<Gates>,
+    pub gates_stale: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gates {
+    pub write: Option<bool>,
+    pub start: Option<bool>,
+    pub power: Option<bool>,
+}
+
+/// The master's marker as a 64/02 at address 0 showed it: "off" | "on" | "foreign", the slave count it works with, and
+/// after a release what it says about the polling ("unverified" | "no-slaves").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkerFacts {
+    pub marker: Option<&'static str>,
+    pub slaves: Option<u8>,
+    pub polling: Option<&'static str>,
+}
+
+/// Group0/Group7 of this link's last parameter read of an address (or a write's read-back), with the build it was read
+/// under; `stale`: a group write since then left them open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Groups {
+    pub group0: u8,
+    pub group7: Option<u8>,
+    pub build: Option<openbms_proto::ExtInfo>,
+    pub stale: bool,
+}
+
+pub fn wall_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 /// The recorder's state, as `history.rs` reports it on every row written and on every change of target, hold,
@@ -176,7 +292,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default() }
     }
 }
 
@@ -229,6 +345,16 @@ pub enum ObsSource {
     MasterProfile,
     /// the CAN protocol's read-back after setting it (0xA6)
     Setting,
+    /// a read the user started (a diagnostic, the parameters, the access view)
+    Read,
+    /// the read-back of a write the user started
+    ReadBack,
+    /// a marker read at the master
+    MarkerRead,
+    /// the state after a marker set or clear at the master
+    MarkerSet,
+    /// the poll thread's own answer
+    Poll,
 }
 
 impl ObsSource {
@@ -240,6 +366,11 @@ impl ObsSource {
             ObsSource::PackProbe => "pack_probe",
             ObsSource::MasterProfile => "master_profile",
             ObsSource::Setting => "setting",
+            ObsSource::Read => "read",
+            ObsSource::ReadBack => "read_back",
+            ObsSource::MarkerRead => "marker_read",
+            ObsSource::MarkerSet => "marker_set",
+            ObsSource::Poll => "poll",
         }
     }
 }
@@ -300,6 +431,26 @@ impl BoardRev {
 pub struct PackMeta {
     pub board: BoardRev,
     pub firmware: Firmware,
+    /// the user's diagnostic reads of the address on this board (`diag.rs`)
+    pub diag: BTreeMap<crate::diag::Section, crate::diag::DiagObs>,
+    pub groups: Option<Obs<Groups>>,
+    /// when the poll thread last saw the hard-stop behaviour in a fresh status (wall clock, ms)
+    pub hard_stop_seen: Option<i64>,
+}
+
+impl PackMeta {
+    /// Everything observed about the old board goes; the revision stays with the caller.
+    pub fn clear_board(&mut self) {
+        self.firmware = Default::default();
+        self.diag.clear();
+        self.groups = None;
+        self.hard_stop_seen = None;
+    }
+
+    fn any(&self) -> bool {
+        let fw = &self.firmware;
+        fw.oem.is_some() || fw.can.is_some() || fw.ext.is_some() || !self.diag.is_empty() || self.groups.is_some() || self.hard_stop_seen.is_some()
+    }
 }
 
 /// One slot of a firmware observation the store keeps (`firmware_seen`), acknowledged on its own.
@@ -445,6 +596,16 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     if !policy.scope.restricted() {
         return;
     }
+    // a section answer of an address the verdict does not cover answers like one never read
+    if let Some(s) = v.get("section").and_then(Value::as_str).and_then(crate::diag::Section::parse) {
+        if v["covered"] != true {
+            crate::diag::blank(v, s);
+        }
+        return;
+    }
+    if v.get("master").is_some_and(|m| m.is_object() && m["covered"] != true) {
+        v["master"] = Value::Null;
+    }
     if let Some(list) = v.get_mut("firmware").and_then(Value::as_array_mut) {
         list.retain(|e| e["covered"] == true);
         // the neutral references of unlisted builds numbered again by first appearance among what is left, equal ones
@@ -466,15 +627,48 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     }
 }
 
-pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
-    if !allowed(g.installation.as_deref(), g.bank.as_str(), policy) {
-        return hidden();
-    }
+/// The full live header every visible answer carries, snapshot or section.
+fn header(g: &Generation) -> Value {
     let mut head = json!({ "app_version": APP_VERSION, "protocol": PROTOCOL, "generation": g.token, "source_kind": g.source_kind.map(crate::sanitize::source_kind),
         "bank": g.bank.as_str(), "time_zone": out::time_zone() });
     head["live"] = json!("ok");
     head["installation"] = json!(g.installation);
     head["installation_label"] = json!(g.installation.as_ref().and(g.label).map(crate::sanitize::installation_label));
+    head
+}
+
+/// The answer to `{"get":"pack"}`: the header and one section of one address. The scope is applied before anything of
+/// the address is looked up: a hidden link answers `hidden()` whatever was asked, and under a restricted scope an address
+/// the bank verdict does not cover (or whose board changed without a new binding) answers like one never read.
+pub fn section(g: &Generation, policy: &Policy, now: Instant, address: u8, section: crate::diag::Section) -> Value {
+    if !allowed(g.installation.as_deref(), g.bank.as_str(), policy) {
+        return hidden();
+    }
+    let mut v = header(g);
+    v["address"] = json!(address);
+    v["section"] = json!(section.as_str());
+    let covered = covered(g, address);
+    v["covered"] = json!(covered);
+    let shown = (covered || !policy.scope.restricted()).then(|| g.meta.get(&address)).flatten();
+    let body = crate::diag::answer(g, shown, address, section, now);
+    if let (Value::Object(o), Value::Object(b)) = (&mut v, body) {
+        o.extend(b);
+    }
+    v
+}
+
+/// The bank verdict covers the address (the polling set, or a feed's packs seen) and its board did not change without a
+/// new binding.
+fn covered(g: &Generation, address: u8) -> bool {
+    let in_verdict = if g.roster.is_empty() { g.packs.contains_key(&address) } else { g.roster.contains(&address) };
+    in_verdict && !g.meta.get(&address).is_some_and(|m| m.board.changed)
+}
+
+pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
+    if !allowed(g.installation.as_deref(), g.bank.as_str(), policy) {
+        return hidden();
+    }
+    let mut head = header(g);
     head["connected"] = json!(!g.roster.is_empty() || !g.packs.is_empty() || g.system.attempted.is_some());
     head["roster"] = json!(g.roster);
     let mut packs = vec![];
@@ -515,6 +709,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     }
     head["packs"] = json!(packs);
     head["firmware"] = firmware(g, now);
+    head["master"] = master(g, now);
     narrow(&mut head, policy);
     head["recording"] = recording(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
@@ -537,7 +732,7 @@ fn firmware(g: &Generation, now: Instant) -> Value {
     let mut out = vec![];
     for (a, m) in &g.meta {
         let fw = &m.firmware;
-        if fw.oem.is_none() && fw.can.is_none() && fw.ext.is_none() {
+        if !m.any() {
             continue;
         }
         let oem = fw.oem.as_ref().and_then(|o| {
@@ -561,10 +756,79 @@ fn firmware(g: &Generation, now: Instant) -> Value {
         });
         let tickets = [fw.oem.as_ref().map(|o| o.ticket), fw.can.as_ref().map(|o| o.ticket), fw.ext.as_ref().map(|o| o.ticket)];
         let checked = tickets.iter().flatten().all(|t| m.board.checked(t));
-        let in_verdict = if g.roster.is_empty() { g.packs.contains_key(a) } else { g.roster.contains(a) };
-        out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked, "covered": in_verdict && !m.board.changed }));
+        let diagnostics: serde_json::Map<String, Value> = crate::diag::Section::ALL.iter().map(|s| (s.as_str().to_string(), json!(crate::diag::status(g, Some(m), *a, *s)))).collect();
+        out.push(json!({ "address": a, "oem": oem, "can_protocol": can, "ext": ext, "board_checked": checked, "covered": covered(g, *a),
+            "diagnostics": diagnostics, "hard_stop": hard_stop(m) }));
     }
     json!(out)
+}
+
+/// The hard stop of an address as far as this link knows it (T2.6): a build that fixes it gives it by its image flag,
+/// without Group0; a configurable build only with a Group0 this link read under the same build (else `unknown`); the
+/// poll's own sighting of the behaviour apart.
+fn hard_stop(m: &PackMeta) -> Value {
+    let observed = m.hard_stop_seen;
+    let info = match m.firmware.ext.as_ref().and_then(|o| o.value.as_ref().ok()) {
+        Some(crate::catalog::ExtSeen::Proven(i)) => Some(*i),
+        _ => None,
+    };
+    let Some(i) = info else {
+        return json!({ "fixed_by_build": null, "configurable": null, "build_default": null, "choice": null, "group0_t_ms": null, "effective": "unknown", "observed_on_link_t_ms": observed });
+    };
+    if let Some(fixed) = i.hard_stop {
+        return json!({ "fixed_by_build": true, "configurable": false, "build_default": fixed, "choice": null, "group0_t_ms": null, "effective": fixed, "observed_on_link_t_ms": observed });
+    }
+    let groups = m.groups.as_ref().and_then(|o| o.value.as_ref().ok().map(|g| (g, o))).filter(|(g, _)| g.build == Some(i) && !g.stale && i.hard_stop_configurable());
+    let (choice, effective, t) = match groups {
+        Some((gr, o)) => {
+            let c = openbms_proto::access::hard_stop_choice(gr.group0, i.image_flags());
+            (json!({ "enabled": c.enabled, "inherited": c.inherited }), json!(c.enabled), json!(o.at_ms))
+        }
+        None => (Value::Null, json!("unknown"), Value::Null),
+    };
+    json!({ "fixed_by_build": false, "configurable": i.hard_stop_configurable(), "build_default": i.hard_stop_default(), "choice": choice, "group0_t_ms": t,
+        "effective": effective, "observed_on_link_t_ms": observed })
+}
+
+/// The master as this link read it (address 0): the profile (kind, release, gates), the marker apart with its own age and
+/// source, and the CCL step's summary (never the default substituted). Null when nothing was read.
+fn master(g: &Generation, now: Instant) -> Value {
+    let ml = &g.master;
+    let ccl = g.meta.get(&0).and_then(|m| m.diag.get(&crate::diag::Section::CclStep));
+    if ml.profile.is_none() && ml.marker.is_none() && ccl.is_none() {
+        return Value::Null;
+    }
+    let mut v = json!({ "covered": covered(g, 0), "marker_retained": false });
+    if let Some(p) = ml.profile.as_ref() {
+        if let Ok(x) = p.value.as_ref() {
+            let release = x.info.and_then(|i| crate::catalog::listed(i.format, i.base, i.patch, &i.build_id_hex())).map(|b| b.name);
+            v["kind"] = json!(x.kind);
+            v["release"] = json!(release);
+            v["gates"] = x.gates.map_or(Value::Null, |g| json!({ "write": g.write, "start": g.start, "power": g.power }));
+            v["gates_stale"] = json!(x.gates_stale);
+            v["profile_age_s"] = json!(p.age_s(now));
+        }
+    }
+    if let Some(m) = ml.marker.as_ref() {
+        if let Ok(x) = m.value.as_ref() {
+            v["marker"] = json!(x.marker);
+            v["slaves"] = json!(x.slaves);
+            v["polling"] = json!(x.polling);
+            v["marker_age_s"] = json!(m.age_s(now));
+            v["marker_source"] = json!(m.source.as_str());
+        }
+    }
+    v["ccl"] = match ccl {
+        None => json!({ "status": "not_read", "down_a": null, "age_s": null }),
+        Some(d) => {
+            let down = match &d.obs.value {
+                Ok(crate::diag::Diag::CclStep(c)) => json!(c.down),
+                _ => Value::Null,
+            };
+            json!({ "status": d.status(), "down_a": down, "age_s": d.obs.age_s(now) })
+        }
+    };
+    v
 }
 
 /// The endpoint's directory: per user and private (macOS: the per-user temp folder from `confstr`).
@@ -688,6 +952,13 @@ fn open_pipe<T>(deadline: &crate::db::Deadline, mut open: impl FnMut() -> Res<T>
 
 /// Ask the running app for its snapshot (the consumer side of `live_state`). `dir` overrides the endpoint folder (tests).
 pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value> {
+    fetch_request(dir, deadline, Request::Snapshot)
+}
+
+/// Ask the running app for one request of protocol 2. An app that closes without a byte after this valid request
+/// speaks another protocol (an app of protocol 1 closes on any line but its own): `restart_required`.
+pub fn fetch_request(dir: Option<PathBuf>, deadline: &crate::db::Deadline, req: Request) -> Res<Value> {
+    let line = format!("{}\n", req.line());
     #[cfg(unix)]
     {
         use std::io::{Read, Write};
@@ -707,7 +978,7 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
             if l.is_zero() { Err(Fail::new(Code::Deadline, 102)) } else { Ok(l) }
         };
         s.set_write_timeout(Some(left()?)).map_err(|_| not_running())?;
-        s.write_all(format!("{REQUEST}\n").as_bytes()).map_err(|_| not_running())?;
+        s.write_all(line.as_bytes()).map_err(|_| not_running())?;
         let mut buf = vec![];
         let mut chunk = [0u8; 8192];
         loop {
@@ -722,7 +993,7 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
                 return Err(Fail::new(Code::Internal, 103));
             }
         }
-        answer(&buf)
+        answer(&buf, req)
     }
     #[cfg(windows)]
     {
@@ -734,7 +1005,7 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let r = (|| -> std::io::Result<Vec<u8>> {
-                f.write_all(format!("{REQUEST}\n").as_bytes())?;
+                f.write_all(line.as_bytes())?;
                 let mut buf = vec![];
                 f.take(MAX_RESPONSE as u64 + 1).read_to_end(&mut buf)?;
                 Ok(buf)
@@ -752,17 +1023,21 @@ pub fn fetch(dir: Option<PathBuf>, deadline: &crate::db::Deadline) -> Res<Value>
         if buf.len() > MAX_RESPONSE {
             return Err(Fail::new(Code::Internal, 103));
         }
-        answer(&buf)
+        answer(&buf, req)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (dir, deadline);
+        let _ = (dir, deadline, line);
         Err(Fail::new(Code::AppNotRunning, 107))
     }
 }
 
-/// The endpoint's answer checked: an error word, or a snapshot of this protocol and app version.
-fn answer(buf: &[u8]) -> Res<Value> {
+/// The endpoint's answer checked: an error word, or an answer of this protocol and app version; a visible section answer
+/// must name the address and section asked for.
+fn answer(buf: &[u8], req: Request) -> Res<Value> {
+    if buf.is_empty() {
+        return Err(Fail::new(Code::RestartRequired, 110));
+    }
     let v: Value = serde_json::from_slice(buf).map_err(|_| Fail::new(Code::Internal, 104))?;
     if let Some(code) = v.get("error").and_then(Value::as_str) {
         let code = match code {
@@ -775,11 +1050,16 @@ fn answer(buf: &[u8]) -> Res<Value> {
     if v["protocol"] != json!(PROTOCOL) || v["app_version"] != json!(APP_VERSION) {
         return Err(Fail::new(Code::RestartRequired, 106));
     }
+    if let Request::Pack { address, section } = req {
+        if v["live"] == "ok" && (v["address"] != json!(address) || v["section"] != json!(section.as_str())) {
+            return Err(Fail::new(Code::Internal, 111));
+        }
+    }
     Ok(v)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::policy::Scope;
 
@@ -1068,4 +1348,138 @@ mod tests {
         assert_eq!(s["packs"][0]["telemetry_age_s"], 0);
         assert!(s["packs"][0]["source_time"].is_string());
     }
+
+    #[test]
+    fn the_request_grammar_is_strict() {
+        use crate::diag::Section;
+        let ok = |l: &str| Request::classify(l.as_bytes());
+        assert_eq!(ok(LEGACY_REQUEST), Line::Legacy);
+        assert_eq!(ok(&Request::Snapshot.line()), Line::Request(Request::Snapshot));
+        let pack = Request::Pack { address: 15, section: Section::Clock };
+        assert_eq!(ok(&pack.line()), Line::Request(pack));
+        for bad in [
+            "{\"v\":1,\"get\":\"snapshot\"} ",
+            "{ \"v\":1,\"get\":\"snapshot\"}",
+            "{\"v\":3,\"get\":\"snapshot\"}",
+            "{\"v\":2,\"get\":\"snapshot\",\"address\":1}",
+            "{\"v\":2,\"get\":\"snapshot\",\"extra\":1}",
+            "{\"v\":2,\"get\":\"pack\",\"address\":16,\"section\":\"clock\"}",
+            "{\"v\":2,\"get\":\"pack\",\"address\":1}",
+            "{\"v\":2,\"get\":\"pack\",\"address\":1,\"section\":\"Clock\"}",
+            "{\"v\":2,\"get\":\"pack\",\"address\":-1,\"section\":\"clock\"}",
+            "{\"v\":2,\"get\":\"pack\",\"address\":1.5,\"section\":\"clock\"}",
+            "{\"v\":2,\"v\":2,\"get\":\"snapshot\"}",
+            "{\"v\":2,\"get\":\"events\"}",
+            "{\"v\":2,\"get\":\"snapshot\"}x",
+            "",
+        ] {
+            assert_eq!(ok(bad), Line::Invalid, "{bad}");
+        }
+        let long = format!("{{\"v\":2,\"get\":\"snapshot\"{}}}", " ".repeat(MAX_REQUEST));
+        assert_eq!(ok(&long), Line::Invalid);
+    }
+
+    /// The decoder of protocol 1 as shipped (`answer` before protocol 2): an app answering the legacy line with its
+    /// version alone is a restart, never "app not running".
+    #[test]
+    fn the_shipped_decoder_reads_the_legacy_answer_as_restart_required() {
+        let v1 = |buf: &[u8]| -> Res<Value> {
+            let v: Value = serde_json::from_slice(buf).map_err(|_| Fail::new(Code::Internal, 104))?;
+            if let Some(code) = v.get("error").and_then(Value::as_str) {
+                return Err(Fail::new(if code == "busy" { Code::Busy } else if code == "not_enabled" { Code::NotEnabled } else { Code::AppNotRunning }, 105));
+            }
+            if v["protocol"] != json!(1) {
+                return Err(Fail::new(Code::RestartRequired, 106));
+            }
+            Ok(v)
+        };
+        assert_eq!(v1(legacy_answer().as_bytes()).unwrap_err().code, Code::RestartRequired);
+        let v: Value = serde_json::from_str(&legacy_answer()).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 2, "no data: {v}");
+    }
+
+    /// A section answer must name what was asked; a hidden one passes as it is; an empty reply is another protocol.
+    #[test]
+    fn the_reader_checks_the_section_answer() {
+        use crate::diag::Section;
+        let req = Request::Pack { address: 3, section: Section::Memory };
+        let g = gen_with(Some("a"), Bank::Confirmed);
+        let all = Policy { enabled: true, ..Policy::default() };
+        let good = section(&g, &all, Instant::now(), 3, Section::Memory).to_string();
+        assert_eq!(answer(good.as_bytes(), req).unwrap()["status"], "not_read");
+        let other = section(&g, &all, Instant::now(), 4, Section::Memory).to_string();
+        assert_eq!(answer(other.as_bytes(), req).unwrap_err().code, Code::Internal);
+        let wrong = section(&g, &all, Instant::now(), 3, Section::Clock).to_string();
+        assert_eq!(answer(wrong.as_bytes(), req).unwrap_err().code, Code::Internal);
+        assert_eq!(answer(hidden().to_string().as_bytes(), req).unwrap()["live"], "out_of_scope");
+        assert_eq!(answer(b"", req).unwrap_err().code, Code::RestartRequired);
+    }
+
+    /// An app of protocol 1 closes the connection on the new line without a byte: the new client says restart_required.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_client_against_an_old_app_says_restart_required() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::fixture::temp_dir("live-old-app");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let l = std::os::unix::net::UnixListener::bind(dir.join(SOCKET)).unwrap();
+        let t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut c, _) = l.accept().unwrap();
+                let mut line = vec![0u8; 256];
+                let n = c.read(&mut line).unwrap();
+                // the old handler: only its own line gets an answer
+                assert_ne!(&line[..n], format!("{LEGACY_REQUEST}\n").as_bytes());
+                drop(c);
+            }
+        });
+        let d = crate::db::Deadline::after(Duration::from_secs(2));
+        assert_eq!(fetch(Some(dir.clone()), &d).unwrap_err().code, Code::RestartRequired);
+        let req = Request::Pack { address: 0, section: crate::diag::Section::CclStep };
+        assert_eq!(fetch_request(Some(dir), &d, req).unwrap_err().code, Code::RestartRequired);
+        t.join().unwrap();
+    }
+
+    /// The scope comes before any lookup: a hidden link answers the same body whatever address or section was asked,
+    /// and an address a restricted scope does not cover answers like one never read.
+    #[test]
+    fn a_hidden_or_uncovered_section_gives_nothing_away() {
+        use crate::diag::{Diag, DiagObs, Section};
+        let now = Instant::now();
+        let only_a = Policy { enabled: true, scope: Scope::Only { installations: ["a".to_string()].into() }, ..Policy::default() };
+        let all = Policy { enabled: true, ..Policy::default() };
+        let mut g = gen_with(Some("b"), Bank::Confirmed);
+        let mut m = PackMeta::default();
+        let t = Ticket { link: 7, poll: None, address: 9, board_rev: 0, seq: 1 };
+        let clock = Diag::Clock(crate::diag::Clock { time: openbms_proto::BmsTime { year: 2030, month: 1, day: 2, hour: 3, minute: 4, second: 5 } });
+        m.diag.insert(Section::Clock, DiagObs { obs: Obs::new(clock, t, ObsSource::Read, now, 1), build: None, reason: None, stale: None });
+        g.meta.insert(9, m);
+        for a in [0, 9] {
+            for s in Section::ALL {
+                assert_eq!(section(&g, &only_a, now, a, s), hidden());
+            }
+        }
+        // installation a, but address 9 is outside the polling set
+        g.installation = Some("a".into());
+        let restricted = section(&g, &only_a, now, 9, Section::Clock);
+        let never = section(&gen_with(Some("a"), Bank::Confirmed), &only_a, now, 9, Section::Clock);
+        assert_eq!(restricted, never);
+        assert_eq!(restricted["status"], "not_read");
+        let full = section(&g, &all, now, 9, Section::Clock);
+        assert_eq!(full["status"], "ok");
+        // a full-scope answer narrowed before publication
+        let mut narrowed = full.clone();
+        narrow(&mut narrowed, &only_a);
+        assert_eq!(narrowed, never);
+        // every section of a link that read nothing: not_read (the CCL step at a slave: unsupported)
+        for s in Section::ALL {
+            let v = section(&gen_with(Some("a"), Bank::Confirmed), &all, now, 1, s);
+            assert_eq!((v["status"].as_str(), v["address"].as_u64(), v["section"].as_str()), (Some(if s == Section::CclStep { "unsupported" } else { "not_read" }), Some(1), Some(s.as_str())));
+            for k in ["app_version", "protocol", "live", "generation", "installation", "installation_label", "bank"] {
+                assert!(v.get(k).is_some(), "{k}");
+            }
+        }
+    }
 }
+

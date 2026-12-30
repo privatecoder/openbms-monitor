@@ -290,6 +290,9 @@ pub enum Effect {
     /// after the boot's `NewBoot`, so it lands in the resulting generation; `t`: the add-on's time of the read
     /// each part with the add-on's own time of that read
     Firmware { address: u8, device: Option<(DeviceSeen, i64)>, identity: Option<(openbms_read::catalog::ExtSeen, i64)> },
+    /// the master's CCL step as the add-on read it (with its time), or None: withdrawn in this boot; for the live cache,
+    /// after the boot's `NewBoot`
+    Ccl(Option<(CclStep, i64)>),
     RoundEnd,
 }
 
@@ -313,6 +316,8 @@ pub struct Feeder {
     /// per pack the add-on's time of the device info and of the identity last handed to the live cache in this boot:
     /// a repeated or older part is not handed on again (its age stays the first receipt's)
     firmware_t: BTreeMap<u8, (Option<i64>, Option<i64>)>,
+    /// the add-on's time of the master's CCL step last handed to the live cache in this boot (a repeat is not handed on)
+    ccl_t: Option<i64>,
     skew: Option<i64>,
     sent_view: Option<FeedView>,
     sent_at_mono: i64,
@@ -389,6 +394,7 @@ impl Feeder {
             self.packs.clear();
             // the order of the new boot's reads starts again (its clock may have restarted)
             self.firmware_t.clear();
+            self.ccl_t = None;
             self.measured = false;
             // the offset belongs to the boot's clock: known again with this boot's first pack message (a retained meta
             // carries no usable time)
@@ -415,6 +421,20 @@ impl Feeder {
             match p.ccl.as_ref().and_then(|c| c.value.clone().ok().map(|v| (v, c.t))) {
                 Some((v, t)) => (entry.ccl, entry.ccl_at) = (Some(v), Some(t)),
                 None => (entry.ccl, entry.ccl_at) = (None, None),
+            }
+            // the master's step for the live cache: a newer reading, or its withdrawal; a repeat keeps its first receipt
+            if p.address == 0 {
+                match (entry.ccl.zip(entry.ccl_at), self.ccl_t) {
+                    (Some((v, t)), last) if last.is_none_or(|l| t > l) => {
+                        self.ccl_t = Some(t);
+                        out.push(Effect::Ccl(Some((v, t))));
+                    }
+                    (None, Some(_)) => {
+                        self.ccl_t = None;
+                        out.push(Effect::Ccl(None));
+                    }
+                    _ => {}
+                }
             }
             if let Some(part) = &p.params {
                 self.params(p.address, part);
@@ -803,6 +823,17 @@ fn apply(app: &AppHandle, state: &AppState, e: Effect, gen: &mut u64, installati
                 }
             }
         }
+        Effect::Ccl(step) => match step {
+            // never stored; the add-on's time of the read is the observation's, receipt only its local age
+            Some((s, t)) => {
+                if let Some(tk) = state.ai_live.ticket(*gen, None, 0) {
+                    let mut o = crate::ai_live::obs(tk, Ok(crate::ai_live::Diag::CclStep(s)), None, None, crate::ai_live::ObsSource::Feed);
+                    o.obs.at_ms = t;
+                    state.ai_live.diag(crate::ai_live::Section::CclStep, o);
+                }
+            }
+            None => state.ai_live.withdraw(*gen, 0, crate::ai_live::Section::CclStep),
+        },
         Effect::MasterSerial(serial) => {
             if let Some(inst) = installation {
                 crate::can_master_check(state, *gen, inst, &serial);
@@ -1053,6 +1084,24 @@ mod tests {
         assert_eq!(fw(&e), Some((None, Some(95))), "an older device info is not taken over a newer one");
         let e = f.handle("seplos/openbms/v1/meta", &meta("b2", true, packs(1, 1)), 0, 3);
         assert_eq!(fw(&e), Some((Some(1), Some(1))), "a restarted add-on's clock starts again");
+    }
+
+    /// The live cache gets the master's step with the add-on's time, once per reading; a withdrawal in the same boot
+    /// clears it; a slave's step is never the master's.
+    #[test]
+    fn the_masters_feed_step_reaches_the_live_cache_once_and_is_withdrawn() {
+        let mut f = Feeder::new("seplos");
+        let with = |ccl: Value| json!([{"addr": 0, "maint": {"t": 1, "hex": ext_identity(0x001F)}, "ccl": ccl},
+            {"addr": 1, "maint": {"t": 1, "hex": ext_identity(0x001F)}, "ccl": {"t": 7_000, "hex": "0105010114"}}]);
+        let ccl = |e: &[Effect]| e.iter().filter_map(|x| if let Effect::Ccl(s) = x { Some(s.map(|(c, t)| (c.down, t))) } else { None }).collect::<Vec<_>>();
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(json!({"t": 5_000, "hex": "010a010114"}))), 0, 0);
+        assert_eq!(ccl(&e), vec![Some((10, 5_000))], "the master's only");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(json!({"t": 5_000, "hex": "010a010114"}))), 0, 1);
+        assert!(ccl(&e).is_empty(), "a repeat keeps its first receipt");
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(Value::Null)), 0, 2);
+        assert_eq!(ccl(&e), vec![None]);
+        let e = f.handle("seplos/openbms/v1/meta", &meta("b1", true, with(Value::Null)), 0, 3);
+        assert!(ccl(&e).is_empty());
     }
 
     #[test]

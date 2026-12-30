@@ -86,12 +86,50 @@ pub fn detect(conn: &mut Connection) -> (Master, Option<u8>) {
 /// found is kept for address 0 unless the master's board changed meanwhile.
 fn master_read<E>(state: &AppState, link: &Link, read: impl FnOnce() -> Result<(Master, Option<u8>), E>) -> Result<(Master, Option<u8>), E> {
     let r = state.ai_live.observed(link.gen, 0, read, |cache, t, r| {
-        if let Ok((m, _)) = r {
+        if let Ok((m, g)) = r {
             cache.identity(t, crate::ai_live::master_seen(m), crate::ai_live::ObsSource::MasterProfile, std::time::Instant::now(), crate::ai_live::wall_ms());
+            master_live(cache, t, &of("", Bus::CanSocketBus, Some((*m, *g))));
         }
     });
     crate::maint::firmware_flush(state, link.gen);
     r
+}
+
+/// The master's profile and the marker it showed, for the live cache under `t` (CAN socket only: RS485-1/2 has none).
+pub fn master_live(cache: &crate::ai_live::Cache, t: &crate::ai_live::Ticket, p: &Profile) {
+    use crate::ai_live::{Gates, MarkerFacts, MasterProfile, ObsSource};
+    if p.bus != Bus::CanSocketBus {
+        return;
+    }
+    let (now, ms) = (std::time::Instant::now(), crate::ai_live::wall_ms());
+    let kind = match &p.master {
+        Master::Patched { .. } => "patched",
+        Master::UnknownPatch(_) => "unknown_patch",
+        Master::No0x64 => "no_0x64",
+        Master::Unknown => "unknown",
+    };
+    let info = match &p.master {
+        Master::Patched { patch, .. } => Some(patch.info),
+        Master::UnknownPatch(i) => *i,
+        _ => None,
+    };
+    let gates = view(0, p).gates.map(|g| Gates { write: g.write, start: g.start, power: g.power });
+    cache.master_profile(t, MasterProfile { kind, info, gates, gates_stale: p.gates_stale }, ObsSource::MasterProfile, now, ms);
+    if let Some(s) = p.master.state() {
+        cache.master_marker(t, MarkerFacts { marker: Some(crate::maint::marker_name(s.marker())), slaves: Some(s.effective_slaves), polling: None }, ObsSource::MasterProfile, now, ms);
+    }
+}
+
+/// Group0 and Group7 a parameter write leaves, as far as its result shows them (the same rule as `group0_after`, from
+/// the same block); None: open.
+pub fn groups_after(r: Option<&crate::bms_memory::ParamWrite>) -> Option<(u8, u8)> {
+    use crate::bms_memory::ParamWrite as W;
+    let p = match r? {
+        W::Written { read_back: Some(p), .. } | W::UnclearRead { read_back: Some(p), .. } | W::Stale { fresh: p, .. } => p,
+        W::Refused { refusal, stored, .. } if *refusal != openbms_proto::Refusal::Locked => stored,
+        _ => return None,
+    };
+    Some((p.function_switches[0], p.function_switches[7]))
 }
 
 pub fn of(endpoint: &str, bus: Bus, read: Option<(Master, Option<u8>)>) -> Profile {
@@ -231,7 +269,7 @@ pub fn group0_after(r: Option<&crate::bms_memory::ParamWrite>) -> Option<u8> {
 
 /// After a parameter write to the master (address 0) on connection `link`: the profile's release bits follow the
 /// result, or are marked as possibly old; the UI is told.
-pub fn after_master_write(state: &AppState, link: &Link, address: u8, r: Option<&crate::bms_memory::ParamWrite>) {
+pub fn after_master_write(state: &AppState, link: &Link, address: u8, r: Option<&crate::bms_memory::ParamWrite>, t: Option<crate::ai_live::Ticket>) {
     if address != 0 {
         return;
     }
@@ -244,6 +282,10 @@ pub fn after_master_write(state: &AppState, link: &Link, address: u8, r: Option<
         None => p.gates_stale = true,
     }
     bank::set_profile(state, link.gen, p.clone());
+    // the live cache under the write's ticket: a master changed meanwhile keeps nothing of it
+    if let Some(t) = t {
+        master_live(&state.ai_live, &t, &p);
+    }
     if let Some(app) = state.app.get() {
         let _ = app.emit("firmware-profile", &view(link.gen, &p));
     }
@@ -593,6 +635,8 @@ pub struct AccessView {
 #[tauri::command]
 pub async fn access_view(state: tauri::State<'_, AppState>, address: u8, group0: Option<u8>, group7: Option<u8>, stored_proof: bool) -> Result<AccessView, String> {
     let link = link_now(&state);
+    // the live cache's ticket before the facts are gathered: a board changed meanwhile keeps nothing of them
+    let t = state.ai_live.ticket(link.gen, None, address);
     let channel = state.bus.lock().map_err(|e| e.to_string())?.map(|b| if b == Bus::CanSocketBus { access::Channel::Uart1 } else { access::Channel::Uart0 });
     // a stored proof only where this link's read of the pack matched it (`stored_proof`: the UI's column of this link
     // carries it, bound to the String 2 read then); else only the connection's own proof
@@ -609,7 +653,23 @@ pub async fn access_view(state: tauri::State<'_, AppState>, address: u8, group0:
         base: identity_of(&state, &link, address).as_ref().and_then(base_of),
         ..access_facts(patch.as_ref(), group0, group7, address)
     };
-    Ok(AccessView { gen: link.gen, channel, decisions: access::view(&facts) })
+    let view = AccessView { gen: link.gen, channel, decisions: access::view(&facts) };
+    if let Some(t) = t {
+        state.ai_live.diag(crate::ai_live::Section::Access, crate::ai_live::obs(t, Ok(access_diag(&view, &facts, patch.as_ref())), None, None, crate::ai_live::ObsSource::Read));
+    }
+    Ok(view)
+}
+
+/// What the live cache keeps of an access view: the decisions as the app made them, with the inputs it had (the proof
+/// only as its kind: this connection's own identity, a stored one, none).
+fn access_diag(v: &AccessView, facts: &access::Facts, patch: Option<&PackPatch>) -> crate::ai_live::Diag {
+    let channel = v.channel.map(|c| if c == access::Channel::Uart1 { "uart1" } else { "uart0" });
+    let proof = match patch.map(|p| p.source.as_str()) {
+        None => "none",
+        Some("master" | "live") => "live",
+        Some(_) => "stored",
+    };
+    crate::ai_live::Diag::Access(openbms_read::diag::Access { channel, decisions: v.decisions.clone(), group0_known: facts.group0.is_some(), group7_known: facts.group7.is_some(), proof })
 }
 
 /// The live findings of the current connection.
@@ -1030,10 +1090,10 @@ mod tests {
         bank::begin(&state, link.gen, false, None);
         bank::set_profile(&state, link.gen, profile(patched([1, 5], LISTED), Bus::CanSocketBus));
         // a slave: nothing changes
-        after_master_write(&state, &link, 3, None);
+        after_master_write(&state, &link, 3, None, None);
         assert!(!bank::profile(&state, link.gen).unwrap().gates_stale);
         // the master without a read-back: stale, „Erneut prüfen“ reads it again
-        after_master_write(&state, &link, 0, None);
+        after_master_write(&state, &link, 0, None, None);
         let p = bank::profile(&state, link.gen).unwrap();
         assert!(p.gates_stale && view(link.gen, &p).gates_stale);
     }
