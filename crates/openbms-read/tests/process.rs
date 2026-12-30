@@ -272,6 +272,8 @@ fn every_tool_answers_and_nothing_private_or_any_file_changes() {
     assert!(arch["records"][1].get("t").is_none());
 
     assert_eq!(m.ok("firmware_logs", json!({ "installation": "inst-a" }))["logs"].as_array().unwrap().len(), 2);
+    let pf = m.ok("post_flash_check", json!({ "installation": "inst-a" }));
+    assert_eq!((pf["places"][0]["outcome"]["identity"].as_str(), pf["places"][0]["outcome"]["proof"].as_str(), pf["places"][1]["outcome"].is_null()), (Some("match"), Some("unknown"), true));
     let fw = m.ok("firmware_state", json!({ "installation": "inst-a" }));
     assert_eq!(fw["places"][0]["summary"]["release"], "EMU1101-EXT Full 1.6.8");
     assert_eq!(fw["places"][1]["observed"]["ext"]["build_ref"], "unlisted-1", "an unlisted build only by reference");

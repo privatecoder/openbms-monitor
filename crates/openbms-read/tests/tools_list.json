@@ -845,7 +845,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Firmware updates of the installation: place, time, kind, release, result.",
+      "description": "Firmware updates of the installation: place, time, kind, release, result, and what came of each where the app kept it.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -870,6 +870,32 @@
         "type": "object"
       },
       "name": "firmware_logs",
+      "outputSchema": {
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Per place the latest firmware log and what came of that flash, as the app kept it: erase sent, transfer finished, identity and board checked, changed parameters and switches, charge deltas, version proof, the series stop, a later re-read; null when not kept (earlier versions, other flashes). An open bootloader record apart.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "installation": {
+            "description": "Installation id from list_installations",
+            "type": "string"
+          }
+        },
+        "required": [
+          "installation"
+        ],
+        "type": "object"
+      },
+      "name": "post_flash_check",
       "outputSchema": {
         "type": "object"
       }

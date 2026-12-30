@@ -127,6 +127,55 @@ pub fn device_history(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out::of(json!({ "devices": devices, "revisions": revisions, "assignments": assignments, "cursor": next, "help_id": "topic.balancers" }), vec![inst.id]))
 }
 
+fn check_json(c: &crate::store::OutcomeCheck) -> Value {
+    json!({ "verdict": c.verdict, "changed_parameters": c.params, "changed_switches": c.switches.as_ref().map(|s| s.iter().map(|(g, b, a)| json!({ "group": g, "before": b, "after": a })).collect::<Vec<_>>()),
+        "charge_differs": c.charge })
+}
+
+/// One kept outcome as it leaves the process (`firmware_logs` items and `post_flash_check`).
+pub fn outcome_json(o: &crate::store::Outcome) -> Value {
+    let mut v = check_json(&o.check);
+    let recheck = o.recheck_at.map(|at| {
+        let mut r = check_json(&o.recheck);
+        r["identity"] = json!(o.recheck.identity);
+        r["t"] = out::t(at);
+        r["t_ms"] = json!(at);
+        r
+    });
+    let extra = json!({
+        "erase_sent": o.erase_sent, "transfer_ok": o.transfer_ok, "stage": o.stage, "bootloader_pending": o.pending, "identity": o.identity, "board": o.board,
+        "soc_delta_pct": o.soc_delta.map(|d| d as f64 / 10.0), "full_delta_ah": out::ah_10mah(o.full_delta), "cycles_delta": o.cycles_delta, "proof": o.proof,
+        "series": o.run.map(|run| json!({ "run": run, "stopped_here": o.run_stop })), "recheck": recheck,
+    });
+    if let (Value::Object(v), Value::Object(e)) = (&mut v, extra) {
+        v.extend(e);
+    }
+    v
+}
+
+/// The latest log of each place (≤ 16) with what came of it: kept only for installation-bound flashes since step 17,
+/// so `outcome: null` is unknown, never a success. An open bootloader record of the place is named apart.
+pub fn post_flash_check(ctx: &Ctx, args: &Value) -> Res<Out> {
+    let id = str_arg(args, "installation")?;
+    let m = ctx.maint()?;
+    let inst = ctx.resolve(&m, id)?;
+    let pending: Vec<u8> = crate::store::pending(&m.conn, &inst.id)?.into_iter().map(|p| p.pack).collect();
+    let mut places = vec![];
+    for l in crate::store::latest_logs(&m.conn, &inst.id)? {
+        m.deadline.check()?;
+        let outcome = crate::store::outcome(&m.conn, &inst.id, &l)?;
+        let address = l.address.unwrap_or_default();
+        places.push(json!({
+            "address": address,
+            "log": { "t": out::t(l.at), "t_ms": l.at, "kind": crate::catalog::known(Some(&l.kind), crate::catalog::LOG_KINDS), "release": crate::catalog::release(l.release.as_deref()),
+                "result": crate::catalog::known(l.result.as_deref(), crate::catalog::LOG_RESULTS) },
+            "outcome": outcome.as_ref().map(outcome_json),
+            "bootloader_pending_now": pending.contains(&address),
+        }));
+    }
+    Ok(Out::of(json!({ "places": places, "help_id": "topic.firmware" }), vec![inst.id]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +388,100 @@ mod tests {
         d["defs"][0]["revs"].as_array_mut().unwrap().push(json!({ "from": 900, "trigger_mv": 3 }));
         set_devices(&m, &d);
         assert_eq!(device_history(&c, &json!({ "installation": "inst-a", "limit": 2, "cursor": first["cursor"] })).err().unwrap().code, Code::DataChanged);
+    }
+
+    fn add_outcome(m: &Connection, log: i64, inst: &str, address: u8, log_at: i64, params: &str, switches: &str) {
+        m.execute(
+            "INSERT OR REPLACE INTO flash_outcome(log, installation, address, log_at, attempt, run, run_stop, erase_sent, transfer_ok, stage, pending, identity, board, verdict, params, switches,
+               charge, soc_delta, full_delta, cycles_delta, proof, recheck_at, recheck_verdict, recheck_identity, recheck_params, recheck_switches, recheck_charge)
+             VALUES (?1, ?2, ?3, ?4, 3, 11, 'unclean', 1, 1, NULL, 0, 'match', 'same', 'differs', ?5, ?6, 1, -523, -50, 0, 'stored', ?4 + 5, 'same', 'match', '[]', '[]', 0)",
+            rusqlite::params![log, inst, address, log_at, params, switches],
+        )
+        .unwrap();
+    }
+
+    fn log_of(m: &Connection, address: u8) -> (i64, i64) {
+        m.query_row("SELECT id, at FROM logs WHERE installation = 'inst-a' AND address = ?1 ORDER BY at DESC, id DESC LIMIT 1", [address], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    #[test]
+    fn the_post_flash_check_is_the_latest_log_per_place_with_its_outcome() {
+        let (dir, m) = fixture("ctx-post-flash");
+        let (l0, at0) = log_of(&m, 0);
+        add_outcome(&m, l0, "inst-a", 0, at0, "[10,86]", "[{\"group\":0,\"before\":24,\"after\":56}]");
+        let (l1, at1) = log_of(&m, 1);
+        add_outcome(&m, l1, "inst-a", 1, at1, "[10]", "[]");
+        // a later attempt at place 1 without an outcome: its outcome is unknown, never the earlier one's
+        m.execute("INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', 1, ?1, 'flash', 'failed', 'later.log', '16.06.13')", [at1 + 10]).unwrap();
+        let v = post_flash_check(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
+        let p = v["places"].as_array().unwrap();
+        assert_eq!(p.iter().map(|x| x["address"].as_u64().unwrap()).collect::<Vec<_>>(), vec![0, 1]);
+        let o = &p[0]["outcome"];
+        assert_eq!((o["erase_sent"].as_bool(), o["transfer_ok"].as_bool(), o["identity"].as_str(), o["board"].as_str(), o["verdict"].as_str()), (Some(true), Some(true), Some("match"), Some("same"), Some("differs")));
+        assert_eq!((o["changed_parameters"].clone(), o["changed_switches"].clone()), (json!([10, 86]), json!([{ "group": 0, "before": 24, "after": 56 }])));
+        assert_eq!((o["soc_delta_pct"].as_f64(), o["full_delta_ah"].as_f64(), o["cycles_delta"].as_i64(), o["proof"].as_str()), (Some(-52.3), Some(-0.5), Some(0), Some("stored")));
+        assert_eq!((o["series"]["run"].as_u64(), o["series"]["stopped_here"].as_str()), (Some(11), Some("unclean")));
+        assert_eq!((o["recheck"]["verdict"].as_str(), o["recheck"]["identity"].as_str()), (Some("same"), Some("match")));
+        assert_eq!((p[1]["log"]["result"].as_str(), p[1]["outcome"].is_null()), (Some("failed"), true));
+        // firmware_logs carries the outcome where there is one
+        let logs = super::super::inst::firmware_logs(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
+        let with: Vec<(u64, bool)> = logs["logs"].as_array().unwrap().iter().map(|l| (l["address"].as_u64().unwrap(), l["outcome"].is_object())).collect();
+        assert_eq!(with, vec![(1, false), (1, true), (0, true)]);
+    }
+
+    #[test]
+    fn an_outcome_of_another_installation_or_malformed_arrays_never_pass() {
+        let (dir, m) = fixture("ctx-post-flash-other");
+        let (l0, at0) = log_of(&m, 0);
+        // the row names another installation (or another time): not this log's
+        m.execute("DELETE FROM flash_outcome", []).unwrap();
+        add_outcome(&m, l0, "inst-b", 0, at0, "[1]", "[]");
+        let v = post_flash_check(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value;
+        assert!(v["places"][0]["outcome"].is_null());
+        m.execute("DELETE FROM flash_outcome", []).unwrap();
+        add_outcome(&m, l0, "inst-a", 0, at0 + 1, "[1]", "[]");
+        assert!(post_flash_check(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value["places"][0]["outcome"].is_null());
+        m.execute("DELETE FROM flash_outcome", []).unwrap();
+        add_outcome(&m, l0, "inst-a", 0, at0, "[1, 99, \"Private Name\"]", "[{\"group\":9,\"before\":1,\"after\":2}]");
+        m.execute("UPDATE flash_outcome SET identity = 'Private Name', stage = 'Private stage'", []).unwrap();
+        let o = post_flash_check(&ctx(&dir), &json!({ "installation": "inst-a" })).unwrap().value["places"][0]["outcome"].clone();
+        assert_eq!((o["changed_parameters"].clone(), o["changed_switches"].clone(), o["identity"].as_str(), o["stage"].as_str()), (Value::Null, Value::Null, Some("unknown"), Some("unknown")));
+        assert!(!o.to_string().contains("Private"));
+        let mut c = ctx(&dir);
+        c.policy.scope = crate::policy::Scope::Only { installations: ["inst-b".to_string()].into() };
+        assert_eq!(post_flash_check(&c, &json!({ "installation": "inst-a" })).err().unwrap().code, Code::UnknownInstallation);
+    }
+
+    /// A hundred logs, each with the largest outcome (87 parameters, 8 switch bytes, a recheck of the same): a page of
+    /// firmware_logs stops within the caps and continues; the post-flash check of 16 such places fits.
+    #[test]
+    fn the_worst_outcomes_fit() {
+        let (dir, m) = fixture("ctx-outcome-worst");
+        let params = json!((0..87).collect::<Vec<_>>()).to_string();
+        let switches = json!((0..8).map(|g| json!({ "group": g, "before": 255, "after": 254 })).collect::<Vec<_>>()).to_string();
+        m.execute_batch("DELETE FROM logs; DELETE FROM flash_outcome;").unwrap();
+        for i in 0..100i64 {
+            m.execute("INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', ?1, ?2, 'flash', 'differs', ?3, 'EMU1101-EXT Full 1.6.8')", rusqlite::params![i % 16, 1_700_000_000_000i64 + i, format!("w{i}.log")]).unwrap();
+            let id = m.last_insert_rowid();
+            add_outcome(&m, id, "inst-a", (i % 16) as u8, 1_700_000_000_000i64 + i, &params, &switches);
+            m.execute("UPDATE flash_outcome SET recheck_params = params, recheck_switches = switches, recheck_verdict = 'differs' WHERE log = ?1", [id]).unwrap();
+        }
+        let c = ctx(&dir);
+        let mut args = json!({ "installation": "inst-a", "limit": 100 });
+        let mut n = 0;
+        loop {
+            let v = super::super::inst::firmware_logs(&c, &args).unwrap().value;
+            crate::mcp::size::assert_fits("firmware_logs", &v);
+            n += v["logs"].as_array().unwrap().len();
+            match v["cursor"].as_str() {
+                Some(cur) => args["cursor"] = json!(cur),
+                None => break,
+            }
+        }
+        assert_eq!(n, 100);
+        let v = post_flash_check(&c, &json!({ "installation": "inst-a" })).unwrap().value;
+        assert_eq!(v["places"].as_array().unwrap().len(), 16);
+        assert_eq!(v["places"][0]["outcome"]["recheck"]["changed_parameters"].as_array().unwrap().len(), 87);
+        crate::mcp::size::assert_fits("post_flash_check", &v);
     }
 }

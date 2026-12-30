@@ -377,14 +377,29 @@ pub fn firmware_logs(ctx: &Ctx, args: &Value) -> Res<Out> {
     let rows = store::logs(&m.conn, &inst.id, before, hwm, limit + 1)?;
     let mut items = vec![];
     let mut next = None;
+    // an outcome makes an item large: the page also ends where the next one would not fit
+    let mut budget = Budget::new(1024);
     for (i, l) in rows.iter().enumerate() {
-        if i == limit {
-            let p = &rows[i - 1];
-            next = Some(Cursor { tool: "firmware_logs".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter: 0, key: vec![p.at, p.id], hwm }.encode());
-            break;
+        m.deadline.check()?;
+        let item = if i < limit {
+            let outcome = store::outcome(&m.conn, &inst.id, l)?;
+            Some(json!({ "address": l.address, "t": out::t(l.at), "t_ms": l.at, "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS),
+                "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS),
+                "outcome": outcome.as_ref().map(super::context::outcome_json) }))
+        } else {
+            None
+        };
+        match item {
+            Some(item) if budget.take(&item) => items.push(item),
+            _ => {
+                if i == 0 {
+                    return Err(Fail::new(Code::RangeTooLarge, 149));
+                }
+                let p = &rows[i - 1];
+                next = Some(Cursor { tool: "firmware_logs".into(), inst: inst.id.clone(), scope: ctx.policy.scope_tag(), filter: 0, key: vec![p.at, p.id], hwm }.encode());
+                break;
+            }
         }
-        items.push(json!({ "address": l.address, "t": out::t(l.at), "t_ms": l.at, "kind": catalog::known(Some(&l.kind), catalog::LOG_KINDS),
-            "release": catalog::release(l.release.as_deref()), "result": catalog::known(l.result.as_deref(), catalog::LOG_RESULTS) }));
     }
     Ok(Out { value: json!({ "logs": items, "cursor": next }), insts: vec![inst.id], live: false })
 }

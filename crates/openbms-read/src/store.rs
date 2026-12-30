@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub const QUERIES: &[&str] = &[
     Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
     Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG, Q_MASTER_READ, Q_PATCH_PROOF, Q_HARD_STOP, Q_EXPECTED, Q_FIRMWARE_SEEN, Q_SNAPSHOT_PATCH, Q_PENDING,
-    Q_DIAGNOSIS,
+    Q_DIAGNOSIS, Q_LATEST_LOGS, Q_OUTCOME,
 ];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
@@ -621,6 +621,118 @@ pub fn read_under(text: &str) -> Option<ReadUnder> {
     })
 }
 
+/// The newest log of each place of an installation (any result, also one without an outcome).
+const Q_LATEST_LOGS: &str = "SELECT id, address, at, kind, release, result FROM (
+    SELECT id, address, at, kind, release, result, ROW_NUMBER() OVER (PARTITION BY address ORDER BY at DESC, id DESC) AS newest FROM logs
+    WHERE installation = ?1 AND address BETWEEN 0 AND 15) WHERE newest = 1 ORDER BY address LIMIT 16";
+/// The outcome of exactly this log: the same row, installation, place and time; its arrays bounded.
+pub const MAX_OUTCOME_ARRAY: i64 = 4096;
+const Q_OUTCOME: &str = "SELECT o.attempt, o.run, o.run_stop, o.erase_sent, o.transfer_ok, o.stage, o.pending, o.identity, o.board, o.verdict,
+    CASE WHEN length(CAST(o.params AS BLOB)) <= ?5 THEN o.params END, CASE WHEN length(CAST(o.switches AS BLOB)) <= ?5 THEN o.switches END,
+    o.charge, o.soc_delta, o.full_delta, o.cycles_delta, o.proof, o.recheck_at, o.recheck_verdict, o.recheck_identity,
+    CASE WHEN length(CAST(o.recheck_params AS BLOB)) <= ?5 THEN o.recheck_params END, CASE WHEN length(CAST(o.recheck_switches AS BLOB)) <= ?5 THEN o.recheck_switches END,
+    o.recheck_charge
+  FROM flash_outcome o JOIN logs l ON l.id = o.log AND l.installation = o.installation AND l.address = o.address AND l.at = o.log_at
+  WHERE o.log = ?1 AND o.installation = ?2 AND o.address = ?3 AND o.log_at = ?4";
+
+pub fn latest_logs(c: &Connection, inst: &str) -> Res<Vec<Log>> {
+    let mut st = c.prepare_cached(Q_LATEST_LOGS).or_fail()?;
+    let rows = st.query_map([inst], log_row).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
+    Ok(rows)
+}
+
+/// What a post-flash comparison found, as kept: typed words from their lists (`unknown` otherwise), arrays only of
+/// the writer's shape (else None).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct OutcomeCheck {
+    pub identity: Option<&'static str>,
+    pub verdict: Option<&'static str>,
+    pub params: Option<Vec<u8>>,
+    pub switches: Option<Vec<(u8, u8, u8)>>,
+    pub charge: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Outcome {
+    pub attempt: i64,
+    pub run: Option<i64>,
+    pub run_stop: Option<&'static str>,
+    pub erase_sent: bool,
+    pub transfer_ok: bool,
+    pub stage: Option<&'static str>,
+    pub pending: bool,
+    pub identity: &'static str,
+    pub board: &'static str,
+    pub check: OutcomeCheck,
+    pub soc_delta: Option<i64>,
+    pub full_delta: Option<i64>,
+    pub cycles_delta: Option<i64>,
+    pub proof: &'static str,
+    pub recheck_at: Option<i64>,
+    pub recheck: OutcomeCheck,
+}
+
+pub const OUTCOME_IDENTITIES: &[&str] = &["match", "mismatch", "unchecked"];
+pub const OUTCOME_BOARDS: &[&str] = &["same", "changed", "unchecked"];
+pub const OUTCOME_VERDICTS: &[&str] = &["same", "differs", "incomplete"];
+pub const OUTCOME_STAGES: &[&str] = &["preflight", "bootloader", "erase", "block", "finalize", "app_restart", "post_check"];
+pub const OUTCOME_STOPS: &[&str] = &["unclean", "failed", "pending", "mismatch"];
+pub const OUTCOME_PROOFS: &[&str] = &["none", "stored", "failed", "absent"];
+
+/// Changed parameter indices: an array of at most 87 indices below 87, else None.
+fn indices(t: Option<String>) -> Option<Vec<u8>> {
+    let v: Vec<serde_json::Value> = serde_json::from_str(&t?).ok()?;
+    if v.len() > 87 {
+        return None;
+    }
+    v.iter().map(|x| x.as_u64().filter(|i| *i < 87).map(|i| i as u8)).collect()
+}
+
+/// Changed switch bytes: at most 8 `{group 0..7, before, after}`, else None.
+fn switch_bytes(t: Option<String>) -> Option<Vec<(u8, u8, u8)>> {
+    let v: Vec<serde_json::Value> = serde_json::from_str(&t?).ok()?;
+    if v.len() > 8 {
+        return None;
+    }
+    let byte = |x: &serde_json::Value| x.as_u64().and_then(|b| u8::try_from(b).ok());
+    v.iter().map(|x| Some((byte(&x["group"]).filter(|g| *g < 8)?, byte(&x["before"])?, byte(&x["after"])?))).collect()
+}
+
+/// The outcome of this very log (row, installation, place, time), parsed strictly; None: none kept for it.
+pub fn outcome(c: &Connection, inst: &str, log: &Log) -> Res<Option<Outcome>> {
+    let Some(address) = log.address else { return Ok(None) };
+    let word = |w: Option<String>, list: &[&'static str]| crate::catalog::known(w.as_deref(), list);
+    let opt_word = |w: Option<String>, list: &[&'static str]| w.map(|w| crate::catalog::known(Some(&w), list));
+    c.query_row(Q_OUTCOME, params![log.id, inst, address, log.at, MAX_OUTCOME_ARRAY], |r| {
+        Ok(Outcome {
+            attempt: r.get(0)?,
+            run: r.get(1)?,
+            run_stop: opt_word(r.get(2)?, OUTCOME_STOPS),
+            erase_sent: r.get(3)?,
+            transfer_ok: r.get(4)?,
+            stage: opt_word(r.get(5)?, OUTCOME_STAGES),
+            pending: r.get(6)?,
+            identity: word(r.get(7)?, OUTCOME_IDENTITIES),
+            board: word(r.get(8)?, OUTCOME_BOARDS),
+            check: OutcomeCheck { identity: None, verdict: opt_word(r.get(9)?, OUTCOME_VERDICTS), params: indices(r.get(10)?), switches: switch_bytes(r.get(11)?), charge: r.get(12)? },
+            soc_delta: r.get(13)?,
+            full_delta: r.get(14)?,
+            cycles_delta: r.get(15)?,
+            proof: word(r.get(16)?, OUTCOME_PROOFS),
+            recheck_at: r.get(17)?,
+            recheck: OutcomeCheck {
+                verdict: opt_word(r.get(18)?, OUTCOME_VERDICTS),
+                identity: opt_word(r.get(19)?, OUTCOME_IDENTITIES),
+                params: indices(r.get(20)?),
+                switches: switch_bytes(r.get(21)?),
+                charge: r.get(22)?,
+            },
+        })
+    })
+    .optional()
+    .or_fail()
+}
+
 /// An open bootloader record of this installation (installation-bound flashes only).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pending {
@@ -668,6 +780,12 @@ mod tests {
         ("maint_expected", &["installation", "master_board", "slaves", "at"]),
         ("param_snapshots", &["patch"]),
         ("bootloader_pending", &["installation", "pack", "release", "since", "cleared", "how", "bms_serial"]),
+        (
+            "flash_outcome",
+            &["log", "installation", "address", "log_at", "attempt", "run", "run_stop", "erase_sent", "transfer_ok", "stage", "pending", "identity", "board", "verdict", "params",
+              "switches", "charge", "soc_delta", "full_delta", "cycles_delta", "proof", "recheck_at", "recheck_verdict", "recheck_identity", "recheck_params", "recheck_switches",
+              "recheck_charge"],
+        ),
         (
             "firmware_seen",
             &["installation", "address", "board", "oem_major", "oem_minor", "oem_at", "oem_source", "can_code", "can_at", "ext_state", "ext_format", "base_major", "base_minor",

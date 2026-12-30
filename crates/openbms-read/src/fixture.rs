@@ -246,7 +246,9 @@ pub fn rich(dir: &Path, policy: &str) -> i64 {
            ('inst-a', 1, 2, 16, 6, {base}, 1, 'scan', NULL, NULL, 'proven', 5, 16, 6, 13, 1, 6, 9, '1122334455667788', 254, 127, {base}, 2, 'Private source'),
            ('inst-a', 1, 77, 16, 5, 1, 1, 'scan', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
          INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES
-           ('tcp:gw.example:4196', 2, '16.06.13', {base}, 'S03', 'inst-a'), ('tcp:gw.example:4196', 3, 'Private release', {base}, NULL, NULL);"
+           ('tcp:gw.example:4196', 2, '16.06.13', {base}, 'S03', 'inst-a'), ('tcp:gw.example:4196', 3, 'Private release', {base}, NULL, NULL);
+         INSERT INTO flash_outcome(log, installation, address, log_at, attempt, run, run_stop, erase_sent, transfer_ok, stage, pending, identity, board, verdict, params, switches, proof)
+           SELECT id, installation, address, at, 1, NULL, NULL, 1, 1, NULL, 0, 'match', 'same', 'same', '[]', '[]', 'Private result' FROM logs WHERE installation = 'inst-a' AND address = 0;"
     ))
     .unwrap();
     for (clock, at) in [(Some((2026u16, 3u8, 9u8)), base), (None, base + 1)] {
