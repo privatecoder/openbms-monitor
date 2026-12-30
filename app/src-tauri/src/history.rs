@@ -1037,8 +1037,9 @@ fn insert_pack(db: &Connection, site: i64, session: i64, t: i64, address: u8, up
         tm["cycles"].as_i64(),
         cell_max,
         cell_min,
-        temps.iter().max(),
-        temps.iter().min(),
+        // an export carries the minute's extremes; else the sensors' own
+        scaled(&tm["temp_max"], 10.0).or(temps.iter().max().copied()),
+        scaled(&tm["temp_min"], 10.0).or(temps.iter().min().copied()),
         scaled(&tm["ambient_temperature"], 10.0),
         scaled(&tm["power_temperature"], 10.0),
         cells.as_deref().map(blob_u16),
@@ -1158,7 +1159,7 @@ fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Valu
     let changed = db
         .prepare_cached(&format!(
             "INSERT OR {} INTO system(t, session, n, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, site, res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault)
-             VALUES(?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             VALUES(?1, ?2, ?19, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             if keep_existing { "IGNORE" } else { "REPLACE" }
         ))?
         .execute(params![
@@ -1180,6 +1181,7 @@ fn insert_system(db: &Connection, site: i64, session: i64, t: i64, update: &Valu
         sf[0],
         sf[1],
         sf[2],
+        v["samples"].as_i64().filter(|n| *n >= 1).unwrap_or(1),
     ])?;
     Ok(changed > 0)
 }
@@ -1742,13 +1744,13 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
         .prepare(&format!(
             "SELECT t, pack, current, soc, voltage, remaining, cycles, ambient, mosfet, cells, temps, n, spread_lo, spread_hi, i_lo, i_hi,
                balancing, bal_rows, bal_n, cell_max, cell_min, res, sw_n, sw_dis, sw_chg, sw_lim, sw_heat, st_n, st_dis, st_chg, st_standby, st_off,
-               port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last FROM pack
+               port_v, port_n, full_last, soh_last, e_chg_last, e_dis_last, temp_max, temp_min FROM pack
              WHERE {in_site} AND pack IN ({pack_list}) AND t >= ?2 AND t <= ?3 ORDER BY t, pack"
         ))
         .map_err(e2s)?;
     let mut ss = db
         .prepare(&format!(
-            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault FROM system
+            "SELECT t, current, soc, voltage, ccl, dcl, cvl, cell_max, cell_min, res, dvl, dvl_n, sf_n, sf_chg_ok, sf_dis_ok, sf_fault, n FROM system
              WHERE {in_site} AND ?4 AND t >= ?2 AND t <= ?3 ORDER BY t"
         ))
         .map_err(e2s)?;
@@ -1776,6 +1778,8 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             "switches": counts(r, 22, ["dis", "chg", "lim", "heat"])?, "states": counts(r, 27, ["dis", "chg", "standby", "off"])?,
             "port_voltage": f(r.get(32)?, 100.0), "port_n": r.get::<_, Option<i64>>(33)?,
             "full_capacity_ah": f(r.get(34)?, 100.0), "soh": f(r.get(35)?, 10.0), "energy_charged_kwh": f(r.get(36)?, 10.0), "energy_discharged_kwh": f(r.get(37)?, 10.0),
+            // the extremes as stored: a minute row's coldest and warmest sensor, not those of its averaged sensors
+            "temp_max": f(r.get(38)?, 10.0), "temp_min": f(r.get(39)?, 10.0),
         });
         Ok((t, json!({ "t": t, "pack": { "address": a, "telemetry": tm, "status": null, "error": null } })))
     };
@@ -1785,6 +1789,8 @@ pub fn export(db: &Connection, site: &str, from: i64, to: i64, packs: &[u8], sys
             "current": f(r.get(1)?, 1000.0), "soc": f(r.get(2)?, 10.0), "voltage": f(r.get(3)?, 100.0),
             "charge_current_limit": f(r.get(4)?, 1000.0), "discharge_current_limit": f(r.get(5)?, 1000.0),
             "charge_voltage_limit": f(r.get(6)?, 100.0), "highest_cell_voltage": f(r.get(7)?, 1000.0), "lowest_cell_voltage": f(r.get(8)?, 1000.0),
+            // the answers a row stands for, so an imported minute row weighs as it did
+            "samples": r.get::<_, i64>(16)?,
             "res": r.get::<_, Option<i64>>(9)?, "discharge_voltage_limit": f(r.get(10)?, 100.0), "dvl_n": r.get::<_, Option<i64>>(11)?,
             "flags": match r.get::<_, Option<i64>>(12)? {
                 Some(n) => json!({ "n": n, "chg_ok": r.get::<_, Option<i64>>(13)?, "dis_ok": r.get::<_, Option<i64>>(14)?, "fault": r.get::<_, Option<i64>>(15)? }),
@@ -3307,6 +3313,48 @@ mod tests {
         h.import(&out, "inst-c").unwrap();
         assert_eq!(state_rows(&path, "inst-c"), merged);
         assert_eq!(system_state_rows(&path, "inst-c"), sys);
+    }
+
+    /// A compacted minute goes through an export and back as it was: the master's sample count (it weighs the row in
+    /// a later compaction) and the minute's coldest and warmest sensor, not those of its averaged sensors (review C7,
+    /// C12).
+    #[test]
+    fn an_export_keeps_the_masters_samples_and_the_temperature_extremes() {
+        let (path, mut h) = temp_db("extremes-export");
+        h.set_settings(Settings { enabled: true, keep_full_days: 1, ..Settings::default() }).unwrap();
+        h.connected("gw", "can");
+        let base = 10 * DAY_MS;
+        for (i, temp) in [-2.0, 22.0].into_iter().enumerate() {
+            let mut u = pack_update(2, 1.0, &[3.30, 3.31], &[]);
+            u["telemetry"]["cell_temperatures"] = json!([temp]);
+            h.pack(base + i as i64 * 10_000, 2, &u);
+        }
+        for i in 0..3 {
+            h.system(base + 1_000 + i * 10_000, &system_update(3.0 * i as f64));
+        }
+        h.maintain(base + 3 * DAY_MS);
+        let row = |path: &Path, site: &str| -> (i64, Option<i64>, Option<i64>, i64, Option<i64>) {
+            reader(path)
+                .unwrap()
+                .query_row(
+                    "SELECT p.n, p.temp_min, p.temp_max, y.n, y.current FROM pack p JOIN system y ON y.site = p.site WHERE p.site = (SELECT id FROM sites WHERE site = ?1)",
+                    [site],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .unwrap()
+        };
+        let before = row(&path, "gw");
+        assert_eq!(before, (2, Some(-20), Some(220), 3, Some(3000)));
+        let out = path.parent().unwrap().join("extremes.jsonl");
+        export(&reader(&path).unwrap(), "gw", 0, i64::MAX, &[2], true, Format::Jsonl, &out).unwrap();
+        h.import(&out, "inst-copy").unwrap();
+        assert_eq!(row(&path, "inst-copy"), before);
+        // one more answer of that minute: the imported row weighs three samples
+        h.connected("inst-copy", "can");
+        h.system(base + 50_000, &system_update(7.0));
+        h.maintain(base + 3 * DAY_MS);
+        let r = row(&path, "inst-copy");
+        assert_eq!((r.3, r.4), (4, Some(4000)));
     }
 
     /// Both ingestion paths write the step 5 columns: a live answer is one raw row with its switches, states and values
