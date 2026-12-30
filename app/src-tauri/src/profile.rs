@@ -683,16 +683,25 @@ pub async fn patch_proof_confirm(state: tauri::State<'_, AppState>, installation
     }
     let bus = state.bus.lock().map_err(|e| e.to_string())?.ok_or("not connected")?;
     let _guard = crate::control::reserve_pack_wait(&state, address, "proof")?;
-    let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
+    // one String 2 read: what it shows of the board (also an answer without a serial) and the checkable serial
+    let (seen, read) = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(match bus {
-            Bus::CanSocketBus => c.uart1_serial(bus, address, uart1::CMD_STRING2).ok().and_then(|raw| openbms_proto::serial::canonical(&raw)),
-            Bus::PackBus => match c.bms_serial_canonical(address) {
-                Ok((openbms_proto::SerialValue::Set { value, truncated: false }, true)) => Some(value),
-                _ => None,
-            },
+            Bus::CanSocketBus => {
+                let seen = bank::String2Read::of_uart1(&c.uart1_serial(bus, address, uart1::CMD_STRING2));
+                let read = seen.real();
+                (seen, read)
+            }
+            Bus::PackBus => {
+                let r = c.bms_serial_canonical(address);
+                let read = match &r {
+                    Ok((openbms_proto::SerialValue::Set { value, truncated: false }, true)) => Some(value.clone()),
+                    _ => None,
+                };
+                (bank::String2Read::of_ascii(&r), read)
+            }
         })
     })?;
-    observe_board(&state, &link, address, read.as_deref().map_or(bank::String2::NoAnswer, bank::String2::Real));
+    observe_board(&state, &link, address, seen.as_read());
     if read.as_deref() != Some(serial.as_str()) {
         return Err(uart1_refusal("changed"));
     }
@@ -1119,7 +1128,7 @@ mod tests {
         };
         // master serial not read yet (polling starts before), or another bank's: nothing, also for a known pack
         let link = fresh(&state);
-        bank::uart1_known(&state, &link, 3);
+        bank::uart1_known(&state, &link, 3, "SYN-3");
         observe_hard_stop(&state, &link, 3, &status(0x02, 0x01));
         bank::can_master_read(&state, link.gen, false);
         observe_hard_stop(&state, &link, 3, &status(0x02, 0x01));
@@ -1179,7 +1188,7 @@ mod tests {
         bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
         let m = meta(&state);
         assert_eq!((m.board.rev, m.firmware.oem.is_some()), (1, true), "kept, unbound");
-        bank::uart1_known(&state, &link, 2);
+        bank::uart1_known(&state, &link, 2, "SYN-A");
         assert_eq!(meta(&state).board.bound, Some(1));
         assert!(!meta(&state).board.checked(&t));
         bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-B"));

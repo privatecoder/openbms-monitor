@@ -132,12 +132,9 @@ pub fn firmware_due(state: &AppState, gen: u64) -> Option<(String, Vec<FirmwareD
     use openbms_read::live::{Obs, ObsSource, Slot};
     let link = crate::link_now(state);
     let inst = link.installation.clone().filter(|_| link.gen == gen)?;
-    let serials = crate::bank::bound_serials(state, gen);
-    if serials.is_empty() {
-        return None;
-    }
-    let g = state.ai_live.copy();
-    if g.link != gen {
+    // serials and cache in one picture: copied under the bank lock (bank, then cache), every guard released after
+    let (serials, g) = crate::bank::with_bound_serials(state, gen, |s| (s.clone(), state.ai_live.copy()));
+    if serials.is_empty() || g.link != gen {
         return None;
     }
     fn due<T>(o: &Option<Obs<T>>, m: &openbms_read::live::PackMeta) -> Option<(u64, i64, &'static str, T)>
@@ -149,7 +146,8 @@ pub fn firmware_due(state: &AppState, gen: u64) -> Option<(String, Vec<FirmwareD
     }
     let mut out = vec![];
     for (a, m) in &g.meta {
-        let Some(serial) = serials.get(a) else { continue };
+        // the cache's board must be the one the bank's serial names
+        let Some(serial) = serials.get(a).filter(|s| m.board.token == Some(crate::bank::board_token(s))) else { continue };
         let mut push = |slot, (seq, at_ms, source, value)| out.push(FirmwareDue { address: *a, serial: serial.clone(), rev: m.board.rev, slot, seq, at_ms, source, value });
         if let Some((s, t, src, v)) = due(&m.firmware.oem, m) {
             push(Slot::Oem, (s, t, src, SeenValue::Oem(v)));
@@ -1277,7 +1275,7 @@ mod tests {
             let link = crate::link_now(&state);
             crate::bank::begin(&state, link.gen, true, None);
             crate::bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
-            crate::bank::uart1_known(&state, &link, 2);
+            crate::bank::uart1_known(&state, &link, 2, "SYN-A");
             (state, link)
         }
 
@@ -1392,6 +1390,37 @@ mod tests {
             assert!(state.ai_live.copy().meta[&2].board.bound.is_some());
         }
 
+        /// A failed read after the address came back into the polling set binds nothing (the old verdict is kept, but no
+        /// fresh match was seen); a real Known read of the board then does.
+        #[test]
+        fn a_failed_read_never_binds_and_a_known_read_does() {
+            let (state, link) = bound("failed-reentry");
+            let poll = state.ai_live.roster(link.gen, &[]);
+            let _ = poll;
+            state.ai_live.roster(link.gen, &[2]);
+            assert_eq!(state.ai_live.copy().meta[&2].board.bound, None);
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::of(&SerialValue::NoAnswer));
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Failed, &SerialValue::NoAnswer, &SerialValue::NoAnswer);
+            let m = state.ai_live.copy().meta[&2].clone();
+            assert_eq!((m.board.bound, m.board.changed), (None, true), "no binding from a failed read");
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::Real("SYN-A"));
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Known, &set("SYN-A"), &SerialValue::NoAnswer);
+            assert!(state.ai_live.copy().meta[&2].board.bound.is_some());
+        }
+
+        /// A confirmation of board A that arrives after board B was read at the address binds nothing: the binding is
+        /// applied under the bank lock only while A is still the board seen last.
+        #[test]
+        fn a_late_confirmation_of_the_board_before_binds_nothing() {
+            let (state, link) = bound("late-confirm");
+            crate::profile::observe_board(&state, &link, 2, crate::bank::String2::Real("SYN-B"));
+            crate::bank::after_read(&state, &link, 2, &crate::bank::Identity::Known, &set("SYN-A"), &SerialValue::NoAnswer);
+            assert_eq!(state.ai_live.copy().meta[&2].board.bound, None);
+            // an observation captured for A is not stored once B was read
+            probe(&state, &link, 60);
+            assert!(firmware_due(&state, link.gen).is_none());
+        }
+
         /// A binding lost after the slots were copied and before the store was reached writes and acknowledges nothing.
         #[test]
         fn a_binding_lost_while_waiting_for_the_store_writes_nothing() {
@@ -1464,7 +1493,7 @@ mod tests {
             // a scan before the first serial read
             probe(&state, &link, 40);
             crate::bank::board_read(&state, link.gen, 2, crate::bank::String2::Real("SYN-A"));
-            crate::bank::uart1_known(&state, &link, 2);
+            crate::bank::uart1_known(&state, &link, 2, "SYN-A");
             firmware_flush(&state, link.gen);
             assert_eq!(row(&state, &inst.id), None, "made before the board was bound");
         }

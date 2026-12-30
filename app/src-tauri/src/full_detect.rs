@@ -33,6 +33,11 @@ pub(crate) trait FdIo {
     fn policy_set(&mut self, address: u8, s: &Setting) -> Result<Policy, SwitchFailure>;
     /// the pack's String 2 as a board identity; None: not checkable (no answer, not canonical, a placeholder)
     fn board(&mut self, address: u8) -> Option<String>;
+    /// The pack's String 2 as the board observation (`bank::String2Read`) and as `board`, from one read.
+    fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>) {
+        let s = self.board(address);
+        (s.clone().map_or(crate::bank::String2Read::NoAnswer, crate::bank::String2Read::Real), s)
+    }
     /// a fresh 0x47 of the pack (binary on the CAN socket, ASCII on RS485-1/2)
     fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters>;
 }
@@ -55,6 +60,11 @@ impl FdIo for Conn<'_> {
     }
     fn board(&mut self, address: u8) -> Option<String> {
         self.serial(address, uart1::CMD_STRING2).ok().and_then(|raw| serial::canonical(&raw))
+    }
+    fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>) {
+        let seen = crate::bank::String2Read::of_uart1(&self.serial(address, uart1::CMD_STRING2));
+        let serial = seen.real();
+        (seen, serial)
     }
     fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
         self.params(address)
@@ -87,6 +97,14 @@ impl FdIo for Ascii<'_> {
             Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value),
             _ => None,
         }
+    }
+    fn board_seen(&mut self, address: u8) -> (crate::bank::String2Read, Option<String>) {
+        let r = self.c.bms_serial_canonical(address);
+        let serial = match &r {
+            Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value.clone()),
+            _ => None,
+        };
+        (crate::bank::String2Read::of_ascii(&r), serial)
     }
     fn limits_read(&mut self, address: u8) -> openbms_transport::Result<Parameters> {
         self.c.parameters(address)
@@ -253,9 +271,16 @@ pub(crate) fn snapshot_session(dev: &mut impl FdIo, address: u8, detail: bool) -
 }
 
 /// The read's session: fresh 64/03 (bit 6), the pack's String 2, 64/0A, a fresh 0x47 (limits and Group0).
+#[cfg(test)]
 pub(crate) fn read_session(dev: &mut impl FdIo, address: u8, gen: u64) -> Result<FdRead, String> {
+    read_session_seen(dev, address, gen, &mut Default::default())
+}
+
+/// `read_session`, and what String 2 showed of the board in `seen`, also when the session is refused after it.
+pub(crate) fn read_session_seen(dev: &mut impl FdIo, address: u8, gen: u64, seen: &mut crate::bank::String2Read) -> Result<FdRead, String> {
     let info = announces(dev, address, CAP_FULL_DETECT)?;
-    let serial = dev.board(address);
+    let (observed, serial) = dev.board_seen(address);
+    *seen = observed;
     let policy = dev.policy_read(address).map_err(|e| read_error(dev.channel(), e))?;
     let fresh = fresh_params(dev, address).ok();
     let limits = fresh.as_ref().and_then(Limits::of);
@@ -316,7 +341,7 @@ fn check_limits(s: &Setting, fresh: Option<&Parameters>) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_session<D: FdIo + Dev>(dev: &mut D, inst: &str, address: u8, expected: &str, build_id: &str, facts: &Facts, s: &Setting) -> Session<Policy> {
     let id = identity(dev, inst, address, Expected::Board(expected), facts);
-    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, ..Default::default() };
+    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, ..Default::default() };
     let serial = match id.serial {
         Ok(s) => s,
         Err(e) => {
@@ -467,12 +492,13 @@ fn read_command(state: &AppState, address: u8, gen: u64) -> Result<FdRead, Strin
     let PackAction { guard: _guard, link, bus } = PackAction::read(state, address, "fd_read")?;
     same_link(&link, gen)?;
     let channel = on_bus(Action::ReadFullDetect, bus)?;
+    let mut seen = crate::bank::String2Read::NoAnswer;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        Ok(if channel == Channel::Uart0 { read_session(&mut Ascii { c }, address, link.gen) } else { read_session(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen) })
-    })??;
-    // None: not read in this session (no claim about the board)
-    crate::profile::observe_board(state, &link, address, read.serial.as_deref().map_or(crate::bank::String2::NoAnswer, crate::bank::String2::Real));
-    Ok(read)
+        Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, address, link.gen, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, address, link.gen, &mut seen) })
+    });
+    // what String 2 showed of the board, whether or not the session went on to its end
+    crate::profile::observe_board(state, &link, address, seen.as_read());
+    read?
 }
 
 /// „Speichern“: one explicit set of the pack's setting, read back separately. `expected`, `build_id` and `gen` are those

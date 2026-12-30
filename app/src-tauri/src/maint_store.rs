@@ -2170,6 +2170,13 @@ mod tests {
         }
         let unowned: i64 = s.db.query_row("SELECT COUNT(*) FROM bootloader_pending WHERE installation IS NOT NULL", [], |r| r.get(0)).unwrap();
         assert_eq!(unowned, 0, "a recovery record stays unowned");
+        // one owner: the replacement proof carries the boundary's own time (the reader counts it, inclusive)
+        let c = s.create_installation("C", None, vec![]).unwrap();
+        let one = SerialValue::Set { value: "SYN-ONE".into(), truncated: false };
+        s.board_seen(&c.id, 4, &one, &SerialValue::NoAnswer, 1).unwrap();
+        assert!(s.replace_image_evidence(&[(c.id.clone(), 4)], Some(("SYN-ONE", "EMU1101-EXT Full 1.6.8")), 9).unwrap());
+        let image_at: i64 = s.db.query_row("SELECT image_at FROM firmware_seen WHERE installation = ?1 AND address = 4", [&c.id], |r| r.get(0)).unwrap();
+        assert_eq!((image_at, s.patch_proof(&c.id, 4).unwrap().unwrap().at), (9, 9));
         assert!(s.all_pending().unwrap().is_empty());
     }
 

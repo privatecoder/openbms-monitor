@@ -135,6 +135,8 @@ pub struct Generation {
     pub seq: u64,
     /// the recorder as it last reported (`Recording`); shown only for this link and installation
     pub recording: Option<Recording>,
+    /// the boards (address, token) the app read 0x51 of once on this link (`ai_live::Cache::claim_oem_read`)
+    pub oem_asked: std::collections::BTreeSet<(u8, u64)>,
 }
 
 /// The recorder's state, as `history.rs` reports it on every row written and on every change of target, hold,
@@ -172,7 +174,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default() }
     }
 }
 
@@ -279,6 +281,8 @@ pub struct BoardRev {
     pub rev: u64,
     pub bound: Option<u64>,
     pub changed: bool,
+    /// a token of the String 2 the bank saw last at the address (`bank::board_token`; never the serial itself)
+    pub token: Option<u64>,
 }
 
 impl BoardRev {
@@ -294,8 +298,6 @@ impl BoardRev {
 pub struct PackMeta {
     pub board: BoardRev,
     pub firmware: Firmware,
-    /// the app read 0x51 once on this link after the board was bound (the OEM version for `firmware_seen`)
-    pub oem_asked: bool,
 }
 
 /// One slot of a firmware observation the store keeps (`firmware_seen`), acknowledged on its own.
@@ -443,6 +445,22 @@ pub fn narrow(v: &mut Value, policy: &Policy) {
     }
     if let Some(list) = v.get_mut("firmware").and_then(Value::as_array_mut) {
         list.retain(|e| e["covered"] == true);
+        // the neutral references of unlisted builds numbered again by first appearance among what is left, equal ones
+        // equal: a hidden entry leaves no trace in them
+        let mut seen: Vec<String> = vec![];
+        for e in list.iter_mut() {
+            if let Some(r) = e.get_mut("ext").and_then(|x| x.get_mut("build_ref")).filter(|r| r.is_string()) {
+                let old = r.as_str().unwrap_or_default().to_string();
+                let n = match seen.iter().position(|s| *s == old) {
+                    Some(n) => n,
+                    None => {
+                        seen.push(old);
+                        seen.len() - 1
+                    }
+                };
+                *r = json!(format!("unlisted-{}", n + 1));
+            }
+        }
     }
 }
 
@@ -983,7 +1001,7 @@ mod tests {
         g.meta.insert(1, ext(1, ExtSeen::Proven(info("4558540510060D0106091122334455667788FE007F"))));
         g.meta.insert(2, ext(2, ExtSeen::Negative(Some(info("4558540510060D0104091122334455667788FE000F")))));
         g.meta.insert(3, ext(3, ExtSeen::Negative(None)));
-        let mut m = PackMeta { board: BoardRev { rev: 1, bound: Some(1), changed: false }, ..Default::default() };
+        let mut m = PackMeta { board: BoardRev { rev: 1, bound: Some(1), changed: false, token: None }, ..Default::default() };
         m.firmware.oem = Some(Obs::new((16, 6), t(4, 1), ObsSource::Scan, now, 9));
         m.firmware.can = Some(Obs::new(None, t(4, 1), ObsSource::Scan, now, 9));
         g.meta.insert(4, m);
@@ -1001,6 +1019,37 @@ mod tests {
         assert!(!text.contains("1122334455667788") && !text.contains("CAN:"), "{text}");
         // metadata adds no answering pack
         assert_eq!(s["packs"].as_array().unwrap().len(), 2);
+    }
+
+    /// A hidden lower address with another unlisted build changes nothing of the restricted body: references are
+    /// numbered among what is left, also when a full-scope body is narrowed before publication.
+    #[test]
+    fn hidden_entries_leave_no_trace_in_the_build_references() {
+        use crate::catalog::ExtSeen;
+        let now = Instant::now();
+        let only_a = Policy { enabled: true, scope: crate::policy::Scope::Only { installations: ["a".to_string()].into() }, ..Policy::default() };
+        let all = Policy { enabled: true, ..Policy::default() };
+        let body = |hidden: bool| {
+            let mut g = gen_with(Some("a"), Bank::Confirmed);
+            g.roster = vec![1];
+            let mut put = |a: u8, hex: &str| {
+                let mut m = PackMeta::default();
+                m.firmware.ext = Some(Obs::new(ExtSeen::Proven(info(hex)), Ticket { link: 7, poll: None, address: a, board_rev: 0, seq: 1 }, ObsSource::PackProbe, now, 5));
+                g.meta.insert(a, m);
+            };
+            if hidden {
+                put(0, "4558540510060D0106091122334455667799FE007F");
+            }
+            put(1, "4558540510060D0106091122334455667788FE007F");
+            let mut full = snapshot(&g, &all, now);
+            narrow(&mut full, &only_a);
+            (snapshot(&g, &only_a, now)["firmware"].clone(), full["firmware"].clone())
+        };
+        let (with, with_narrowed) = body(true);
+        let (without, _) = body(false);
+        assert_eq!(with, without);
+        assert_eq!(with_narrowed, without);
+        assert_eq!(with[0]["ext"]["build_ref"], "unlisted-1");
     }
 
     #[test]

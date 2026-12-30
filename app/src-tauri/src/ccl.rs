@@ -36,6 +36,12 @@ pub(crate) trait CclIo {
     /// the master's String 2 as a board identity (binary A4 on the CAN socket, ASCII A4 on RS485-1/2); None: not
     /// checkable (no answer, not canonical, a placeholder)
     fn master_serial(&mut self) -> Option<String>;
+    /// The master's String 2 as the board observation (`bank::String2Read`: a real serial, an answer without one, none)
+    /// and as the session's checkable serial (`master_serial`), from one read.
+    fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
+        let s = self.master_serial();
+        (s.clone().map_or(crate::bank::String2Read::NoAnswer, crate::bank::String2Read::Real), s)
+    }
 }
 
 impl CclIo for Conn<'_> {
@@ -53,6 +59,11 @@ impl CclIo for Conn<'_> {
     }
     fn master_serial(&mut self) -> Option<String> {
         self.serial(MASTER, uart1::CMD_STRING2).ok().and_then(|raw| serial::canonical(&raw))
+    }
+    fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
+        let seen = crate::bank::String2Read::of_uart1(&self.serial(MASTER, uart1::CMD_STRING2));
+        let serial = seen.real();
+        (seen, serial)
     }
 }
 
@@ -79,6 +90,14 @@ impl CclIo for Ascii<'_> {
             Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value),
             _ => None,
         }
+    }
+    fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
+        let r = self.c.bms_serial_canonical(MASTER);
+        let serial = match &r {
+            Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value.clone()),
+            _ => None,
+        };
+        (crate::bank::String2Read::of_ascii(&r), serial)
     }
 }
 
@@ -136,9 +155,16 @@ fn announces(dev: &mut impl CclIo) -> Result<ExtInfo, String> {
 }
 
 /// The read's port session on either channel: fresh 64/03, the master's String 2, 64/07.
+#[cfg(test)]
 pub(crate) fn read_session(dev: &mut impl CclIo) -> Result<CclRead, String> {
+    read_session_seen(dev, &mut Default::default())
+}
+
+/// `read_session`, and what String 2 showed of the board in `seen`, also when the session is refused after it.
+pub(crate) fn read_session_seen(dev: &mut impl CclIo, seen: &mut crate::bank::String2Read) -> Result<CclRead, String> {
     announces(dev)?;
-    let serial = dev.master_serial();
+    let (observed, serial) = dev.master_seen();
+    *seen = observed;
     let step = dev.ccl_read(MASTER).map_err(|e| read_error(dev.channel(), e))?;
     Ok(CclRead { step, serial })
 }
@@ -178,7 +204,7 @@ pub(crate) fn not_ready(channel: Channel, fw: &access::Facts) -> Option<String> 
 /// Group0 bit 0, one 64/08, then a separate 64/07. Every refusal before the 64/08 sends nothing that changes the pack.
 pub(crate) fn write_session<D: CclIo + Dev>(dev: &mut D, inst: &str, expected: &str, facts: &Facts, value: u8) -> Session<CclSaved> {
     let id = identity(dev, inst, MASTER, Expected::Board(expected), facts);
-    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, ..Default::default() };
+    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, ..Default::default() };
     let serial = match id.serial {
         Ok(s) => s,
         Err(e) => {
@@ -287,12 +313,13 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     crate::bms_io_allowed(&state)?;
     let PackAction { guard: _guard, link, bus } = PackAction::read(&state, MASTER, "ccl_read")?;
     let channel = on_bus(Action::ReadCclStep, bus)?;
+    let mut seen = crate::bank::String2Read::NoAnswer;
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
-        Ok(if channel == Channel::Uart0 { read_session(&mut Ascii { c }) } else { read_session(&mut Conn { c, bus: Bus::CanSocketBus }) })
-    })??;
-    // None: not read in this session (no claim about the board)
-    crate::profile::observe_board(&state, &link, MASTER, read.serial.as_deref().map_or(crate::bank::String2::NoAnswer, crate::bank::String2::Real));
-    Ok(read)
+        Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, &mut seen) })
+    });
+    // what String 2 showed of the board, whether or not the session went on to its end
+    crate::profile::observe_board(&state, &link, MASTER, seen.as_read());
+    read?
 }
 
 /// „Speichern“: one explicit set of the master's setting (`value` 1..=20, an integer), read back separately.
@@ -367,6 +394,15 @@ mod tests {
             }
             self.sent.push("A4".into());
             self.bank.strings2.get(&MASTER).cloned().flatten().and_then(|raw| serial::canonical(&raw))
+        }
+        fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
+            if self.channel == Channel::Uart1 {
+                let seen = crate::bank::String2Read::of_uart1(&self.bank.serial(MASTER, uart1::CMD_STRING2));
+                let serial = seen.real();
+                return (seen, serial);
+            }
+            let s = self.master_serial();
+            (s.clone().map_or(crate::bank::String2Read::NoAnswer, crate::bank::String2Read::Real), s)
         }
         fn ext_info(&mut self, address: u8) -> openbms_transport::Result<ExtInfo> {
             assert_eq!(address, MASTER, "only the master is asked");
@@ -485,6 +521,26 @@ mod tests {
         assert_eq!((e["error"].as_str(), e["now"].as_u64()), (Some("ccl-readback-differs"), Some(1)));
         let mut d = script(0xFF, Ok(step(10)), vec![Err(E::Timeout(Duration::from_millis(1)))]);
         assert_eq!(err(&save_as(&mut d, 10))["error"], "ccl-readback-failed");
+    }
+
+    /// What String 2 showed of the board leaves the read session also when the session is refused after it: a blank
+    /// String 2 then a silent 64/07 still reports the blank board; no answer reports nothing.
+    #[test]
+    fn the_board_seen_leaves_a_refused_read_session() {
+        let mut d = script(0x00, Ok(step(1)), vec![Err(E::Timeout(Duration::from_millis(1)))]);
+        d.bank.strings2.insert(MASTER, Some(vec![b' '; 30]));
+        let mut seen = crate::bank::String2Read::NoAnswer;
+        assert!(read_session_seen(&mut d, &mut seen).is_err());
+        assert_eq!(seen, crate::bank::String2Read::Blank);
+        let mut d = script(0x00, Ok(step(1)), vec![Ok(step(3))]);
+        let mut seen = crate::bank::String2Read::NoAnswer;
+        assert_eq!(read_session_seen(&mut d, &mut seen).unwrap().serial.as_deref(), Some("SYN-M"));
+        assert_eq!(seen, crate::bank::String2Read::Real("SYN-M".into()));
+        let mut d = script(0x00, Ok(step(1)), vec![Ok(step(3))]);
+        d.bank.strings2.remove(&MASTER);
+        let mut seen = crate::bank::String2Read::Blank;
+        let _ = read_session_seen(&mut d, &mut seen);
+        assert_eq!(seen, crate::bank::String2Read::NoAnswer, "no answer decides nothing");
     }
 
     #[test]
