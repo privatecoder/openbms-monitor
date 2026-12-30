@@ -11,7 +11,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 pub const QUERIES: &[&str] = &[
     Q_INSTALLATIONS, Q_BOARDS, Q_ALIAS, Q_CELL_TYPES, Q_LAYOUT, Q_DEVICES, Q_SNAPSHOTS, Q_SNAPSHOT, Q_SNAPSHOT_PLACE, Q_SNAPSHOT_PLACES, Q_SHOWN_OF, Q_SHOWN_ANY, Q_DECISIVE,
     Q_STORED_READ, Q_ARCHIVE, Q_ARCHIVE_STATS, Q_LOGS, Q_COUNTS, Q_LAST_LOG, Q_MASTER_READ, Q_PATCH_PROOF, Q_HARD_STOP, Q_EXPECTED, Q_FIRMWARE_SEEN, Q_SNAPSHOT_PATCH, Q_PENDING,
-    Q_BOARD_SERIALS,
 ];
 
 const Q_INSTALLATIONS: &str = "SELECT id, created, archived FROM installations ORDER BY created, rowid LIMIT ?1";
@@ -24,12 +23,12 @@ const Q_ALIAS: &str = "SELECT EXISTS(SELECT 1 FROM serial_alias WHERE board = ?1
 pub const MAX_INSTALLATIONS: usize = 1000;
 pub const MAX_BOARDS: usize = 500;
 /// Stored JSON is bounded in SQL before it is copied or decoded: an assignment is a few bytes, the devices setting a
-/// few KiB.
+/// few KiB. Bounds count bytes (`length(CAST(x AS BLOB))`): `length` of a text counts characters up to a NUL.
 pub const MAX_CELL_TYPE: i64 = 4096;
 pub const MAX_DEVICES: i64 = 1024 * 1024;
-const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installation = ?1 AND length(cell_type) <= ?2 ORDER BY address";
+const Q_CELL_TYPES: &str = "SELECT address, cell_type FROM place WHERE installation = ?1 AND length(CAST(cell_type AS BLOB)) <= ?2 ORDER BY address";
 const Q_LAYOUT: &str = "SELECT groups, pairs FROM layout WHERE installation = ?1";
-const Q_DEVICES: &str = "SELECT length(data) <= ?2, CASE WHEN length(data) <= ?2 THEN data END FROM devices WHERE installation = ?1";
+const Q_DEVICES: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END FROM devices WHERE installation = ?1";
 const Q_SNAPSHOTS: &str = "SELECT id, address, bms_serial, at, kind FROM param_snapshots WHERE installation = ?1 AND (?2 IS NULL OR address = ?2)
   AND (at < ?3 OR (at = ?3 AND id < ?4)) AND id <= ?5 ORDER BY at DESC, id DESC LIMIT ?6";
 const Q_SNAPSHOT: &str = "SELECT id, address, bms_serial, at, kind, block FROM param_snapshots WHERE id = ?1 AND installation = ?2";
@@ -61,17 +60,23 @@ const Q_LAST_LOG: &str = "SELECT id, address, at, kind, release, result FROM log
 pub const MAX_MASTER_READ: i64 = 16 * 1024;
 pub const MAX_PATCH: i64 = 4 * 1024;
 pub const MAX_FIRMWARE_ROWS: usize = 500;
-const Q_MASTER_READ: &str = "SELECT length(data) <= ?2, CASE WHEN length(data) <= ?2 THEN data END, marker_on, at FROM master_read WHERE installation = ?1";
+const Q_MASTER_READ: &str = "SELECT length(CAST(data AS BLOB)) <= ?2, CASE WHEN length(CAST(data AS BLOB)) <= ?2 THEN data END, marker_on, at FROM master_read WHERE installation = ?1";
 const Q_PATCH_PROOF: &str = "SELECT address, bms_serial, release, source, at FROM patch_proof WHERE installation = ?1 ORDER BY address";
 const Q_HARD_STOP: &str = "SELECT address, board, bms_serial, at FROM hard_stop_seen WHERE installation = ?1 AND observed = 1 ORDER BY address";
 const Q_EXPECTED: &str = "SELECT master_board, slaves, at FROM maint_expected WHERE installation = ?1";
 const Q_FIRMWARE_SEEN: &str = "SELECT address, board, oem_major, oem_minor, oem_at, oem_source, can_code, can_at, ext_state, ext_format, base_major, base_minor, base_rev,
-  patch_major, patch_minor, patch_rev, build_id, image_flags, read_caps, ext_at, ext_source FROM firmware_seen WHERE installation = ?1 ORDER BY address, board LIMIT ?2";
-const Q_SNAPSHOT_PATCH: &str = "SELECT length(patch) <= ?3, CASE WHEN length(patch) <= ?3 THEN patch END FROM param_snapshots WHERE id = ?1 AND installation = ?2";
-/// Only records an installation-bound flash wrote for this installation (step 16), still open; never the endpoint.
-const Q_PENDING: &str = "SELECT pack, release, since, cleared, how, bms_serial FROM bootloader_pending WHERE installation = ?1 AND cleared IS NULL ORDER BY pack, id LIMIT 64";
-const Q_BOARD_SERIALS: &str = "SELECT b.address, b.bms_serial FROM boards b WHERE b.installation = ?1
-  UNION SELECT b.address, a.serial FROM serial_alias a JOIN boards b ON b.id = a.board WHERE b.installation = ?1";
+  patch_major, patch_minor, patch_rev, build_id, image_flags, read_caps, ext_at, ext_source, image_at FROM firmware_seen WHERE installation = ?1 ORDER BY address, board LIMIT ?2";
+const Q_SNAPSHOT_PATCH: &str = "SELECT length(CAST(patch AS BLOB)) <= ?3, CASE WHEN length(CAST(patch AS BLOB)) <= ?3 THEN patch END FROM param_snapshots WHERE id = ?1 AND installation = ?2";
+/// Only records an installation-bound flash wrote for this installation (step 16), still open, and applicable: without a
+/// String 2, or with one that is a board (or an alias of one) of this installation at that address; of those the
+/// newest per address. Never the endpoint.
+const Q_PENDING: &str = "SELECT pack, release, since, bms_serial FROM (
+    SELECT pack, release, since, bms_serial, ROW_NUMBER() OVER (PARTITION BY pack ORDER BY id DESC) AS newest FROM bootloader_pending p
+    WHERE installation = ?1 AND cleared IS NULL AND (how IS NULL OR how IN ('flashed', 'preflight', 'answered', 'confirmed'))
+      AND (bms_serial IS NULL
+        OR EXISTS (SELECT 1 FROM boards b WHERE b.installation = ?1 AND b.address = p.pack AND b.bms_serial = p.bms_serial)
+        OR EXISTS (SELECT 1 FROM serial_alias s JOIN boards b ON b.id = s.board WHERE b.installation = ?1 AND b.address = p.pack AND s.serial = p.bms_serial)))
+  WHERE newest = 1 ORDER BY pack LIMIT 64";
 
 /// An installation as the reader knows it: no name, ever. `n` numbers all installations by creation order, so a label
 /// stays the same whatever the scope.
@@ -410,7 +415,8 @@ pub fn master_read(c: &Connection, inst: &str) -> Res<Option<MasterRead>> {
     let release = match (&patch, &base, build) {
         (Some(p), Some([Some(a), Some(b), Some(r)]), Some(id)) => {
             let format = if p.len() == 3 { 5 } else { 3 };
-            crate::catalog::listed(format, [*a, *b, *r], [p[0], p[1]], id).filter(|x| p.len() == 2 || x.patch_rev == p[2]).map(|x| x.name)
+            // the one matcher of every view (`catalog::listed`, the flash crate's tuple); the reported revision is kept apart
+            crate::catalog::listed(format, [*a, *b, *r], [p[0], p[1]], id).map(|x| x.name)
         }
         _ => None,
     };
@@ -492,6 +498,8 @@ pub struct Seen {
     pub ext: Option<ExtNumbers>,
     pub ext_at: Option<i64>,
     pub ext_source: &'static str,
+    /// when the board's image may have changed last (a flash or recovery began): nothing read before counts
+    pub image_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -539,6 +547,7 @@ pub fn firmware_seen(c: &Connection, inst: &str) -> Res<Vec<Seen>> {
                 ext,
                 ext_at: r.get(19)?,
                 ext_source: crate::catalog::known(txt(20)?.as_deref(), SEEN_SOURCES),
+                image_at: r.get(21)?,
             })
         })
         .or_fail()?
@@ -606,18 +615,11 @@ pub struct Pending {
 pub fn pending(c: &Connection, inst: &str) -> Res<Vec<Pending>> {
     let mut st = c.prepare_cached(Q_PENDING).or_fail()?;
     let rows = st
-        .query_map([inst], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?)))
+        .query_map([inst], |r| Ok(Pending { pack: r.get(0)?, release: crate::catalog::release(Some(&r.get::<_, String>(1)?)), since: r.get(2)?, bms_serial: r.get(3)? }))
         .or_fail()?
         .collect::<rusqlite::Result<Vec<_>>>()
         .or_fail()?;
-    let mut st = c.prepare_cached(Q_BOARD_SERIALS).or_fail()?;
-    let known: Vec<(u8, String)> = st.query_map([inst], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?.collect::<rusqlite::Result<_>>().or_fail()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, _, _, cleared, how, _)| cleared.is_none() && how.as_deref().is_none_or(|h| ["flashed", "preflight", "answered", "confirmed"].contains(&h)))
-        .filter(|(pack, _, _, _, _, serial)| serial.as_ref().is_none_or(|s| known.iter().any(|(a, k)| a == pack && k == s)))
-        .map(|(pack, release, since, _, _, bms_serial)| Pending { pack, release: crate::catalog::release(Some(&release)), since, bms_serial })
-        .collect())
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -647,7 +649,7 @@ mod tests {
         (
             "firmware_seen",
             &["installation", "address", "board", "oem_major", "oem_minor", "oem_at", "oem_source", "can_code", "can_at", "ext_state", "ext_format", "base_major", "base_minor",
-              "base_rev", "patch_major", "patch_minor", "patch_rev", "build_id", "image_flags", "read_caps", "ext_at", "ext_source"],
+              "base_rev", "patch_major", "patch_minor", "patch_rev", "build_id", "image_flags", "read_caps", "ext_at", "ext_source", "image_at"],
         ),
     ];
 
@@ -787,6 +789,39 @@ mod tests {
         assert!(pending(&db, "i-a").unwrap().is_empty());
         // a bench or legacy record (no owner) belongs to nobody
         assert!(pending(&db, "i-c").unwrap().is_empty());
+    }
+
+    /// Bounds count bytes: a value with an early NUL or many multibyte characters is as long as its bytes.
+    #[test]
+    fn bounds_count_bytes_not_characters() {
+        let db = store("store-bytes");
+        // `{}` then a NUL and a long tail: `length()` of the text says 2
+        db.execute("INSERT INTO master_read(installation, data, marker_on, at) VALUES ('i-a', '{}' || char(0) || ?1, 0, 5)", [format!("{{\"kind\":\"patched\"{}", " ".repeat(MAX_MASTER_READ as usize))]).unwrap();
+        assert_eq!(db.query_row("SELECT length(data) FROM master_read", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert_eq!(master_read(&db, "i-a").unwrap().unwrap().kind, "unknown", "not decoded");
+        // 4 KiB of characters, 12 KiB of bytes
+        let wide = format!("{{\"cell\":\"{}\",\"parallel\":1}}", "€".repeat(MAX_CELL_TYPE as usize / 2));
+        db.execute("INSERT INTO place(installation, address, cell_type) VALUES ('i-a', 5, ?1)", [wide]).unwrap();
+        assert!(cell_types(&db, "i-a").unwrap().is_empty());
+        db.execute("INSERT INTO devices(installation, data) VALUES ('i-a', '[]' || char(0) || ?1)", [" ".repeat(MAX_DEVICES as usize)]).unwrap();
+        assert_eq!(devices(&db, "i-a").unwrap_err().code, crate::error::Code::RangeTooLarge);
+    }
+
+    /// Eligibility comes before the limit: many older contradicting records never hide a later valid one, and the
+    /// newest applicable open record of an address is the one shown.
+    #[test]
+    fn the_newest_applicable_pending_record_of_an_address() {
+        let db = store("store-pending-newest");
+        db.execute("INSERT INTO boards(id, installation, address, bms_serial, first_seen, last_seen, current_at) VALUES (10, 'i-b', 3, 'SYN-B3', 1, 2, 1)", []).unwrap();
+        for i in 0..80 {
+            db.execute("INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES ('x', 1, '16.06.13', ?1, 'SYN-OTHER', 'i-b')", [i]).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES ('x', 3, '16.06.12', 100, 'SYN-B3', 'i-b'), ('x', 3, '16.06.13', 200, NULL, 'i-b');",
+        )
+        .unwrap();
+        let p = pending(&db, "i-b").unwrap();
+        assert_eq!(p.iter().map(|p| (p.pack, p.release, p.since)).collect::<Vec<_>>(), vec![(3, "16.06.13", 200)]);
     }
 
     #[test]

@@ -550,6 +550,32 @@ fn the_overview_gives_this_installations_recording_target_and_span() {
     assert_eq!((r["packs"].clone(), r["system"].as_bool()), (json!([]), Some(true)));
 }
 
+/// The span of a long recording is two seeks per pack, never a walk over its rows.
+#[test]
+fn the_recordings_span_costs_two_seeks_whatever_its_length() {
+    let dir = crate::fixture::temp_dir("tools-span-seek");
+    crate::fixture::rich(&dir, POLICY);
+    let h = Connection::open(dir.join("history.sqlite")).unwrap();
+    let tx = h.unchecked_transaction().unwrap();
+    for i in 0..30_000i64 {
+        tx.execute("INSERT INTO pack(site, pack, t, session, n) VALUES (1, 0, ?1, 1, 1)", [-1_000_000 - i]).unwrap();
+    }
+    tx.commit().unwrap();
+    for sql in [inst::Q_PACK_FIRST, inst::Q_PACK_LAST] {
+        let mut st = h.prepare(sql).unwrap();
+        let t: i64 = st.query_row(params![1, 0], |r| r.get(0)).unwrap();
+        assert!(t == -1_000_000 - 29_999 || t > 0, "{t}");
+        assert!(st.get_status(rusqlite::StatementStatus::VmStep) < 100, "{sql}");
+    }
+    for sql in [inst::Q_SYSTEM_FIRST, inst::Q_SYSTEM_LAST] {
+        let mut st = h.prepare(sql).unwrap();
+        st.query_row([1], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(st.get_status(rusqlite::StatementStatus::VmStep) < 100, "{sql}");
+    }
+    let o = inst::installation_overview(&ctx(&dir, 10), &json!({ "installation": "inst-a" })).unwrap().value;
+    assert_eq!(o["recording"]["extrema"]["packs"][0]["first_t"], crate::mcp::out::t(-1_000_000 - 29_999));
+}
+
 #[test]
 fn a_snapshot_names_the_patch_it_was_read_under() {
     let dir = crate::fixture::temp_dir("tools-read-under");
@@ -574,7 +600,7 @@ fn a_snapshot_names_the_patch_it_was_read_under() {
     assert_eq!((cmp["snapshot"]["read_under"]["source"].as_str(), cmp["compare_to"]["read_under"]["source"].as_str()), (Some("master"), Some("flash")));
 }
 
-mod firmware_state {
+pub(crate) mod firmware_state {
     use super::*;
     use crate::mcp::tools::firmware;
 
@@ -660,6 +686,48 @@ mod firmware_state {
         assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "observed_vs_proof"));
     }
 
+    /// A board read under EXT, then flashed with only the OEM half read back: the read's patch stays shown, marked as
+    /// from before the image changed, and no longer makes the summary; a proof from after the flash does.
+    #[test]
+    fn a_read_from_before_a_flash_never_makes_the_summary() {
+        let (dir, m) = fixture("fw-before-flash");
+        let patch = json!({ "source": "master", "role": "master", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 } });
+        m.execute("UPDATE param_snapshots SET patch = ?1 WHERE address = 0", [patch.to_string()]).unwrap();
+        let read_at: i64 = m.query_row("SELECT MAX(at) FROM param_snapshots WHERE address = 0 AND kind IN ('read', 'written')", [], |r| r.get(0)).unwrap();
+        // the flash began after the read: the row holds only the OEM read-back and the boundary
+        m.execute("DELETE FROM patch_proof", []).unwrap();
+        m.execute(
+            "UPDATE firmware_seen SET ext_state = NULL, ext_format = NULL, can_code = NULL, can_at = NULL, oem_at = ?1, image_at = ?2 WHERE address = 0",
+            params![read_at + 2000, read_at + 1000],
+        )
+        .unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].is_null(), p["summary"]["oem_version"].as_str()), (Some("observed"), true, Some("16.06")));
+        assert_eq!((p["parameter_read"]["before_image_change"].as_bool(), p["parameter_read"]["t"].is_string()), (Some(true), true));
+        assert!(p["conflicts"].as_array().unwrap().iter().any(|c| c == "parameter_read_before_flash"));
+        // a proof set after the flash counts
+        m.execute("INSERT INTO patch_proof VALUES('inst-a', 0, 'SYN123456789', 'EMU1101-EXT Full 1.6.8', 'flash', ?1)", [read_at + 3000]).unwrap();
+        let p = &run(&dir)["places"][0];
+        assert_eq!((p["summary"]["basis"].as_str(), p["summary"]["release"].as_str()), (Some("proof"), Some("EMU1101-EXT Full 1.6.8")));
+        // the read's time is the snapshot's own
+        assert_eq!(p["parameter_read"]["t"], crate::mcp::out::t(read_at));
+    }
+
+    /// The same identity with only another reported revision is listed alike live, stored and in the master read (the
+    /// flash crate's tuple), and the revision is reported apart.
+    #[test]
+    fn a_revision_only_difference_is_listed_alike_everywhere() {
+        let (dir, m) = fixture("fw-revision");
+        m.execute("UPDATE firmware_seen SET patch_rev = 9 WHERE address = 0", []).unwrap();
+        m.execute("UPDATE master_read SET data = json_set(data, '$.patch', '1.6.9') WHERE installation = 'inst-a'", []).unwrap();
+        let v = run(&dir);
+        let e = &v["places"][0]["observed"]["ext"];
+        assert_eq!((e["release"].as_str(), e["patch_rev"].as_u64()), (Some("EMU1101-EXT Full 1.6.8"), Some(9)));
+        assert_eq!(v["master"]["release"], "EMU1101-EXT Full 1.6.8");
+        let live = crate::catalog::ext_view(&crate::catalog::ExtSeen::Proven(openbms_proto::ExtInfo::parse(&[0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x09, 0xDF, 0xEC, 0x54, 0x1B, 0xB3, 0x19, 0xD0, 0x39, 0xFE, 0x00, 0x7F]).unwrap()), &mut Default::default());
+        assert_eq!((live["release"].as_str(), live["patch_rev"].as_u64()), (Some("EMU1101-EXT Full 1.6.8"), Some(9)));
+    }
+
     #[test]
     fn the_result_names_its_installation_for_the_check_before_publishing() {
         let (dir, _m) = fixture("fw-scope");
@@ -670,11 +738,16 @@ mod firmware_state {
         assert_eq!(firmware::firmware_state(&c, &json!({ "installation": "inst-a" })).err().unwrap().code, Code::UnknownInstallation);
     }
 
-    /// 16 places, each with every kind of evidence and four earlier boards of unlisted builds.
-    #[test]
-    fn the_worst_case_fits() {
-        let (dir, m) = fixture("fw-size");
+    /// 16 places, each with every kind of evidence: a parameter read with its patch on the current board, a proof,
+    /// a hard stop, an open record, a log, a listed (even places) or an unlisted build, four earlier boards of unlisted
+    /// builds and more; long serials. Returns the data folder (policy `policy`).
+    pub(crate) fn worst(name: &str, policy: &str) -> std::path::PathBuf {
+        let dir = crate::fixture::temp_dir(name);
+        crate::fixture::rich(&dir, policy);
+        let m = Connection::open(dir.join("maintenance.sqlite")).unwrap();
         let tx = m.unchecked_transaction().unwrap();
+        tx.execute_batch("DELETE FROM param_snapshots;").unwrap();
+        let patch = json!({ "source": "master", "role": "pack", "release": "EMU1101-EXT Full 1.6.8", "caps": { "version": [1, 6], "flags": 254, "read_caps": 127 }, "at": 2 }).to_string();
         tx.execute_batch("DELETE FROM boards; DELETE FROM firmware_seen; DELETE FROM patch_proof; DELETE FROM bootloader_pending; DELETE FROM hard_stop_seen;").unwrap();
         for a in 0..16i64 {
             let serial = format!("SYN-WORST-{a:02}-0000");
@@ -683,6 +756,7 @@ mod firmware_state {
             tx.execute("INSERT INTO hard_stop_seen VALUES('inst-a', ?1, ?2, ?3, 1, 4)", params![a, 1000 + a, serial]).unwrap();
             tx.execute("INSERT INTO bootloader_pending(endpoint, pack, release, since, bms_serial, installation) VALUES('x', ?1, 'EMU1101-EXT Full 1.6.8', 5, ?2, 'inst-a')", params![a, serial]).unwrap();
             tx.execute("INSERT INTO logs(installation, address, at, kind, result, file, release) VALUES ('inst-a', ?1, 6, 'flash', 'ok', ?2, 'EMU1101-EXT Full 1.6.8')", params![a, format!("w{a}.log")]).unwrap();
+            tx.execute("INSERT INTO param_snapshots(installation, address, bms_serial, at, kind, block, patch) VALUES ('inst-a', ?1, ?2, 7, 'read', ?3, ?4)", params![a, serial, crate::fixture::param_block(a as u8, [0xFF; 8]), patch]).unwrap();
             for (k, board) in [1000 + a, 2000 + a, 3000 + a, 4000 + a, 5000 + a, 6000 + a].into_iter().enumerate() {
                 tx.execute(
                     "INSERT INTO firmware_seen(installation, address, board, oem_major, oem_minor, oem_at, oem_source, can_code, can_at, ext_state, ext_format, base_major, base_minor,
@@ -692,10 +766,23 @@ mod firmware_state {
                 )
                 .unwrap();
             }
+            if a % 2 == 0 {
+                // the current board runs a listed build
+                tx.execute("UPDATE firmware_seen SET base_major = 16, base_minor = 6, base_rev = 13, patch_major = 1, patch_minor = 6, patch_rev = 8, build_id = 'dfec541bb319d039', image_flags = 254 WHERE board = ?1", [1000 + a]).unwrap();
+            }
         }
         tx.commit().unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_worst_case_fits() {
+        let dir = worst("fw-size", POLICY);
         let v = run(&dir);
         assert_eq!(v["places"].as_array().unwrap().len(), 16);
+        let p = &v["places"][0];
+        assert_eq!((p["parameter_read"]["release"].as_str(), p["observed"]["ext"]["release"].as_str()), (Some("EMU1101-EXT Full 1.6.8"), Some("EMU1101-EXT Full 1.6.8")));
+        assert!(v["places"][1]["observed"]["ext"]["build_ref"].is_string());
         assert_eq!(v["places"][15]["earlier_boards"].as_array().unwrap().len(), 4);
         crate::mcp::size::assert_fits("firmware_state", &v);
     }

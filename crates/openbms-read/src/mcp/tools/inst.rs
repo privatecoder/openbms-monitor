@@ -77,6 +77,16 @@ pub fn list_installations(ctx: &Ctx, args: &Value) -> Res<Out> {
     Ok(Out { value: json!({ "installations": out, "snapshots": "independent" }), insts: ids, live: false })
 }
 
+/// One end of a recording, each by its own seek on the primary key (a combined MIN/MAX walks the whole range).
+pub const Q_PACK_FIRST: &str = "SELECT t FROM pack WHERE site = ?1 AND pack = ?2 ORDER BY t ASC LIMIT 1";
+pub const Q_PACK_LAST: &str = "SELECT t FROM pack WHERE site = ?1 AND pack = ?2 ORDER BY t DESC LIMIT 1";
+pub const Q_SYSTEM_FIRST: &str = "SELECT t FROM system WHERE site = ?1 ORDER BY t ASC LIMIT 1";
+pub const Q_SYSTEM_LAST: &str = "SELECT t FROM system WHERE site = ?1 ORDER BY t DESC LIMIT 1";
+
+fn edge(h: &crate::db::ReadTxn, sql: &str, p: impl rusqlite::Params) -> Res<Option<i64>> {
+    h.conn.query_row(sql, p, |r| r.get(0)).optional().or_fail()
+}
+
 /// The settings JSON is a few KiB; a larger one is not decoded.
 const MAX_SETTINGS: i64 = 64 * 1024;
 
@@ -84,7 +94,7 @@ const MAX_SETTINGS: i64 = 64 * 1024;
 /// target (every pack, a list or none; the master's values by its own choice or the global one) and the retention; and
 /// the extremes of what it holds per pack and of the master, by the primary key only.
 fn recording(h: &crate::db::ReadTxn, inst: &str) -> Res<Value> {
-    let raw: Option<String> = h.conn.query_row("SELECT CASE WHEN length(value) <= ?1 THEN value END FROM meta WHERE key = 'settings'", [MAX_SETTINGS], |r| r.get(0)).optional().or_fail()?.flatten();
+    let raw: Option<String> = h.conn.query_row("SELECT CASE WHEN length(CAST(value AS BLOB)) <= ?1 THEN value END FROM meta WHERE key = 'settings'", [MAX_SETTINGS], |r| r.get(0)).optional().or_fail()?.flatten();
     let s: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
     // this installation's own target only: never the keys of the others
     let target = s["targets"].get(inst);
@@ -98,12 +108,12 @@ fn recording(h: &crate::db::ReadTxn, inst: &str) -> Res<Value> {
     let mut extrema_system = Value::Null;
     if let Some(sid) = sid {
         for p in crate::query::series::site_packs(&h.conn, inst).map_err(|e| h.fail_of(&e))? {
-            let (first, last): (Option<i64>, Option<i64>) = h.conn.query_row("SELECT MIN(t), MAX(t) FROM pack WHERE site = ?1 AND pack = ?2", params![sid, p], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?;
+            let (first, last) = (edge(h, Q_PACK_FIRST, params![sid, p])?, edge(h, Q_PACK_LAST, params![sid, p])?);
             if first.is_some() {
                 extrema_packs.push(json!({ "pack": p, "first_t": out::t_opt(first), "last_t": out::t_opt(last) }));
             }
         }
-        let (first, last): (Option<i64>, Option<i64>) = h.conn.query_row("SELECT MIN(t), MAX(t) FROM system WHERE site = ?1", [sid], |r| Ok((r.get(0)?, r.get(1)?))).or_fail()?;
+        let (first, last) = (edge(h, Q_SYSTEM_FIRST, params![sid])?, edge(h, Q_SYSTEM_LAST, params![sid])?);
         if first.is_some() {
             extrema_system = json!({ "first_t": out::t_opt(first), "last_t": out::t_opt(last) });
         }

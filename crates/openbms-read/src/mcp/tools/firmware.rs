@@ -23,7 +23,8 @@ fn ext_of(s: &Seen, refs: &mut BuildRefs) -> Value {
     if let Some(e) = &s.ext {
         let fmt5 = e.format == 5;
         let hit = match (e.base, &e.build_id) {
-            ([Some(a), Some(b), Some(c)], Some(id)) => catalog::listed(e.format, [a, b, c], e.patch, id).filter(|x| !fmt5 || Some(x.patch_rev) == e.patch_rev),
+            // the one matcher of every view (the flash crate's tuple); the reported revision stays apart below
+            ([Some(a), Some(b), Some(c)], Some(id)) => catalog::listed(e.format, [a, b, c], e.patch, id),
             _ => None,
         };
         let o = v.as_object_mut().expect("an object");
@@ -128,9 +129,13 @@ pub fn firmware_state(ctx: &Ctx, args: &Value) -> Res<Out> {
             None => "unclear",
         };
         let read_under = match snap.filter(|_| snap_board == "current") {
-            Some(s) => store::snapshot_patch(&m.conn, &inst.id, s.id)?,
+            Some(s) => store::snapshot_patch(&m.conn, &inst.id, s.id)?.map(|r| (r, s.at)),
             None => None,
         };
+        // a flash or recovery of the board began after the read (or the proof): it no longer tells what runs
+        let image_at = obs.and_then(|s| s.image_at);
+        let after_image = |t: i64| image_at.is_none_or(|i| t > i);
+        let read_now = read_under.as_ref().filter(|(_, at)| after_image(*at));
         let stop = stops.iter().find(|h| h.address == a);
         let stop_current = match stop {
             Some(h) => h.board.is_some_and(mine) || store::board_of(&m.conn, &inst.id, h.bms_serial.as_deref(), current)? == "current",
@@ -145,13 +150,13 @@ pub fn firmware_state(ctx: &Ctx, args: &Value) -> Res<Out> {
 
         let obs_ext = obs.and_then(|s| s.ext_state.map(|st| (st, s)));
         let obs_release = obs.map(|s| ext_of(s, &mut BuildRefs::default())).and_then(|v| v["release"].as_str().map(String::from));
-        let proof_here = proof.filter(|_| proof_board == "current");
+        let proof_here = proof.filter(|p| proof_board == "current" && after_image(p.at));
         // `profile.rs` precedence: what the board itself showed (a negative overrides a stored proof), then the patch a
-        // read was taken under, then the proof; a log never
-        let (release, basis, t) = match (obs_ext, &read_under, proof_here) {
+        // read was taken under, then the proof, each only from after the last change of the image; a log never
+        let (release, basis, t) = match (obs_ext, read_now, proof_here) {
             (Some(("proven", s)), _, _) => (obs_release.clone(), "observed", s.ext_at),
             (Some((_, s)), _, _) => (None, "observed", s.ext_at),
-            (None, Some(r), _) => (Some(r.release.to_string()), "parameter_read", r.at),
+            (None, Some((r, at)), _) => (Some(r.release.to_string()), "parameter_read", Some(*at)),
             (None, None, Some(p)) => (Some(p.release.to_string()), "proof", Some(p.at)),
             _ => (None, if obs.and_then(|s| s.oem).is_some() { "observed" } else { "none" }, obs.and_then(|s| s.oem_at)),
         };
@@ -170,12 +175,15 @@ pub fn firmware_state(ctx: &Ctx, args: &Value) -> Res<Out> {
                 conflicts.push("flash_log_vs_observed");
             }
         }
-        if let (Some(r), Some((_, s))) = (&read_under, obs_ext) {
+        if let (Some((r, _)), Some((_, s))) = (read_now, obs_ext) {
             if s.ext.as_ref().is_some_and(|e| e.patch != r.patch_version) || s.ext_state == Some("negative") {
                 conflicts.push("parameter_read_vs_observed");
             }
         }
-        let mut earlier: Vec<&Seen> = seen.iter().filter(|s| s.address == a && !mine(s.board)).collect();
+        if read_under.is_some() && read_now.is_none() {
+            conflicts.push("parameter_read_before_flash");
+        }
+        let mut earlier: Vec<&Seen> = seen.iter().filter(|s| s.address == a && !mine(s.board) && (s.oem.is_some() || s.ext_state.is_some())).collect();
         earlier.sort_by_key(|s| std::cmp::Reverse(seen_at(s)));
         let more = earlier.len() > MAX_EARLIER;
         let earlier: Vec<Value> = earlier.iter().take(MAX_EARLIER).map(|s| {
@@ -186,10 +194,11 @@ pub fn firmware_state(ctx: &Ctx, args: &Value) -> Res<Out> {
         let place = json!({
             "address": a,
             "board": current.map(|b| json!({ "bms_serial": ctx.serial(&b.bms_serial), "first_seen_t": out::t(b.first_seen) })),
-            "observed": obs.map(|s| observed(s, &mut refs)),
+            "observed": obs.filter(|s| s.oem.is_some() || s.ext_state.is_some() || s.can_at.is_some()).map(|s| observed(s, &mut refs)),
             "can_protocol": can_of(obs),
-            "parameter_read": read_under.as_ref().map(|r| json!({ "source": r.source, "role": r.role, "release": r.release, "patch_version": format!("{}.{}", r.patch_version[0], r.patch_version[1]),
-                "image_flags": r.image_flags, "read_caps": r.read_caps, "t": out::t_opt(r.at) })),
+            "parameter_read": read_under.as_ref().map(|(r, at)| json!({ "source": r.source, "role": r.role, "release": r.release, "patch_version": format!("{}.{}", r.patch_version[0], r.patch_version[1]),
+                "image_flags": r.image_flags, "read_caps": r.read_caps, "t": out::t(*at), "before_image_change": !after_image(*at) })),
+            "image_changed_t": out::t_opt(image_at),
             "parameter_read_board": snap.map(|_| snap_board),
             "proof": proof.map(|p| json!({ "release": p.release, "source": p.source, "t": out::t(p.at), "board": proof_board })),
             "hard_stop_seen": stop.filter(|_| stop_current).map(|h| json!({ "t": out::t(h.at) })),

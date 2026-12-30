@@ -143,4 +143,4 @@ pub fn error_value(f: &Fail) -> Value {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

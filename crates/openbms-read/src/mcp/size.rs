@@ -104,7 +104,7 @@ pub fn worst_generation(now: Instant) -> Generation {
         let mut id = [0x45, 0x58, 0x54, 0x05, 0x10, 0x06, 0x0D, 0x01, 0x06, 0x63, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0x00, 0x7F];
         id[10] = a;
         let info = openbms_proto::ExtInfo::parse(&id).unwrap();
-        let mut m = PackMeta { board: BoardRev { rev: 7, bound: Some(7) }, ..Default::default() };
+        let mut m = PackMeta { board: BoardRev { rev: 7, bound: Some(7), changed: false }, ..Default::default() };
         m.firmware = Firmware {
             oem: Some(Obs::new((255, 99), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
             can: Some(Obs::new(Some(1), t, ObsSource::MasterProfile, now, i64::MAX / 4)),
@@ -113,6 +113,11 @@ pub fn worst_generation(now: Instant) -> Generation {
         g.meta.insert(a, m);
     }
     g.system.attempt(now, Some(worst_system()));
+    // the recorder of this link and installation with a full target
+    g.recording = Some(crate::live::Recording {
+        enabled: true, active: false, held: true, held_reason: Some("foreign"), link: Some(1), site: g.installation.clone(), packs: Some((0..16).collect()), system: true,
+        interval_s: 300, first_row: Some(i64::MAX / 4), last_row: Some(i64::MAX / 4), saved_packs: (0..16).collect(), saved_system: true,
+    });
     g
 }
 
@@ -131,6 +136,7 @@ fn the_worst_live_snapshot_fits_the_result_and_the_transport() {
     let policy = crate::policy::Policy { enabled: true, ..Default::default() };
     let v = crate::live::snapshot(&g, &policy, now);
     assert_eq!((v["packs"].as_array().unwrap().len(), v["firmware"].as_array().unwrap().len()), (16, 16));
+    assert!(v["recording"].is_object());
     let (bytes, _) = assert_fits("live_state", &v);
     assert!(bytes <= crate::live::MAX_RESPONSE);
 }

@@ -18,7 +18,7 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 ## Live state
 - `live_state` gives per pack the values, freshness and, only while the status is fresh, the operating state, MOSFET and heater switches, limits not normal (unknown codes listed apart), the event bytes and the alarms by severity (a key is its own `help_id`). A stale or missing status gives none of these (`status_coverage: "unknown"`), never an old value.
 - `current_a` is the effective current (the idle current while the reported one is 0); `reported_current_a` is the raw one. An energy counter of 650.0 kWh is ambiguous: the firmware sends that once the counter reaches 6500 kWh (`energy_*_saturated: true`).
-- `firmware` lists what this connection saw of each address: the OEM version (0x51), the CAN protocol by catalog code and label (an unknown text is `unknown`), and the EXT identity (`state`: proven, negative or undecided; actual flags and capabilities apart from `catalog_*`; an unlisted build only as `build_ref`). `board_checked: false` means it was seen before this connection's serial read bound the board.
+- `firmware` lists what this connection saw of each address: the OEM version (0x51), the CAN protocol by catalog code and label (an unknown text is `unknown`), and the EXT identity (`state`: proven, negative or undecided; actual flags and capabilities apart from `catalog_*`; an unlisted build only as `build_ref`). `board_checked: false` means it was seen before this connection's serial read bound the board. With a restricted share only addresses the bank check covers are listed (`covered`), none whose board just changed.
 - `recording` is the recorder of this connection and installation (target, held and why, the rows it saved); null otherwise.
 
 ## Units and signs
@@ -39,7 +39,7 @@ This server reads what OpenBMS Monitor stored about Seplos BMS V2.0 battery bank
 - Use the opaque snapshot id returned by `parameter_snapshots` or `installation_overview` for `parameter_snapshot` and `compare_to`. List again after a server restart or a scope change. Different references may identify the same snapshot.
 - Configuration: `installation_overview`, `parameter_snapshots`, `parameter_snapshot`, `cell_datasheet`.
 - The packs' own history archive: `bms_history`. Firmware updates: `firmware_logs`.
-- Which firmware a pack runs: `firmware_state` (per place on its current board: what the app saw it run, the patch its last parameter read was taken under, a version proof, a hard stop it showed, an open bootloader record, the last flash log; `summary.basis` says which counts, `conflicts` where they disagree). A flash log is never taken for running firmware. `parameter_snapshots` items carry the patch they were read under (`read_under`).
+- Which firmware a pack runs: `firmware_state` (per place on its current board: what the app saw it run, the patch its last parameter read was taken under, a version proof, a hard stop it showed, an open bootloader record, the last flash log; `summary.basis` says which counts, `conflicts` where they disagree). A flash log is never taken for running firmware, and nothing from before a flash or recovery of the board began (`image_changed_t`) counts for the summary: such a parameter read is marked `before_image_change` with the conflict `parameter_read_before_flash`. `parameter_snapshots` items carry the patch they were read under (`read_under`).
 - Background: `help_topic` with an id from the results (`help_id`) or from this guide's tools.
 
 ## Limits

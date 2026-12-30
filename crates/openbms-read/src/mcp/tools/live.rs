@@ -14,5 +14,7 @@ pub fn live_state(ctx: &Ctx, _: &Value) -> Res<Out> {
         return Ok(Out { value: crate::live::hidden(), insts: vec![], live: false });
     }
     let insts = v.get("installation").and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default();
+    let mut v = v;
+    crate::live::narrow(&mut v, &ctx.policy);
     Ok(Out { value: v, insts, live: true })
 }
