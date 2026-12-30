@@ -2,5 +2,6 @@
 //! and results to `app/src/generated/mcp.vectors.json`, and `app/src/mcp.vectors.test.ts` runs the TS originals over
 //! them, so neither side can change alone.
 
+pub mod bank;
 #[cfg(test)]
 mod vectors;

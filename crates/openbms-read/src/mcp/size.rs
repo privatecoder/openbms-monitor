@@ -128,6 +128,8 @@ pub fn worst_generation(now: Instant) -> Generation {
         packs: (0..16).map(|address| crate::live::FeedPack { address, device_known: true, identity_known: true, serials_known: true, ccl_known: true, params_source_t_ms: Some(i64::MAX / 2) }).collect() });
     g.timing = Some(crate::live::LinkTiming { adaptive: true, classes: ["ascii", "modbus", "binary"].map(|class| crate::live::TimingClass { class, samples: usize::MAX, p90_ms: Some(u64::MAX), max_ms: Some(u64::MAX), budget_ms: u64::MAX }).to_vec() });
     g.boards = (0..16).map(|a| (a, crate::live::BoardLive { verdict: "unconfirmed", why: Some("foreign"), serial_state: "real", canonical: Some(true) })).collect();
+    // one group per pack (the most group totals) and eight pairs
+    g.layout = Some(crate::live::Layout { installation: "inst-worst-case-0000000000000000".into(), groups: (0..16).map(|a| vec![a]).collect(), pairs: (0..8).map(|k| (2 * k, 2 * k + 1)).collect() });
     g.recording = Some(crate::live::Recording {
         enabled: true, active: false, held: true, held_reason: Some("foreign"), link: Some(1), site: g.installation.clone(), packs: Some((0..16).collect()), system: true,
         interval_s: 300, first_row: Some(i64::MAX / 4), last_row: Some(i64::MAX / 4), saved_packs: (0..16).collect(), saved_system: true,

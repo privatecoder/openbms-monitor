@@ -292,6 +292,11 @@ pub fn layout(c: &Connection, inst: &str) -> Res<(Vec<Vec<u8>>, Vec<Pair>)> {
     if groups.len() + pairs.len() > 2 * crate::mcp::out::MAX_BYTES {
         return Err(crate::error::Fail::new(crate::error::Code::RangeTooLarge, 85));
     }
+    Ok(parse_layout(groups, pairs))
+}
+
+/// The stored groups and pairs texts as `layout` reads them (also the app's copy for the live cache).
+pub fn parse_layout(groups: &[u8], pairs: &[u8]) -> (Vec<Vec<u8>>, Vec<Pair>) {
     let parse = |t: &[u8]| serde_json::from_slice::<serde_json::Value>(t).unwrap_or_default();
     let groups = parse(groups)
         .as_array()
@@ -310,7 +315,7 @@ pub fn layout(c: &Connection, inst: &str) -> Res<(Vec<Vec<u8>>, Vec<Pair>)> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok((groups, pairs))
+    (groups, pairs)
 }
 
 /// The stored devices setting (JSON; its names and ids are replaced before anything is returned).

@@ -723,6 +723,7 @@ pub(crate) fn take_over(state: &AppState, installation: Option<&str>) -> u64 {
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
     crate::maint::live_pending(state);
+    crate::maint::live_layout(state);
     // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
     state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);
@@ -843,6 +844,7 @@ fn new_boot(state: &AppState, installation: Option<&str>) -> u64 {
     let gen = link_now(state).gen;
     bank::begin(state, gen, false, None);
     crate::maint::live_pending(state);
+    crate::maint::live_layout(state);
     // the feed from its first message on, before any sample: what it carries and what not (`feed_v1`)
     state.ai_live.source(gen, "mqtt");
     notifications::begin(state, gen, installation);

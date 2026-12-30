@@ -225,6 +225,18 @@ pub struct Generation {
     pub timing: Option<LinkTiming>,
     /// per address what the bank decided about the board answering there (`BoardLive`)
     pub boards: BTreeMap<u8, BoardLive>,
+    /// the groups and pairs of this link's installation as the store holds them now (`Layout`)
+    pub layout: Option<Layout>,
+}
+
+/// An installation's groups (pack membership only, names never) and pairs, copied at the link's begin and on every
+/// layout write for it; shown only for that installation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Layout {
+    pub installation: String,
+    pub groups: Vec<Vec<u8>>,
+    /// (plus, minus)
+    pub pairs: Vec<(u8, u8)>,
 }
 
 /// What this link's bank check decided about the board at an address, without its serial: "known" (a board of this
@@ -427,7 +439,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default(), master: Default::default(), pending: None, notify: Default::default(), feed: None, timing: None, boards: BTreeMap::new(), layout: None }
     }
 }
 
@@ -877,6 +889,7 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
     head["notifications"] = notify(g);
     head["link_timing"] = timing(g);
     head["all_fresh_for_comparison"] = json!(all_fresh);
+    head["bank_summary"] = bank_summary(g, now);
     head["system"] = match &g.system.value {
         Some(s) => {
             let fresh = g.system.ok && g.system.received.is_some_and(|r| now.saturating_duration_since(r) <= STALE_FALLBACK);
@@ -885,6 +898,101 @@ pub fn snapshot(g: &Generation, policy: &Policy, now: Instant) -> Value {
         None => Value::Null,
     };
     head
+}
+
+/// The packs a comparison counts: the polling set, then the packs seen outside it (a feed has no set).
+fn listed(g: &Generation) -> Vec<u8> {
+    g.roster.iter().copied().chain(g.packs.keys().copied().filter(|k| !g.roster.contains(k))).collect()
+}
+
+/// The master's system values while fresh (`freshness.ts` `freshSystem`).
+fn fresh_system(g: &Generation, now: Instant) -> Option<&SystemValues> {
+    g.system.value.as_ref().filter(|_| g.system.ok && g.system.received.is_some_and(|r| now.saturating_duration_since(r) <= STALE_FALLBACK))
+}
+
+/// The fresh telemetry by address, of the listed packs.
+fn fresh_packs(g: &Generation, now: Instant) -> Vec<(u8, &Telemetry)> {
+    listed(g).into_iter().filter_map(|a| g.packs.get(&a).filter(|p| p.telemetry.fresh(now, p.interval)).and_then(|p| p.telemetry.value.as_ref()).map(|t| (a, t))).collect()
+}
+
+/// The layout of this link's installation, if the link carries it.
+fn layout_of(g: &Generation) -> Option<&Layout> {
+    g.layout.as_ref().filter(|l| g.installation.as_deref() == Some(l.installation.as_str()))
+}
+
+fn finite(x: f64, digits: i32) -> Value {
+    out::f(x.is_finite().then_some(x), digits)
+}
+
+/// The dashboard's bank totals (`bankTotals.ts`): from the master's fresh values or the sum of the fresh packs, which
+/// packs are fresh, old or silent, what the master's values cover (its profile), whether the fresh packs are its bank
+/// (by its exact roster, else the 3 % capacity heuristic) and the totals per group of the layout.
+fn bank_summary(g: &Generation, now: Instant) -> Value {
+    use crate::derive::bank;
+    let list = listed(g);
+    let fresh = fresh_packs(g, now);
+    let s = fresh_system(g, now);
+    let live: Vec<&Telemetry> = fresh.iter().map(|(_, t)| *t).collect();
+    let t = bank::bank_totals(&live, list.len(), s);
+    let (mut stale, mut missing) = (vec![], vec![]);
+    for a in list.iter().filter(|a| !fresh.iter().any(|(b, _)| b == *a)) {
+        if g.packs.get(a).is_some_and(|p| p.telemetry.received.is_some()) {
+            stale.push(*a);
+        } else {
+            missing.push(*a);
+        }
+    }
+    let profile = g.master.marker.as_ref().and_then(|m| m.value.as_ref().ok()).map(|m| (m.slaves, m.marker));
+    let source = match t.source {
+        bank::Source::Master => json!({ "kind": "master" }),
+        bank::Source::Sum { fresh, of } => json!({ "kind": "sum", "fresh": fresh, "of": of }),
+        bank::Source::None => json!({ "kind": "none" }),
+    };
+    let coverage = match t.source {
+        bank::Source::Master => bank::master_scope(profile, &list).map_or(Value::Null, |c| json!({ "kind": c.kind, "count": c.count, "of": c.of })),
+        _ => Value::Null,
+    };
+    let expected = profile.and_then(|(slaves, _)| slaves).map(|n| usize::from(n) + 1);
+    let comparable = match s {
+        Some(s) => json!({ "covers": bank::covers_bank(&fresh, &list, s, expected), "method": if expected.is_some() { "roster" } else { "capacity_3pct" } }),
+        None => json!({ "covers": null, "method": null }),
+    };
+    let groups: Vec<Value> = match layout_of(g).filter(|l| !l.groups.is_empty()) {
+        None => vec![],
+        Some(l) => {
+            // `groups.ts` `arrange`: present packs, each in its first group; the rest in one more
+            let mut used: Vec<u8> = vec![];
+            let mut out: Vec<(String, Vec<u8>)> = vec![];
+            for (i, members) in l.groups.iter().enumerate() {
+                let packs: Vec<u8> = members.iter().copied().filter(|a| list.contains(a)).fold(vec![], |mut v, a| {
+                    if !used.contains(&a) {
+                        used.push(a);
+                        v.push(a);
+                    }
+                    v
+                });
+                if !packs.is_empty() {
+                    out.push((crate::sanitize::group_label(i + 1), packs));
+                }
+            }
+            let rest: Vec<u8> = list.iter().copied().filter(|a| !used.contains(a)).collect();
+            if !rest.is_empty() {
+                out.push(("unassigned".into(), rest));
+            }
+            out.into_iter()
+                .map(|(label, packs)| {
+                    let live: Vec<&Telemetry> = fresh.iter().filter(|(a, _)| packs.contains(a)).map(|(_, t)| *t).collect();
+                    let gt = bank::group_totals(&live);
+                    json!({ "label": label, "packs": packs, "fresh": live.len(), "soc_pct": finite(gt.soc, 1), "current_a": finite(gt.current, 2),
+                        "power_kw": finite(gt.power / 1000.0, 2), "spread_mv": gt.spread_mv.map(|x| out::f(Some(x), 0)) })
+                })
+                .collect()
+        }
+    };
+    json!({ "source": source, "fresh": fresh.iter().map(|(a, _)| a).collect::<Vec<_>>(), "stale": stale, "missing": missing,
+        "voltage_v": finite(t.voltage, 2), "current_a": finite(t.current, 2), "power_kw": finite((t.voltage * t.current).abs() / 1000.0, 2), "soc_pct": finite(t.soc, 1),
+        "full_ah": finite(t.full_ah, 1), "remaining_ah": finite(t.remain_ah, 1), "state": bank::bank_state(s, t.current, !fresh.is_empty()),
+        "master_coverage": coverage, "comparable": comparable, "groups": groups })
 }
 
 /// What was observed of each address's firmware on this link (D4): the OEM version, the CAN protocol by catalog code
@@ -1280,6 +1388,50 @@ pub(crate) mod tests {
         assert_eq!(packs[1]["state"], "waiting");
         assert_eq!(s["all_fresh_for_comparison"], false, "pack 2 never answered");
         assert_eq!(s["installation_label"], "Installation 1");
+    }
+
+    /// The bank's totals over the fresh packs: partial coverage is said (fresh of listed, the silent and the old ones
+    /// named), the groups follow the layout the link carries, and the master's values qualify their coverage.
+    #[test]
+    fn the_bank_summary_sums_the_fresh_packs_and_names_the_rest() {
+        let now = Instant::now();
+        let mut g = gen_with(Some("a"), Bank::Confirmed);
+        g.roster = vec![0, 1, 2, 3];
+        for (a, i, at) in [(0u8, -10.0, now), (1, -6.0, now), (2, 4.0, now - Duration::from_secs(120))] {
+            let mut p = PackState::default();
+            let mut t = telemetry(i);
+            t.address = a;
+            p.telemetry.attempt(at, Some(t));
+            g.packs.insert(a, p);
+        }
+        g.layout = Some(Layout { installation: "a".into(), groups: vec![vec![9], vec![1, 2], vec![0]], pairs: vec![] });
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let b = &s["bank_summary"];
+        assert_eq!(b["source"], json!({ "kind": "sum", "fresh": 2, "of": 4 }));
+        assert_eq!((b["fresh"].clone(), b["stale"].clone(), b["missing"].clone()), (json!([0, 1]), json!([2]), json!([3])));
+        assert_eq!((b["current_a"].clone(), b["voltage_v"].clone(), b["soc_pct"].clone()), (json!(-16.0), json!(53.2), json!(50.0)));
+        assert_eq!(b["state"], "discharging");
+        assert_eq!(b["master_coverage"], Value::Null);
+        assert_eq!(b["comparable"], json!({ "covers": null, "method": null }));
+        // stored groups by their own number; an empty group is left out, the packs of none in one more
+        let groups = b["groups"].as_array().unwrap();
+        assert_eq!(groups.iter().map(|g| (g["label"].clone(), g["packs"].clone(), g["fresh"].clone())).collect::<Vec<_>>(),
+            vec![(json!("Group 2"), json!([1, 2]), json!(1)), (json!("Group 3"), json!([0]), json!(1)), (json!("unassigned"), json!([3]), json!(0))]);
+        assert_eq!(groups[0]["current_a"], json!(-6.0));
+        // the master's fresh values: its own totals, its coverage by profile, the comparison by its exact roster
+        g.system.attempt(now, Some(crate::mcp::size::worst_system()));
+        g.master.marker = Some(Obs::new(MarkerFacts { marker: Some("off"), slaves: Some(3), polling: None }, Ticket { link: 7, poll: None, address: 0, board_rev: 0, seq: 1 }, ObsSource::MarkerRead, now, 0));
+        let s = snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now);
+        let b = &s["bank_summary"];
+        assert_eq!(b["source"], json!({ "kind": "master" }));
+        assert_eq!(b["master_coverage"], json!({ "kind": "whole", "count": 4, "of": 4 }));
+        assert_eq!(b["comparable"], json!({ "covers": false, "method": "roster" }));
+        // a halted master describes only itself
+        g.master.marker = Some(Obs::new(MarkerFacts { marker: Some("on"), slaves: Some(3), polling: None }, Ticket { link: 7, poll: None, address: 0, board_rev: 0, seq: 2 }, ObsSource::MarkerRead, now, 0));
+        assert_eq!(snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"]["master_coverage"], json!({ "kind": "master", "count": 1, "of": 1 }));
+        // a layout of another installation is not this link's
+        g.layout = Some(Layout { installation: "b".into(), groups: vec![vec![0, 1, 2, 3]], pairs: vec![] });
+        assert_eq!(snapshot(&g, &Policy { enabled: true, ..Policy::default() }, now)["bank_summary"]["groups"], json!([]));
     }
 
     /// The UI's vectors: gaps of 10 s then 2 s give 7.6 s, so stale after 15.2 s.

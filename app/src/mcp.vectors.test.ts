@@ -7,6 +7,8 @@ import { socView } from "./remoteDiag";
 import { resolutionMilliohm } from "./diag/calc";
 import { parseDiag } from "./diag/store";
 import { assignedNow, parseDevices } from "./devices";
+import type { SystemValues, Telemetry } from "./api";
+import { bankState, bankTotals, coversBank, groupTotals, masterScope } from "./bankTotals";
 
 // The MCP server's Rust mirrors of UI rules (crates/openbms-read/src/derive/vectors.rs): the TS originals over the same
 // inputs give the same results, so neither side can change alone.
@@ -61,5 +63,31 @@ describe("the MCP server's mirrors match the UI's rules", () => {
       const now = Array.from({ length: 16 }, (_, p) => { const x = assignedNow(d, p); return x ? d.defs.indexOf(x) + 1 : null; });
       expect({ devices: d.defs.length, now }, JSON.stringify(c.input)).toEqual({ devices: c.devices, now: c.now });
     }
+  });
+
+  it("totals the bank like bankTotals, masterScope, coversBank, groupTotals and bankState", () => {
+    const B = (VECTORS as unknown as { bank: {
+      totals: { fresh: Telemetry[]; listed: number[]; system: SystemValues | null; totals: Record<string, unknown>; covers: (boolean | null)[]; state: string }[];
+      groups: { fresh: Telemetry[]; soc: number | null; current: number; power: number; spread: number | null }[];
+      scopes: { profile: { slaves: number | null; marker: string | null } | null; monitored: number[]; scope: unknown }[];
+    } }).bank;
+    expect(B.totals.length).toBe(24);
+    const num = (x: number) => (Number.isFinite(x) ? x : null);
+    const close = (a: unknown, b: unknown) => (typeof a === "number" && typeof b === "number" ? Math.abs(a - b) < 1e-9 : a === b);
+    for (const c of B.totals) {
+      const t = bankTotals(c.fresh, c.listed.length, c.system);
+      const got = { voltage: num(t.voltage), current: num(t.current), soc: num(t.soc), fullAh: t.fullAh, remainAh: t.remainAh };
+      for (const k of Object.keys(got) as (keyof typeof got)[]) expect(close(got[k], c.totals[k]), `${k} ${JSON.stringify(c)}`).toBe(true);
+      expect(t.source).toEqual(c.totals.source);
+      const covers = [null, 1, 2, 3, 4].map((e) => (c.system ? coversBank(c.fresh.map((x) => ({ address: x.address, telemetry: x })), c.listed, c.system, e) : null));
+      expect(covers, JSON.stringify(c)).toEqual(c.covers);
+      expect(bankState(c.system, t.current, c.fresh.length > 0)).toBe(c.state);
+    }
+    for (const c of B.groups) {
+      const g = groupTotals(c.fresh);
+      expect([num(g.soc), g.current, g.power, g.spread].every((x, i) => close(x, [c.soc, c.current, c.power, c.spread][i])), JSON.stringify(c)).toBe(true);
+    }
+    expect(B.scopes.length).toBe(28);
+    for (const c of B.scopes) expect(masterScope(c.profile, c.monitored), JSON.stringify(c)).toEqual(c.scope);
   });
 });

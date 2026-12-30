@@ -151,6 +151,7 @@ impl Cache {
             pending: kept.pending,
             notify: openbms_read::live::NotifyLive { enabled: kept.notify.enabled, ..Default::default() },
             feed: kept.feed,
+            layout: kept.layout,
             ..Default::default()
         };
         token
@@ -752,6 +753,16 @@ impl Cache {
         if let Ok(mut g) = self.gen.write() {
             if g.link == link && g.poll == poll {
                 g.timing = Some(t);
+            }
+        }
+    }
+
+    /// The groups and pairs of link `link`'s installation `inst` as the store holds them now (read under the store lock
+    /// at the link's begin and after every layout write, so a later copy never lands before an earlier one).
+    pub fn layout(&self, link: u64, inst: &str, groups: Vec<Vec<u8>>, pairs: Vec<(u8, u8)>) {
+        if let Ok(mut g) = self.gen.write() {
+            if g.link == link && g.installation.as_deref() == Some(inst) {
+                g.layout = Some(openbms_read::live::Layout { installation: inst.to_string(), groups, pairs });
             }
         }
     }
@@ -1550,6 +1561,24 @@ mod tests {
         c.sync_labels(&dir);
         assert_eq!(c.copy().label, None);
         assert!(c.needs_label(1).is_some());
+    }
+
+    /// The layout is the link installation's: copied at the begin, replaced by an edit on the same link (removed members
+    /// gone), kept over a new polling set, never taken for another installation, gone with the link.
+    #[test]
+    fn the_layout_follows_the_installations_edits_on_the_same_link() {
+        let c = Cache::default();
+        c.begin(1, Some("a".into()), Some(1));
+        c.layout(1, "a", vec![vec![0, 1], vec![2]], vec![(0, 1)]);
+        c.roster(1, &[0, 1, 2]);
+        assert_eq!(c.copy().layout.map(|l| (l.groups, l.pairs)), Some((vec![vec![0, 1], vec![2]], vec![(0, 1)])));
+        c.layout(1, "a", vec![vec![0]], vec![]);
+        assert_eq!(c.copy().layout.map(|l| (l.groups, l.pairs)), Some((vec![vec![0]], vec![])));
+        c.layout(1, "b", vec![vec![5]], vec![(5, 6)]);
+        c.layout(2, "a", vec![vec![5]], vec![(5, 6)]);
+        assert_eq!(c.copy().layout.map(|l| l.groups), Some(vec![vec![0]]), "another installation's or link's layout is not taken");
+        c.begin(2, Some("a".into()), Some(1));
+        assert_eq!(c.copy().layout, None);
     }
 
     #[test]

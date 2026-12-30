@@ -110,6 +110,73 @@ fn device_parses() -> Value {
     json!(cases)
 }
 
+/// A telemetry for the bank and pair vectors.
+fn tm(address: u8, v: f64, i: f64, idle: Option<i16>, full: f64, remain: f64, cells: &[f64]) -> openbms_proto::Telemetry {
+    let mut t = crate::mcp::size::worst_telemetry(address);
+    t.pack_voltage = v;
+    t.current = i;
+    t.idle_current_ma = idle;
+    t.full_capacity_ah = full;
+    t.remaining_capacity_ah = remain;
+    t.cell_voltages = cells.to_vec();
+    t
+}
+
+fn nan_null(x: f64) -> Value {
+    if x.is_finite() { json!(x) } else { Value::Null }
+}
+
+/// `bankTotals.ts`: `bankTotals`, `masterScope`, `coversBank`, `groupTotals`, `bankState` over fresh packs with and
+/// without the master's values, an idle current, zero capacities, a halted master, a partial and an exact roster.
+fn bank_cases() -> Value {
+    use crate::derive::bank;
+    let packs = [
+        tm(0, 53.1, -20.5, None, 280.0, 140.0, &[3.30, 3.32, 3.31]),
+        tm(1, 53.3, 0.0, Some(-250), 280.0, 150.0, &[3.29, 3.35]),
+        tm(2, 52.9, 12.25, Some(9), 275.0, 100.0, &[3.28]),
+        tm(3, 53.0, 0.0, None, 0.0, 0.0, &[]),
+    ];
+    let mut sys = crate::mcp::size::worst_system();
+    sys.voltage = 53.2;
+    sys.current = -8.4;
+    sys.soc = 47;
+    sys.state = 0x01;
+    let mut sys_cap = sys.clone();
+    sys_cap.total_capacity_ah = 835;
+    let mut sys_zero = sys.clone();
+    sys_zero.total_capacity_ah = 0;
+    let sets: Vec<(Vec<usize>, Vec<u8>)> = vec![(vec![], vec![0, 1]), (vec![0], vec![0, 1, 2]), (vec![0, 1, 2], vec![0, 1, 2]), (vec![3], vec![3]), (vec![0, 1, 2, 3], vec![0, 1, 2, 3]), (vec![1, 2], vec![1, 2])];
+    let mut totals = vec![];
+    let mut groups = vec![];
+    for (fresh, listed) in &sets {
+        let live: Vec<&openbms_proto::Telemetry> = fresh.iter().map(|i| &packs[*i]).collect();
+        let with_addr: Vec<(u8, &openbms_proto::Telemetry)> = live.iter().map(|t| (t.address, *t)).collect();
+        for s in [None, Some(&sys), Some(&sys_cap), Some(&sys_zero)] {
+            let t = bank::bank_totals(&live, listed.len(), s);
+            let source = match t.source {
+                bank::Source::Master => json!({ "kind": "master" }),
+                bank::Source::Sum { fresh, of } => json!({ "kind": "sum", "fresh": fresh, "of": of }),
+                bank::Source::None => json!({ "kind": "none" }),
+            };
+            let covers: Vec<Value> = [None, Some(1), Some(2), Some(3), Some(4)].iter().map(|e| s.map_or(Value::Null, |s| json!(bank::covers_bank(&with_addr, listed, s, *e)))).collect();
+            totals.push(json!({ "fresh": live, "listed": listed, "system": s,
+                "totals": { "voltage": nan_null(t.voltage), "current": nan_null(t.current), "soc": nan_null(t.soc), "fullAh": t.full_ah, "remainAh": t.remain_ah, "source": source },
+                "covers": covers, "state": bank::bank_state(s, t.current, !live.is_empty()) }));
+        }
+        let g = bank::group_totals(&live);
+        groups.push(json!({ "fresh": live, "soc": nan_null(g.soc), "current": g.current, "power": g.power, "spread": g.spread_mv }));
+    }
+    let mut scopes = vec![];
+    for profile in [None, Some((None, None)), Some((Some(2), Some("off"))), Some((Some(1), None)), Some((None, Some("on"))), Some((Some(3), Some("foreign"))), Some((Some(0), Some("off")))] {
+        for monitored in [vec![], vec![0, 1, 2], vec![0, 1, 2, 3, 4], vec![5]] {
+            let s = bank::master_scope(profile, &monitored);
+            scopes.push(json!({ "profile": profile.map(|(slaves, marker)| json!({ "slaves": slaves, "marker": marker })), "monitored": monitored,
+                "scope": s.map(|s| json!({ "kind": s.kind, "count": s.count, "of": s.of })) }));
+        }
+    }
+    json!({ "totals": totals, "groups": groups, "scopes": scopes })
+}
+
 #[test]
 fn the_mcp_vectors_are_current() {
     let resolutions: Vec<Value> = [3.0f64, -3.0, 0.5, 10.0, -123.4, 400.0].iter().map(|i| json!([i, crate::stored::resolution_mohm(*i)])).collect();
@@ -125,6 +192,7 @@ fn the_mcp_vectors_are_current() {
         "diag_resolution": resolutions,
         "diag_parse": diag_parses(),
         "devices": device_parses(),
+        "bank": bank_cases(),
     });
     let text = format!("{}\n", serde_json::to_string(&value).unwrap());
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/generated/mcp.vectors.json");

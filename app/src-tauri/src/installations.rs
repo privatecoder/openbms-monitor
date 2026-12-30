@@ -215,6 +215,10 @@ pub async fn set_installation_setting(state: State<'_, AppState>, installation: 
     if key == "notifications" {
         crate::notifications::settings_changed(&state, &installation, text.as_deref());
     }
+    // the MCP server's live groups and pairs follow the edit on the same link
+    if key == "groups" || key == "pairs" {
+        crate::maint::live_layout(&state);
+    }
     Ok(())
 }
 
@@ -280,6 +284,7 @@ fn merge_blocking(state: State<'_, AppState>, source: String, target: String) ->
     let done = with_store(&state, |s| s.merge(&source, &target, serde_json::to_value(&merged).unwrap_or_default(), history::now_ms())).map_err(maint::store_refusal)?;
     // the target may be connected and have taken the source's notification settings
     crate::notifications::reload(&state, &target);
+    crate::maint::live_layout(&state);
     policy.positions_changed(&state.ai_live);
     Ok(done)
 }
@@ -445,6 +450,7 @@ pub async fn installation_import_apply(app: AppHandle, state: State<'_, AppState
     // an import into the connected installation may have brought notification settings
     if let Some(inst) = crate::link_now(&state).installation {
         crate::notifications::reload(&state, &inst);
+        crate::maint::live_layout(&state);
     }
     Ok(applied)
 }

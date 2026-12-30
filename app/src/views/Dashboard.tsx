@@ -18,7 +18,7 @@ import { CellAssignSheet } from "./CellAssign";
 import { useCellDb } from "../cells/store";
 import { allowedChargeA, allowedDischargeA, useAssignments } from "../cells/packCheck";
 import { cn, fmt } from "../lib/utils";
-import { bankTotals, coversBank, masterScope } from "../bankTotals";
+import { bankState, bankTotals, coversBank, groupTotals, masterScope } from "../bankTotals";
 import { useProfile } from "../profile";
 import { packNo as no, packNo } from "../format";
 
@@ -65,7 +65,7 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
     ? (covers?.kind === "whole" ? t("dash.srcMaster") : covers?.kind === "master" ? t("dash.srcMasterOnly") : covers ? t("dash.srcMasterPart", { count: covers.count, of: covers.of }) : t("dash.srcMasterUnknown"))
     : source.kind === "sum"
     ? source.fresh < source.of ? t("dash.srcPartial", { a: source.fresh, b: source.of }) : t("dash.srcSum") : null;
-  const state: PackState = s ? packState(s.state) : current >= 1 ? "charging" : current <= -0.8 ? "discharging" : live.length ? "standby" : "unknown";
+  const state: PackState = bankState(s, current, live.length > 0);
   const temps = live.flatMap((p) => p.telemetry!.cell_temperatures);
   const arranged = arrange(groups, list.map((p) => p.address), t("groups.unassigned"));
   // Where the bank's extremes sit: from the master's system values, else from the packs themselves.
@@ -195,16 +195,8 @@ export function Dashboard({ packs: stored, system, scope, onOpen }: { packs: Rec
 interface Agg { soc: number; current: number; power: number; spread: number | null; alarms: number }
 
 function aggregate(entries: PackEntry[]): Agg {
-  const live = entries.filter((p) => p.telemetry).map((p) => p.telemetry!);
-  const full = live.reduce((x, tm) => x + tm.full_capacity_ah, 0);
-  const cells = live.flatMap((tm) => tm.cell_voltages);
-  return {
-    soc: full ? (live.reduce((x, tm) => x + tm.remaining_capacity_ah, 0) / full) * 100 : NaN,
-    current: live.reduce((x, tm) => x + effectiveCurrent(tm), 0),
-    power: live.reduce((x, tm) => x + effectiveCurrent(tm) * tm.pack_voltage, 0),
-    spread: cells.length ? (Math.max(...cells) - Math.min(...cells)) * 1000 : null,
-    alarms: entries.reduce((x, p) => x + (p.status?.alarms.length ?? 0), 0),
-  };
+  // the totals are the MCP server's too (bankTotals.ts, mirrored and checked against shared vectors)
+  return { ...groupTotals(entries.filter((p) => p.telemetry).map((p) => p.telemetry!)), alarms: entries.reduce((x, p) => x + (p.status?.alarms.length ?? 0), 0) };
 }
 
 /** multi: more than one pack found, so address 0 is the master (a lone pack at 0 is standalone). */

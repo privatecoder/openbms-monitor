@@ -837,6 +837,25 @@ pub fn live_pending_with(store: &Arc<Mutex<Option<Store>>>, cache: &crate::ai_li
     });
 }
 
+/// The groups and pairs of the link's installation to the live cache (`ai_live::Cache::layout`): at the link's begin
+/// and after every write that can change them (a layout edit, a merge into it, an import).
+pub fn live_layout(state: &AppState) {
+    live_layout_with(&state.maint, &state.ai_live);
+}
+
+pub fn live_layout_with(store: &Arc<Mutex<Option<Store>>>, cache: &crate::ai_live::Cache) {
+    // read and handed on under the store lock, so a later edit's copy never lands before an earlier one's
+    let _ = with_store_arc(store, |s| {
+        let (link, inst) = cache.link_installation();
+        if let Some(i) = inst {
+            let (groups, pairs) = s.layout(&i)?;
+            let (groups, pairs) = openbms_read::store::parse_layout(groups.as_deref().unwrap_or("").as_bytes(), pairs.as_deref().unwrap_or("").as_bytes());
+            cache.layout(link, &i, groups, pairs.into_iter().map(|p| (p.plus, p.minus)).collect());
+        }
+        Ok(())
+    });
+}
+
 #[derive(Serialize)]
 pub struct LiveStatus {
     /// "quiet" | "polling" | "traffic" | "no-port" (not set) | "port-error" (set, cannot be opened: `bus_error`) |
@@ -1623,6 +1642,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Store::open(&dir.join("maintenance.sqlite")).unwrap()
+    }
+
+    /// The live cache gets the link installation's groups and pairs as the store holds them (parsed like the reader's
+    /// overview), and an edit replaces them.
+    #[test]
+    fn the_layout_of_the_links_installation_goes_to_the_live_cache() {
+        let store = Arc::new(Mutex::new(Some(store_at("live-layout"))));
+        let inst = with_store_arc(&store, |s| s.create_installation("A", None, vec![])).unwrap().id;
+        with_store_arc(&store, |s| s.set_groups(&inst, Some(r#"[{"name":"Private tower","packs":[0,1]},{"name":"B","packs":[2]}]"#))).unwrap();
+        with_store_arc(&store, |s| s.set_pairs(&inst, Some(r#"[{"plus":0,"minus":1},{"plus":"x"}]"#))).unwrap();
+        let cache = crate::ai_live::Cache::default();
+        cache.begin(1, Some(inst.clone()), None);
+        live_layout_with(&store, &cache);
+        assert_eq!(cache.copy().layout.map(|l| (l.groups, l.pairs)), Some((vec![vec![0, 1], vec![2]], vec![(0, 1)])));
+        with_store_arc(&store, |s| s.set_groups(&inst, None)).unwrap();
+        live_layout_with(&store, &cache);
+        assert_eq!(cache.copy().layout.map(|l| l.groups), Some(vec![]));
     }
 
     #[test]
