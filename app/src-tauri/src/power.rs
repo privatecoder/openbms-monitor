@@ -192,7 +192,7 @@ pub(crate) fn not_ready(act: Act, fw: &access::Facts) -> Option<String> {
 /// sends nothing to the pack.
 pub(crate) fn session(dev: &mut impl PowerDev, inst: &str, address: u8, expected: &str, facts: &Facts, fw: &access::Facts, act: Act) -> Session<Done> {
     let id = identity(dev, inst, address, Expected::Board(expected), facts);
-    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, ..Default::default() };
+    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, others: id.others, ..Default::default() };
     let serial = match id.serial {
         Ok(s) => s,
         Err(e) => {

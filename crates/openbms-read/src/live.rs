@@ -137,6 +137,8 @@ pub struct Generation {
     pub recording: Option<Recording>,
     /// the boards (address, token) the app read 0x51 of once on this link (`ai_live::Cache::claim_oem_read`)
     pub oem_asked: std::collections::BTreeSet<(u8, u64)>,
+    /// Verified serial renames on this link map new tokens to the board's original 0x51 reservation key.
+    pub oem_aliases: BTreeMap<(u8, u64), u64>,
 }
 
 /// The recorder's state, as `history.rs` reports it on every row written and on every change of target, hold,
@@ -174,7 +176,7 @@ fn recording(g: &Generation) -> Value {
 
 impl Default for Generation {
     fn default() -> Self {
-        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default() }
+        Generation { token: 0, link: 0, installation: None, label: None, labelled: false, poll: 0, rev: 0, source_kind: None, bank: Bank::Unconfirmed, roster: vec![], packs: BTreeMap::new(), system: Part::default(), meta: BTreeMap::new(), seq: 0, recording: None, oem_asked: Default::default(), oem_aliases: Default::default() }
     }
 }
 

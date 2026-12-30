@@ -170,7 +170,7 @@ impl IdentityView {
 }
 
 /// An unconfirmed pack of the current connection, with what `board_seen` records once it is confirmed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Held {
     bms: SerialValue,
     battery: SerialValue,
@@ -314,6 +314,10 @@ fn note_canonical(state: &AppState, gen: u64, address: u8, seen: Seen, canonical
     let mut bound = false;
     if let Ok(mut b) = state.bank.lock() {
         if b.gen == gen {
+            // A delayed classification must not change the newer board's verdict, provenance or binding.
+            if read.is_some_and(|s| b.boards_read.get(&address).is_some_and(|last| last != s)) {
+                return;
+            }
             b.note(address, seen);
             // a failed read keeps what was decided and changes nothing else, not the provenance either
             if let Some(c) = canonical.filter(|_| !failed) {
@@ -430,6 +434,15 @@ impl String2Read {
             Err(_) => String2Read::NoAnswer,
         }
     }
+    /// One RS485 reply gives both the observation and the stricter serial accepted for a write.
+    pub(crate) fn ascii_check(r: openbms_transport::Result<(SerialValue, bool)>) -> (Self, Option<String>) {
+        let seen = Self::of_ascii(&r);
+        let checked = match r {
+            Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value),
+            _ => None,
+        };
+        (seen, checked)
+    }
     /// An ASCII String 2 answer (`bms_serial_canonical`), as every RS485-1/2 serial read reads it (`String2::of`;
     /// whether the session may use it for a check is its own, stricter question).
     pub(crate) fn of_ascii(r: &openbms_transport::Result<(SerialValue, bool)>) -> Self {
@@ -442,6 +455,15 @@ impl String2Read {
             Err(_) => String2Read::NoAnswer,
         }
     }
+}
+
+/// A second String 2 check inside a write session can see a swap even when the write refuses.
+/// Apply it after releasing the port, without starting another exchange.
+pub(crate) fn observe_write<T>(state: &AppState, link: &Link, address: u8, session: impl FnOnce(&mut String2Read) -> T) -> T {
+    let mut seen = String2Read::NoAnswer;
+    let result = session(&mut seen);
+    board_read(state, link.gen, address, seen.as_read());
+    result
 }
 
 /// A real String 2 binds subsequent findings at this address. A finding made before the first serial, or for a
@@ -853,34 +875,57 @@ fn confirm(state: &AppState, installation: &str, addresses: &[u8]) -> Result<Vec
     if link.installation.as_deref() != Some(installation) {
         return Err("the connection belongs to another installation than the one chosen; connect again".into());
     }
-    let held: Vec<(u8, Held, bool)> = {
-        let b = state.bank.lock().map_err(|e| e.to_string())?;
-        let Some(b) = b.current(link.gen) else { return Ok(vec![]) };
-        addresses
-            .iter()
-            .filter_map(|a| match b.packs.get(a) { Some(Seen::Unconfirmed(h)) => Some((*a, h.clone(), b.canonical.get(a).copied().unwrap_or(false))), _ => None })
-            .collect()
-    };
+    let held = pending_confirmations(state, link.gen, addresses)?;
+    if held.is_empty() {
+        return Ok(vec![]);
+    }
+    confirm_held(state, &link, installation, &held)
+}
+
+fn pending_confirmations(state: &AppState, gen: u64, addresses: &[u8]) -> Result<Vec<(u8, Held, bool)>, String> {
+    let b = state.bank.lock().map_err(|e| e.to_string())?;
+    let Some(b) = b.current(gen) else { return Ok(vec![]) };
+    Ok(addresses.iter().filter_map(|a| match b.packs.get(a) {
+        Some(Seen::Unconfirmed(h)) => Some((*a, h.clone(), b.canonical.get(a).copied().unwrap_or(false))),
+        _ => None,
+    }).collect())
+}
+
+fn confirm_held(state: &AppState, link: &Link, installation: &str, held: &[(u8, Held, bool)]) -> Result<Vec<u8>, String> {
     let now = crate::history::now_ms();
-    // one transaction per pack (`board_seen`): a failure leaves the packs not recorded yet unconfirmed
     let mut done = vec![];
+    let mut bound = false;
+    // Wait for the store without the bank lock. Then keep the decision stable through the per-pack
+    // transaction and its promotion (store → bank → cache). Flush only after releasing both locks.
     let r = crate::maint::with_store(state, |s| {
-        for (a, h, canonical) in &held {
+        for (a, h, canonical) in held {
+            let Some(serial) = real(&h.bms) else { continue };
+            let mut b = state.bank.lock().map_err(|e| e.to_string())?;
+            if b.gen != link.gen || link_now(state) != *link
+                || !matches!(b.packs.get(a), Some(Seen::Unconfirmed(current)) if current == h)
+                || b.canonical.get(a).copied().unwrap_or(false) != *canonical
+                || b.boards_read.get(a).map(String::as_str) != Some(serial)
+            {
+                continue;
+            }
             s.board_seen_canonical(installation, *a, &h.bms, &h.battery, *canonical, now)?;
-            // confirmed from canonical raw bytes: the board's row stands for it (also one recorded before, `Legacy`)
-            if let (true, Some(serial)) = (*canonical, real(&h.bms)) {
+            if *canonical {
                 s.confirm_canonical(installation, *a, serial)?;
+            }
+            b.note(*a, Seen::Known);
+            if b.pack_bus || *canonical {
+                bound |= state.ai_live.bound(link.gen, *a, board_token(serial));
             }
             done.push(*a);
         }
         Ok(())
     });
-    for (a, h, canonical) in held.iter().filter(|(a, _, _)| done.contains(a)) {
-        note_canonical(state, link.gen, *a, Seen::Known, Some(*canonical), real(&h.bms));
+    if bound {
+        crate::maint::firmware_flush(state, link.gen);
     }
-    settle(state, &link);
-    r.map_err(|e| format!("{e:?}"))?;
+    settle(state, link);
     crate::ai_live_refresh(state, link.gen);
+    r.map_err(|e| format!("{e:?}"))?;
     Ok(done)
 }
 
@@ -942,6 +987,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_confirmation_preserves_the_new_verdict_binding_and_store() {
+        use openbms_read::policy::{Policy, Scope};
+        let store = Store::open(&temp("stale-confirm")).unwrap();
+        let inst = store.create_installation("A", None, vec![]).unwrap().id;
+        store.board_seen(&inst, 2, &set("SYN-B"), &NONE, 1).unwrap();
+        let state = state_with(store, &inst);
+        let link = link_now(&state);
+        begin(&state, link.gen, true, None);
+        state.ai_live.roster(link.gen, &[2]);
+        reads_done(&state, link.gen);
+        let policy = Policy { enabled: true, scope: Scope::Only { installations: [inst.clone()].into() }, ..Default::default() };
+        for (serial, decision, visible) in [("SYN-B", Identity::Known, true), ("SYN-C", unconf(Why::Foreign, None), false)] {
+            board_read(&state, link.gen, 2, String2::Real("SYN-A"));
+            after_read_canonical(&state, &link, 2, &unconf(Why::New, None), &set("SYN-A"), &NONE, true);
+            let held = pending_confirmations(&state, link.gen, &[2]).unwrap();
+            assert_eq!(held.len(), 1);
+            board_read(&state, link.gen, 2, String2::Real(serial));
+            after_read(&state, &link, 2, &decision, &set(serial), &NONE);
+            assert!(confirm_held(&state, &link, &inst, &held).unwrap().is_empty());
+            let g = state.ai_live.copy();
+            assert_eq!(g.meta[&2].board.bound.is_some(), visible);
+            assert_eq!(foreign(&state, link.gen), !visible);
+            assert_eq!(openbms_read::live::snapshot(&g, &policy, std::time::Instant::now())["live"], if visible { "ok" } else { "out_of_scope" });
+            assert_eq!(crate::maint::with_store(&state, |s| s.current_board(&inst, 2)).unwrap().unwrap().bms_serial, "SYN-B");
+        }
+    }
+
+    #[test]
     fn confirming_a_canonical_read_records_its_provenance_also_for_an_old_row() {
         let s = Store::open(&temp("confirm-canonical")).unwrap();
         let a = s.create_installation("A", None, vec![]).unwrap().id;
@@ -952,6 +1025,9 @@ mod tests {
         crate::new_link(&state, Some(a.clone()));
         let link = link_now(&state);
         begin(&state, link.gen, false, None);
+        for (address, serial) in [(1, "SYN-A1"), (5, "SYN-N5"), (6, "SYN-N6")] {
+            board_read(&state, link.gen, address, String2::Real(serial));
+        }
         let v = uart1_unconfirmed(&state, &link, 1, "SYN-A1", &set("BAT-1"), Why::Legacy, None);
         assert_eq!((v.kind, v.why), ("unconfirmed", Some(Why::Legacy)));
         assert!(unconfirmed(&state, link.gen, 1));
@@ -1172,6 +1248,7 @@ mod tests {
         assert!(!held(&state));
         // only new boards: held until „Übernehmen“
         let link = start(&state);
+        board_read(&state, link.gen, 5, String2::Real("SYN-N5"));
         after_read(&state, &link, 5, &Identity::Unconfirmed { why: Why::New, other: None }, &set("SYN-N5"), &NONE);
         reads_done(&state, link.gen);
         assert!(held(&state));
@@ -1384,6 +1461,8 @@ mod tests {
         // confirming on the old connection is refused
         assert!(confirm(&state, &b, &[2]).is_err());
         let link = link_now(&state);
+        board_read(&state, link.gen, 2, String2::Real("SYN-B2"));
+        board_read(&state, link.gen, 3, String2::Real("SYN-N3"));
         after_read(&state, &link, 2, &foreign_id, &set("SYN-B2"), &set("BAT-2"));
         after_read(&state, &link, 3, &Identity::Unconfirmed { why: Why::New, other: None }, &set("SYN-N3"), &NONE);
         // confirming one pack keeps the other unconfirmed, the foreign state ends with the foreign pack

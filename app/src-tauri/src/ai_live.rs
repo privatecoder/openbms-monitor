@@ -131,6 +131,7 @@ impl Cache {
             seq: kept.seq,
             recording: kept.recording,
             oem_asked: kept.oem_asked,
+            oem_aliases: kept.oem_aliases,
             ..Default::default()
         };
         token
@@ -277,6 +278,16 @@ impl Cache {
         m.board.rev == rev && m.board.bound == Some(rev) && ticket.is_some_and(|t| t.seq == seq && m.board.checked(&t))
     }
 
+    /// Keep a verified rename on the same reservation key, including an in-flight claim that
+    /// might still be released as unsent. Board revisions and observation tickets stay separate.
+    pub fn oem_renamed(&self, link: u64, address: u8, old: u64, new: u64) {
+        let Ok(mut g) = self.gen.write() else { return };
+        if g.link == link && old != new {
+            let original = g.oem_aliases.get(&(address, old)).copied().unwrap_or(old);
+            g.oem_aliases.insert((address, new), original);
+        }
+    }
+
     /// The app reads 0x51 once per board on this link after it was bound (the OEM version for `firmware_seen`): a
     /// ticket of the current polling set for the bound revision, reserved for that board (by its token; a board leaving
     /// and coming back is not asked again, another board at the address is), and only while nothing of 0x51 was seen
@@ -288,6 +299,7 @@ impl Cache {
         }
         let m = g.meta.get(&address)?;
         let (rev, token) = (m.board.rev, m.board.token?);
+        let token = g.oem_aliases.get(&(address, token)).copied().unwrap_or(token);
         let seen = m.firmware.oem.as_ref().is_some_and(|o| m.board.checked(&o.ticket));
         if m.board.bound != Some(rev) || m.board.changed || seen || g.oem_asked.contains(&(address, token)) {
             return None;

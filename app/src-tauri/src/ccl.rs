@@ -20,7 +20,7 @@ use crate::{with_link, AppState, Link};
 use openbms_proto::access::{self, Action, Channel, Reason, State};
 use openbms_proto::ccl::{self, CclStep};
 use openbms_proto::maint::CAP_CCL_STEP;
-use openbms_proto::{serial, uart1, ExtInfo, SerialValue};
+use openbms_proto::{uart1, ExtInfo};
 use openbms_transport::{Bus, Connection, SwitchFailure};
 use serde::Serialize;
 
@@ -33,15 +33,8 @@ pub(crate) trait CclIo {
     fn ext_info(&mut self, address: u8) -> openbms_transport::Result<ExtInfo>;
     fn ccl_read(&mut self, address: u8) -> openbms_transport::Result<CclStep>;
     fn ccl_set(&mut self, address: u8, value: u8) -> Result<CclStep, SwitchFailure>;
-    /// the master's String 2 as a board identity (binary A4 on the CAN socket, ASCII A4 on RS485-1/2); None: not
-    /// checkable (no answer, not canonical, a placeholder)
-    fn master_serial(&mut self) -> Option<String>;
-    /// The master's String 2 as the board observation (`bank::String2Read`: a real serial, an answer without one, none)
-    /// and as the session's checkable serial (`master_serial`), from one read.
-    fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
-        let s = self.master_serial();
-        (s.clone().map_or(crate::bank::String2Read::NoAnswer, crate::bank::String2Read::Real), s)
-    }
+    /// The board observation and the strictly checkable serial from one String 2 read.
+    fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>);
 }
 
 impl CclIo for Conn<'_> {
@@ -56,9 +49,6 @@ impl CclIo for Conn<'_> {
     }
     fn ccl_set(&mut self, address: u8, value: u8) -> Result<CclStep, SwitchFailure> {
         self.c.set_ccl_step(address, value)
-    }
-    fn master_serial(&mut self) -> Option<String> {
-        self.serial(MASTER, uart1::CMD_STRING2).ok().and_then(|raw| serial::canonical(&raw))
     }
     fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
         let seen = crate::bank::String2Read::of_uart1(&self.serial(MASTER, uart1::CMD_STRING2));
@@ -85,19 +75,8 @@ impl CclIo for Ascii<'_> {
     fn ccl_set(&mut self, address: u8, value: u8) -> Result<CclStep, SwitchFailure> {
         self.c.set_ccl_step(address, value)
     }
-    fn master_serial(&mut self) -> Option<String> {
-        match self.c.bms_serial_canonical(MASTER) {
-            Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value),
-            _ => None,
-        }
-    }
     fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
-        let r = self.c.bms_serial_canonical(MASTER);
-        let serial = match &r {
-            Ok((SerialValue::Set { value, truncated: false }, true)) => Some(value.clone()),
-            _ => None,
-        };
-        (crate::bank::String2Read::of_ascii(&r), serial)
+        crate::bank::String2Read::ascii_check(self.c.bms_serial_canonical(MASTER))
     }
 }
 
@@ -204,7 +183,7 @@ pub(crate) fn not_ready(channel: Channel, fw: &access::Facts) -> Option<String> 
 /// Group0 bit 0, one 64/08, then a separate 64/07. Every refusal before the 64/08 sends nothing that changes the pack.
 pub(crate) fn write_session<D: CclIo + Dev>(dev: &mut D, inst: &str, expected: &str, facts: &Facts, value: u8) -> Session<CclSaved> {
     let id = identity(dev, inst, MASTER, Expected::Board(expected), facts);
-    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, ..Default::default() };
+    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, others: id.others, ..Default::default() };
     let serial = match id.serial {
         Ok(s) => s,
         Err(e) => {
@@ -229,12 +208,19 @@ fn save_uart1<D: CclIo + Dev>(dev: &mut D, value: u8) -> Result<CclStep, String>
     set_and_read(dev, value)
 }
 
+#[cfg(test)]
+pub(crate) fn write_session_uart0(dev: &mut impl CclIo, expected: &str, value: u8) -> Result<CclSaved, String> {
+    write_session_uart0_seen(dev, expected, value, &mut Default::default())
+}
+
 /// The RS485-1/2 write's port session (after the right-bank check): the master's fresh String 2 is the expected board,
 /// a fresh 64/03 shows bit 4 (no release bit on this way), one 64/08, then a separate 64/07. A polling master does not
 /// answer: nothing that changes it is sent.
-pub(crate) fn write_session_uart0(dev: &mut impl CclIo, expected: &str, value: u8) -> Result<CclSaved, String> {
+fn write_session_uart0_seen(dev: &mut impl CclIo, expected: &str, value: u8, seen: &mut crate::bank::String2Read) -> Result<CclSaved, String> {
     let info = announces(dev)?;
-    match dev.master_serial() {
+    let (observed, serial) = dev.master_seen();
+    *seen = observed;
+    match serial {
         Some(s) if s == expected => {}
         _ => return Err(uart1_refusal("board-changed")),
     }
@@ -292,7 +278,9 @@ pub(crate) fn run(state: &AppState, link: &Link, channel: Channel, value: u8, ex
         if checked.unchecked {
             return Err(uart1_refusal("unchecked"));
         }
-        return with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(write_session_uart0(&mut Ascii { c }, &stored, value)))?;
+        return crate::bank::observe_write(state, link, MASTER, |seen| {
+            with_link(&state.conn, &state.flashing, &state.link, link, |c| Ok(write_session_uart0_seen(&mut Ascii { c }, &stored, value, seen)))?
+        });
     }
     // the capability this connection proved for the master (its profile); the session asks it fresh again
     let fw = crate::profile::access_facts(crate::profile::pack_patch(state, link, MASTER, None).as_ref(), None, None, MASTER);
@@ -317,9 +305,13 @@ pub async fn ccl_step_read(state: tauri::State<'_, AppState>) -> Result<CclRead,
     let read = with_link(&state.conn, &state.flashing, &state.link, &link, |c| {
         Ok(if channel == Channel::Uart0 { read_session_seen(&mut Ascii { c }, &mut seen) } else { read_session_seen(&mut Conn { c, bus: Bus::CanSocketBus }, &mut seen) })
     });
-    // what String 2 showed of the board, whether or not the session went on to its end
-    crate::profile::observe_board(&state, &link, MASTER, seen.as_read());
-    read?
+    let read = read?;
+    if read.is_ok() {
+        crate::profile::observe_board(&state, &link, MASTER, seen.as_read());
+    } else {
+        crate::bank::board_read(&state, link.gen, MASTER, seen.as_read());
+    }
+    read
 }
 
 /// „Speichern“: one explicit set of the master's setting (`value` 1..=20, an integer), read back separately.
@@ -388,21 +380,17 @@ mod tests {
         fn channel(&self) -> Channel {
             self.channel
         }
-        fn master_serial(&mut self) -> Option<String> {
-            if self.channel == Channel::Uart1 {
-                return self.bank.serial(MASTER, uart1::CMD_STRING2).ok().and_then(|raw| serial::canonical(&raw));
-            }
-            self.sent.push("A4".into());
-            self.bank.strings2.get(&MASTER).cloned().flatten().and_then(|raw| serial::canonical(&raw))
-        }
         fn master_seen(&mut self) -> (crate::bank::String2Read, Option<String>) {
             if self.channel == Channel::Uart1 {
                 let seen = crate::bank::String2Read::of_uart1(&self.bank.serial(MASTER, uart1::CMD_STRING2));
                 let serial = seen.real();
                 return (seen, serial);
             }
-            let s = self.master_serial();
-            (s.clone().map_or(crate::bank::String2Read::NoAnswer, crate::bank::String2Read::Real), s)
+            self.sent.push("A4".into());
+            let reply = self.bank.strings2.get(&MASTER).and_then(Option::as_ref)
+                .ok_or(E::Timeout(Duration::from_millis(1)))
+                .and_then(|raw| openbms_proto::serial::parse_ascii_serial_canonical(raw).map_err(E::Proto));
+            crate::bank::String2Read::ascii_check(reply)
         }
         fn ext_info(&mut self, address: u8) -> openbms_transport::Result<ExtInfo> {
             assert_eq!(address, MASTER, "only the master is asked");
@@ -592,6 +580,30 @@ mod tests {
     /// The master on RS485-1/2: the same script, the ASCII side only (no binary service, no Group0 read).
     fn uart0(set: Result<CclStep, SwitchFailure>, reads: Vec<openbms_transport::Result<CclStep>>) -> Script {
         Script { channel: Channel::Uart0, bank: { let mut b = Bank::default(); b.strings2.insert(0, Some(raw("SYN-M"))); b }, ..script(0xFF, set, reads) }
+    }
+
+    #[test]
+    fn a_refused_ccl_write_reports_the_second_serial_check() {
+        use crate::bank;
+        for (reply, current) in [(Some(raw("")), None), (Some(raw("SYN-B")), Some("SYN-B")), (Some(raw(" SYN-M")), Some("SYN-M")), (None, Some("SYN-M"))] {
+            let state = AppState::default();
+            crate::new_link(&state, None);
+            let link = crate::link_now(&state);
+            bank::begin(&state, link.gen, true, None);
+            bank::board_read(&state, link.gen, 0, bank::String2::Real("SYN-M"));
+            bank::uart1_known(&state, &link, 0, "SYN-M");
+            let before = state.ai_live.copy().meta[&0].board.rev;
+            let mut dev = uart0(Ok(step(10)), vec![]);
+            dev.bank.strings2.insert(0, reply);
+            let result = bank::observe_write(&state, &link, 0, |seen| write_session_uart0_seen(&mut dev, "SYN-M", 10, seen));
+            assert_eq!(result, Err(uart1_refusal("board-changed")));
+            assert_eq!(dev.sent, ["64/03", "A4"]);
+            let after = state.ai_live.copy();
+            let board = &after.meta[&0].board;
+            assert_eq!(board.token, current.map(bank::board_token));
+            assert_eq!(board.bound, (current == Some("SYN-M")).then_some(before));
+            assert_eq!(board.rev == before, current == Some("SYN-M"));
+        }
     }
 
     #[test]

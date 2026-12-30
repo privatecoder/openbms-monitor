@@ -1390,6 +1390,48 @@ mod tests {
             assert!(state.ai_live.copy().meta[&2].board.bound.is_some());
         }
 
+        #[test]
+        fn a_verified_serial_rename_keeps_the_oem_attempt_on_the_same_board() {
+            use crate::bank::{self, String2};
+            use crate::bms_memory::keep_bms_write;
+            for sent in [true, false] {
+                let (state, link) = bound(if sent { "renamed" } else { "renamed-unsent" });
+                let inst = link.installation.as_deref().unwrap();
+                let id = || with_store(&state, |s| s.current_board(inst, 2)).unwrap().unwrap().id;
+                let original = id();
+                let cache = &state.ai_live;
+                let poll = cache.roster(link.gen, &[2]);
+                let ask = |poll| cache.oem_read(link.gen, poll, 2, |go| {
+                    assert!(go());
+                    crate::ai_live::Sent::Sent(None)
+                });
+                let pending = if sent {
+                    assert!(ask(poll));
+                    None
+                } else {
+                    Some(cache.claim_oem_read(link.gen, poll, 2).unwrap())
+                };
+                keep_bms_write(&state, &link, 2, &set("SYN-A"), "SYN-B", &set("SYN-B"), true);
+                assert_eq!(id(), original);
+                if let Some((ticket, token)) = pending {
+                    assert!(!cache.oem_read_holds(&ticket));
+                    cache.release_oem_read(link.gen, 2, token);
+                }
+                cache.roster(link.gen, &[]);
+                let poll = cache.roster(link.gen, &[2]);
+                bank::board_read(&state, link.gen, 2, String2::Real("SYN-B"));
+                bank::after_read(&state, &link, 2, &bank::Identity::Known, &set("SYN-B"), &SerialValue::NoAnswer);
+                assert!(cache.copy().meta[&2].board.bound.is_some());
+                assert_eq!(ask(poll), !sent);
+                assert!(!ask(poll));
+                keep_bms_write(&state, &link, 2, &set("SYN-B"), "", &SerialValue::Empty, false);
+                assert!(cache.copy().meta[&2].board.bound.is_none());
+                bank::board_read(&state, link.gen, 2, String2::Real("SYN-C"));
+                bank::after_read(&state, &link, 2, &bank::Identity::Known, &set("SYN-C"), &SerialValue::NoAnswer);
+                assert!(ask(poll), "a different board still gets its own request");
+            }
+        }
+
         /// A failed read after the address came back into the polling set binds nothing (the old verdict is kept, but no
         /// fresh match was seen); a real Known read of the board then does.
         #[test]

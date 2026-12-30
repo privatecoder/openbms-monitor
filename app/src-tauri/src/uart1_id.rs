@@ -266,11 +266,13 @@ pub(crate) struct Session<T = ParamWrite> {
     pub unconfirmed: Option<(String, Why, Option<Other>)>,
     /// what the target's String 2 read showed of the board, refused or not (`keep` reports it first)
     pub seen: bank::String2Read,
+    /// String 2 replies from the other places checked for a duplicate.
+    pub others: Vec<(u8, bank::String2Read)>,
 }
 
 impl<T> Default for Session<T> {
     fn default() -> Self {
-        Session { result: None, serial: None, snaps: vec![], gone: vec![], unconfirmed: None, seen: bank::String2Read::NoAnswer }
+        Session { result: None, serial: None, snaps: vec![], gone: vec![], unconfirmed: None, others: vec![], seen: bank::String2Read::NoAnswer }
     }
 }
 
@@ -348,6 +350,8 @@ pub(crate) struct IdCheck {
     pub serial: Result<String, String>,
     /// what the target's String 2 read showed of the board (also before a refusal)
     pub seen: bank::String2Read,
+    /// String 2 replies from the other places checked for a duplicate.
+    pub others: Vec<(u8, bank::String2Read)>,
     pub gone: Vec<BoardRef>,
     pub unconfirmed: Option<(String, Why, Option<Other>)>,
 }
@@ -356,7 +360,7 @@ pub(crate) struct IdCheck {
 /// the installation's, the fresh String 2 is canonical and the expected one, the current board of this address, and of
 /// no other address (other places that list it are asked). Only device I/O and comparisons; `facts` came from the store.
 pub(crate) fn identity(dev: &mut impl Dev, inst: &str, address: u8, expected: Expected, facts: &Facts) -> IdCheck {
-    let mut out = IdCheck { serial: Err(String::new()), seen: bank::String2Read::NoAnswer, gone: vec![], unconfirmed: None };
+    let mut out = IdCheck { serial: Err(String::new()), others: vec![], seen: bank::String2Read::NoAnswer, gone: vec![], unconfirmed: None };
     let refuse = |mut out: IdCheck, e: String| {
         out.serial = Err(e);
         out
@@ -389,7 +393,9 @@ pub(crate) fn identity(dev: &mut impl Dev, inst: &str, address: u8, expected: Ex
     }
     // (d): another place lists the same board as current; only another canonical String 2 there clears it
     for r in &s.elsewhere {
-        match dev.serial(r.address, uart1::CMD_STRING2) {
+        let reply = dev.serial(r.address, uart1::CMD_STRING2);
+        out.others.push((r.address, bank::String2Read::of_uart1(&reply)));
+        match reply {
             Ok(other) => match serial::canonical(&other) {
                 Some(o) if o == serial => return refuse(out, serde_json::json!({ "kind": "uart1", "error": "duplicate", "address": r.address }).to_string()),
                 Some(_) => out.gone.push(r.clone()),
@@ -410,7 +416,7 @@ pub(crate) fn identity(dev: &mut impl Dev, inst: &str, address: u8, expected: Ex
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_session(dev: &mut impl Dev, inst: &str, address: u8, expected: Option<&str>, facts: &Facts, base: Values, edited: Values, restore: bool) -> Session {
     let id = identity(dev, inst, address, Expected::Column(expected), facts);
-    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, ..Default::default() };
+    let mut out = Session { gone: id.gone, unconfirmed: id.unconfirmed, seen: id.seen, others: id.others, ..Default::default() };
     let serial = match id.serial {
         Ok(s) => s,
         Err(e) => {
@@ -438,8 +444,8 @@ pub(crate) fn prepare(state: &AppState, link: &Link, address: u8, expected: Expe
         // what the read showed of the board, before a refusal too
         bank::board_read(state, link.gen, address, seen.as_read());
         let serial = serial?;
-        crate::profile::reask_identity(state, link, address);
         expected.check(&serial)?;
+        crate::profile::reask_identity(state, link, address);
     }
     let facts = crate::maint::with_store(state, |s| {
         Ok(Facts {
@@ -502,7 +508,10 @@ fn with_gen(e: String, gen: u64) -> String {
 /// checked String 2, and an unconfirmed target for „Übernehmen“.
 pub(crate) fn keep<T>(state: &AppState, link: &Link, address: u8, session: &Session<T>) {
     // what the session's String 2 read showed of the board first (a blank or another board ends the one bound)
-    crate::profile::observe_board(state, link, address, session.seen.as_read());
+    bank::board_read(state, link.gen, address, session.seen.as_read());
+    for (other, seen) in &session.others {
+        bank::board_read(state, link.gen, *other, seen.as_read());
+    }
     let now = now_ms();
     for g in &session.gone {
         for_link(state, link, "board gone", |s, inst| s.board_gone(inst, g.address, g.id, g.current_at, now));
@@ -656,6 +665,33 @@ pub(crate) mod tests {
         assert_eq!(id.seen, bank::String2Read::Real("SYN-X".into()));
         let s = write_session(&mut b, "A", 1, Some("SYN-1"), &f, Parameters::parse(&block(1, 3600).block).unwrap().values(), Parameters::parse(&block(1, 3600).block).unwrap().values(), false);
         assert_eq!(s.seen, bank::String2Read::Real("SYN-X".into()), "carried into the session for `keep`");
+    }
+
+    #[test]
+    fn a_refused_session_invalidates_the_board_without_starting_an_identity_probe() {
+        let state = AppState::default();
+        crate::new_link(&state, None);
+        let link = crate::link_now(&state);
+        bank::begin(&state, link.gen, false, None);
+        bank::set_profile(&state, link.gen, crate::profile::of("test", Bus::CanSocketBus, None));
+        let f = facts(vec![board(1, "SYN-1", Some(true)), board(4, "SYN-1", Some(true))]);
+        for address in [1, 4] {
+            bank::board_read(&state, link.gen, address, bank::String2::Real("SYN-1"));
+            bank::uart1_known(&state, &link, address, "SYN-1");
+            let mut dev = good(3600);
+            dev.strings2.insert(address, Some(raw(if address == 1 { "SYN-X" } else { "" })));
+            let (base, edited) = edit(&block(1, 3600), 3650);
+            let session = write_session(&mut dev, "A", 1, Some("SYN-1"), &f, base, edited, false);
+            assert!(matches!(session.result, Some(Err(_))));
+            assert!(dev.written.is_empty());
+            let before = state.ai_live.copy();
+            assert!(before.meta[&address].board.bound.is_some());
+            keep(&state, &link, 1, &session);
+            let after = state.ai_live.copy();
+            assert_eq!(after.meta[&address].board.bound, None);
+            // probe_pack_on takes a ticket before touching the connection, even if it cannot open it.
+            assert_eq!(after.seq, before.seq, "no follow-up probe");
+        }
     }
 
     fn kinds(s: &Session) -> Vec<SnapshotKind> {

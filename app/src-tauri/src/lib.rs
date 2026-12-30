@@ -1063,7 +1063,7 @@ fn start_polling(app: AppHandle, state: State<AppState>, addresses: Vec<u8>, int
                 // once per board on this connection, after it was bound: 0x51 for the OEM version kept in
                 // `firmware_seen` (one more request per pack and connection, inside this cycle; never for the MCP side)
                 if answered && oem_read(&state.ai_live, gen, poll, address, |go| {
-                    poll_exchange(&conn, &flashing, &hold, &links, gen, |c| Ok(probe_device(c, address, oem_go(go, &running, &paused, &hold))))
+                    poll_exchange(&conn, &flashing, &hold, &links, gen, |c| Ok(probe_device(address, oem_go(go, &running, &paused, &hold), || c.scan([address]))))
                 }) {
                     maint::firmware_flush(&state, gen);
                 }
@@ -1095,13 +1095,14 @@ fn oem_go(go: &dyn Fn() -> bool, running: &AtomicBool, paused: &AtomicBool, hold
 }
 
 /// The 0x51 of one address on the bounded probe path (`scan`): it leaves the polling's answer history and waits alone.
-/// None: not sent (`go` false).
-fn probe_device(c: &mut Connection, address: u8, go: bool) -> Option<Option<DeviceInfo>> {
+/// A held or refused bus sent nothing. An empty successful scan did send, even on timeout.
+fn probe_device(address: u8, go: bool, scan: impl FnOnce() -> openbms_transport::Result<Vec<(u8, DeviceInfo)>>) -> Option<Option<DeviceInfo>> {
     if !go {
         return None;
     }
-    // a scan that fails (a busy bus) sent nothing usable: an answer was not had either way
-    Some(c.scan([address]).ok().and_then(|found| found.into_iter().find(|(a, _)| *a == address).map(|(_, d)| d)))
+    // For a single valid address scan only propagates pre-send BusBusy and Refused.
+    let found = scan().ok()?;
+    Some(found.into_iter().find(|(a, _)| *a == address).map(|(_, d)| d))
 }
 
 /// The polling of link `gen` replaces the running one, checked under the connection lock: a reconnect counts up the
@@ -1499,6 +1500,27 @@ pub fn run() {
 #[cfg(test)]
 mod oem_read_tests {
     use super::*;
+
+    #[test]
+    fn a_busy_or_refused_probe_releases_the_claim_but_a_silent_probe_consumes_it() {
+        use openbms_transport::Error;
+        for error in [Error::BusBusy(std::time::Duration::from_secs(1)), Error::Refused("bus-polled".into())] {
+            let cache = ai_live::Cache::default();
+            cache.begin(1, Some("a".into()), Some(1));
+            let poll = cache.roster(1, &[2]);
+            cache.board_changed(1, 2, true, Some(5));
+            assert!(cache.bound(1, 2, 5));
+            assert!(!oem_read(&cache, 1, poll, 2, |go| Some(Ok(probe_device(2, go(), || Err(error))))));
+            let writes = std::cell::Cell::new(0);
+            let dispatch = |go: &dyn Fn() -> bool| Some(Ok(probe_device(2, go(), || {
+                writes.set(writes.get() + 1);
+                Ok(vec![])
+            })));
+            assert!(oem_read(&cache, 1, poll, 2, dispatch));
+            assert!(!oem_read(&cache, 1, poll, 2, dispatch));
+            assert_eq!(writes.get(), 1);
+        }
+    }
 
     /// The poll loop's dispatch with a fake exchange: the poll loop stopped, a history read or a parameter write took
     /// the bus after 0x44, or the bus was held (`poll_exchange` gives None): nothing is sent and the board is asked in
